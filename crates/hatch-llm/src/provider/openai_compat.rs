@@ -125,9 +125,10 @@ impl OpenAiCompatible {
 
     /// Parse a Chat Completions response.
     pub fn parse_response(v: &Value) -> Result<ChatResponse, LlmError> {
+        let usage = parse_usage(v.get("usage"));
         let msg = v
             .pointer("/choices/0/message")
-            .ok_or_else(|| LlmError::permanent("response has no choices[0].message"))?;
+            .ok_or_else(|| LlmError::permanent("response has no choices[0].message").with_usage(usage))?;
         let content = msg.get("content").and_then(Value::as_str).map(str::to_string);
         let tool_calls: Vec<ToolCall> = msg
             .get("tool_calls")
@@ -143,25 +144,25 @@ impl OpenAiCompatible {
                     .collect()
             })
             .unwrap_or_default();
-        let usage = parse_usage(v.get("usage"));
         let finish = v.pointer("/choices/0/finish_reason").and_then(Value::as_str).unwrap_or("");
         let empty = content.as_deref().map(str::trim).unwrap_or("").is_empty();
         if finish == "length" && empty && tool_calls.is_empty() {
-            return Err(truncation_error("finish_reason=length", usage.completion_tokens, usage.reasoning_tokens));
+            return Err(truncation_error("finish_reason=length", usage));
         }
         let model = v.get("model").and_then(Value::as_str).unwrap_or("").to_string();
-        Ok(ChatResponse { content, tool_calls, usage, model })
+        Ok(ChatResponse { content, tool_calls, usage: usage.unwrap_or_default(), model })
     }
 }
 
 /// Usage block of a Chat Completions response or final stream chunk.
-pub(crate) fn parse_usage(u: Option<&Value>) -> Usage {
-    Usage {
+pub(crate) fn parse_usage(u: Option<&Value>) -> Option<Usage> {
+    let u = Some(u.filter(|value| value.is_object())?);
+    Some(Usage {
         prompt_tokens: u64_at(u, "/prompt_tokens"),
         completion_tokens: u64_at(u, "/completion_tokens"),
         cached_tokens: u64_at(u, "/prompt_tokens_details/cached_tokens").max(u64_at(u, "/prompt_cache_hit_tokens")),
         reasoning_tokens: u64_at(u, "/completion_tokens_details/reasoning_tokens"),
-    }
+    })
 }
 
 impl ChatModel for OpenAiCompatible {
@@ -274,6 +275,12 @@ mod tests {
         });
         let e = OpenAiCompatible::parse_response(&v).unwrap_err();
         assert!(e.message.contains("reasoning_tokens=30"), "{}", e.message);
+        assert_eq!(e.usage, Some(Usage {
+            prompt_tokens: 17,
+            completion_tokens: 30,
+            reasoning_tokens: 30,
+            ..Default::default()
+        }));
         // A truncated but non-empty answer is still returned.
         let ok = json!({"choices": [{"finish_reason": "length", "message": {"content": "部分"}}]});
         assert_eq!(OpenAiCompatible::parse_response(&ok).unwrap().content.as_deref(), Some("部分"));

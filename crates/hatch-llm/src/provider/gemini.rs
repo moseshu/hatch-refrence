@@ -242,7 +242,7 @@ impl Gemini {
                 });
             }
         }
-        let u = v.get("usageMetadata");
+        let u = v.get("usageMetadata").filter(|value| value.is_object());
         let thoughts = u64_at(u, "/thoughtsTokenCount");
         let usage = Usage {
             prompt_tokens: u64_at(u, "/promptTokenCount"),
@@ -253,9 +253,9 @@ impl Gemini {
         let finish = cand.get("finishReason").and_then(Value::as_str).unwrap_or("");
         if text.trim().is_empty() && tool_calls.is_empty() {
             match finish {
-                "MAX_TOKENS" => return Err(truncation_error("finishReason=MAX_TOKENS", usage.completion_tokens, usage.reasoning_tokens)),
+                "MAX_TOKENS" => return Err(truncation_error("finishReason=MAX_TOKENS", u.map(|_| usage))),
                 "" | "STOP" | "FINISH_REASON_UNSPECIFIED" => {}
-                other => return Err(LlmError::permanent(format!("no answer: finishReason={other}"))),
+                other => return Err(LlmError::permanent(format!("no answer: finishReason={other}")).with_usage(u.map(|_| usage))),
             }
         }
         Ok(ChatResponse {

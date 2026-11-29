@@ -136,13 +136,14 @@ impl OpenAiResponses {
 impl OpenAiResponses {
     /// Parse a full Responses object (also the payload of `response.completed`).
     pub fn parse_response(v: &Value) -> Result<ChatResponse, LlmError> {
+        let usage = parse_usage(v.get("usage"));
         if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
-            return Err(LlmError::permanent(format!("response error: {err}")));
+            return Err(LlmError::permanent(format!("response error: {err}")).with_usage(usage));
         }
         let output = v
             .get("output")
             .and_then(Value::as_array)
-            .ok_or_else(|| LlmError::permanent("response has no output array"))?;
+            .ok_or_else(|| LlmError::permanent("response has no output array").with_usage(usage))?;
         let mut text = String::new();
         let mut tool_calls = Vec::new();
         for item in output {
@@ -160,19 +161,18 @@ impl OpenAiResponses {
                 _ => {} // reasoning summaries and other item kinds are not part of the answer
             }
         }
-        let usage = parse_usage(v.get("usage"));
         let status = v.get("status").and_then(Value::as_str).unwrap_or("");
         if status == "incomplete" && text.trim().is_empty() && tool_calls.is_empty() {
             let reason = v.pointer("/incomplete_details/reason").and_then(Value::as_str).unwrap_or("unknown");
-            return Err(truncation_error(&format!("status=incomplete, reason={reason}"), usage.completion_tokens, usage.reasoning_tokens));
+            return Err(truncation_error(&format!("status=incomplete, reason={reason}"), usage));
         }
         if status == "failed" {
-            return Err(LlmError::permanent(format!("response failed: {}", v.get("error").cloned().unwrap_or(Value::Null))));
+            return Err(LlmError::permanent(format!("response failed: {}", v.get("error").cloned().unwrap_or(Value::Null))).with_usage(usage));
         }
         Ok(ChatResponse {
             content: if text.is_empty() { None } else { Some(text) },
             tool_calls,
-            usage,
+            usage: usage.unwrap_or_default(),
             model: v.get("model").and_then(Value::as_str).unwrap_or("").to_string(),
         })
     }
@@ -193,13 +193,14 @@ pub(crate) fn function_call(item: &Value, ordinal: usize) -> ToolCall {
     }
 }
 
-pub(crate) fn parse_usage(u: Option<&Value>) -> Usage {
-    Usage {
+pub(crate) fn parse_usage(u: Option<&Value>) -> Option<Usage> {
+    let u = Some(u.filter(|value| value.is_object())?);
+    Some(Usage {
         prompt_tokens: u64_at(u, "/input_tokens"),
         completion_tokens: u64_at(u, "/output_tokens"),
         cached_tokens: u64_at(u, "/input_tokens_details/cached_tokens"),
         reasoning_tokens: u64_at(u, "/output_tokens_details/reasoning_tokens"),
-    }
+    })
 }
 
 /// Whether `err` is an HTTP 400 that names `temperature` as an unsupported

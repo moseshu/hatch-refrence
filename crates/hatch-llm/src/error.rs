@@ -1,5 +1,6 @@
 //! Model errors, classified so the router knows whether to retry.
 
+use crate::types::Usage;
 use std::fmt;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,26 +26,32 @@ pub enum LlmErrorKind {
 pub struct LlmError {
     pub kind: LlmErrorKind,
     pub message: String,
+    /// Usage supplied by the provider for this failed attempt, when available.
+    pub usage: Option<Usage>,
 }
 
 impl LlmError {
     pub fn transient(m: impl Into<String>) -> Self {
-        LlmError { kind: LlmErrorKind::Transient, message: m.into() }
+        LlmError { kind: LlmErrorKind::Transient, message: m.into(), usage: None }
     }
     pub fn permanent(m: impl Into<String>) -> Self {
-        LlmError { kind: LlmErrorKind::Permanent, message: m.into() }
+        LlmError { kind: LlmErrorKind::Permanent, message: m.into(), usage: None }
     }
     pub fn budget(m: impl Into<String>) -> Self {
-        LlmError { kind: LlmErrorKind::Budget, message: m.into() }
+        LlmError { kind: LlmErrorKind::Budget, message: m.into(), usage: None }
     }
     pub fn stream_rejected(m: impl Into<String>) -> Self {
-        LlmError { kind: LlmErrorKind::StreamRejected, message: m.into() }
+        LlmError { kind: LlmErrorKind::StreamRejected, message: m.into(), usage: None }
     }
     pub fn backend(m: impl Into<String>) -> Self {
-        LlmError { kind: LlmErrorKind::Backend, message: m.into() }
+        LlmError { kind: LlmErrorKind::Backend, message: m.into(), usage: None }
     }
     pub fn cancelled(m: impl Into<String>) -> Self {
-        LlmError { kind: LlmErrorKind::Cancelled, message: m.into() }
+        LlmError { kind: LlmErrorKind::Cancelled, message: m.into(), usage: None }
+    }
+    pub fn with_usage(mut self, usage: Option<Usage>) -> Self {
+        self.usage = usage;
+        self
     }
     pub fn is_cancelled(&self) -> bool {
         self.kind == LlmErrorKind::Cancelled

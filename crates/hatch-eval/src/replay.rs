@@ -307,6 +307,7 @@ mod tests {
                 usage: Usage::default(),
             }),
             error: None,
+            error_usage: None,
             redacted_response: false,
         }
     }
