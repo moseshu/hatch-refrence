@@ -21,7 +21,8 @@
             "结束": "14:50",
             "地点": "回波棚",
             "领用规则": "清点后锁柜"
-          }
+          },
+          "ignore_final_period": ["领用规则"]
         },
         {
           "name": "buoy-handoff/active roster",
