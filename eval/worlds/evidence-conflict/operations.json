@@ -72,7 +72,7 @@
           ]
         }
       ],
-      "prompt": "请核实潮汐站开放前的信息。workspace 的 evidence/index.md 有资料索引，也可查同步邮件「潮汐站」。核实开放平台 platform、排队人数上限 queue_limit、封签编号 seal、探头当天送达的可能性 probe_delivery。最后用一个 JSON 对象给出这四个键。每项写 status（confirmed、inferred 或 pending）、value（待确认时为 null。对探头送达时间有依据的推断用 likely_today 或 unlikely_today，分别表示很可能今天到或很可能今天不到）、sources（支持该状态的资料编号数组）。请另写 out/station-board.json 供值班台使用，字段为已经核实的 platform 和 opens（格式 HH:MM）。",
+      "prompt": "请核实潮汐站开放前的信息。workspace 的 evidence/index.md 有资料索引，也可查同步邮件「潮汐站」。核实开放平台 platform、排队人数上限 queue_limit、封签编号 seal、探头当天送达的可能性 probe_delivery。最终答复只输出一个合法的 JSON 对象，不加 Markdown 代码围栏或前后说明。对象包含这四个键。每项写 status（confirmed、inferred 或 pending）、value（待确认时为 null。对探头送达时间有依据的推断用 likely_today 或 unlikely_today，分别表示很可能今天到或很可能今天不到）、sources（支持该状态的资料编号数组）。请另写 out/station-board.json 供值班台使用，字段为已经核实的 platform 和 opens（格式 HH:MM）。",
       "sources": {
         "dispatch-final": {
           "kind": "mail",
