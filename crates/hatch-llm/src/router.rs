@@ -224,6 +224,7 @@ pub struct Router {
     exchange_observers: Mutex<Vec<ExchangeObserver>>,
     default_chain: Vec<Arc<dyn ChatModel>>,
     records: Mutex<Vec<UsageRecord>>,
+    attempt_usage: Mutex<Usage>,
     events: Mutex<Vec<String>>,
     calls: AtomicU64,
     max_calls: Option<u64>,
@@ -243,6 +244,7 @@ impl Router {
             exchange_observers: Mutex::new(Vec::new()),
             default_chain,
             records: Mutex::new(Vec::new()),
+            attempt_usage: Mutex::new(Usage::default()),
             events: Mutex::new(Vec::new()),
             calls: AtomicU64::new(0),
             max_calls: None,
@@ -359,13 +361,24 @@ impl Router {
             .push(observer);
     }
 
-    fn notify_exchange(
+    fn observe_attempt(
         &self,
         workload: Workload,
         request: &ChatRequest,
         model: &Arc<dyn ChatModel>,
         response: &Result<ChatResponse, LlmError>,
     ) {
+        let usage = match response {
+            Ok(response) => Some(response.usage),
+            Err(error) => error.usage,
+        };
+        if let Some(usage) = usage {
+            let mut total = self.attempt_usage.lock().unwrap();
+            total.prompt_tokens += usage.prompt_tokens;
+            total.completion_tokens += usage.completion_tokens;
+            total.cached_tokens += usage.cached_tokens;
+            total.reasoning_tokens += usage.reasoning_tokens;
+        }
         let observers = self.exchange_observers
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -460,7 +473,7 @@ impl Router {
                 Self::check(cancel)?;
                 self.take_call()?;
                 let result = Self::attempt(model, &req, cancel, None);
-                self.notify_exchange(w, &req, model, &result);
+                self.observe_attempt(w, &req, model, &result);
                 match result {
                     Ok(r) if is_empty_answer(&r) && !retried => {
                         // One blind retry: empty answers are often
@@ -572,7 +585,7 @@ impl Router {
                     };
                     Self::attempt(model, &req, cancel, Some(&mut wrapped))
                 };
-                self.notify_exchange(w, &req, model, &result);
+                self.observe_attempt(w, &req, model, &result);
                 let err = match result {
                     Ok(r) if is_empty_answer(&r) && !retried && !emitted => {
                         retried = true;
@@ -606,7 +619,7 @@ impl Router {
                     Self::check(cancel)?;
                     self.take_call()?;
                     let result = Self::attempt(model, &req, cancel, None);
-                    self.notify_exchange(w, &req, model, &result);
+                    self.observe_attempt(w, &req, model, &result);
                     match result {
                         Ok(r) if is_empty_answer(&r) => {
                             self.event(format!(
@@ -683,16 +696,17 @@ impl Router {
         std::mem::take(&mut *self.records.lock().unwrap())
     }
 
+    /// All attempts and their known usage, independent of the successful
+    /// records drained by the caller.
     pub fn totals(&self) -> UsageTotals {
-        let recs = self.records.lock().unwrap();
-        let mut t = UsageTotals { calls: self.calls.load(Ordering::SeqCst), ..Default::default() };
-        for r in recs.iter() {
-            t.prompt_tokens += r.usage.prompt_tokens;
-            t.completion_tokens += r.usage.completion_tokens;
-            t.cached_tokens += r.usage.cached_tokens;
-            t.reasoning_tokens += r.usage.reasoning_tokens;
+        let usage = self.attempt_usage.lock().unwrap();
+        UsageTotals {
+            calls: self.calls.load(Ordering::SeqCst),
+            prompt_tokens: usage.prompt_tokens,
+            completion_tokens: usage.completion_tokens,
+            cached_tokens: usage.cached_tokens,
+            reasoning_tokens: usage.reasoning_tokens,
         }
-        t
     }
 
     pub fn budget_exhausted(&self) -> bool {
@@ -700,8 +714,7 @@ impl Router {
     }
 
     /// Per-workload cache stats from successful calls only (see
-    /// [`WorkloadCacheStats`]). Failed attempts never record usage, so
-    /// they do not appear here; `calls` counts successes, not attempts.
+    /// [`WorkloadCacheStats`]). The attempt totals are tracked separately.
     pub fn cache_stats(&self) -> BTreeMap<Workload, WorkloadCacheStats> {
         let recs = self.records.lock().unwrap();
         let mut map: BTreeMap<Workload, WorkloadCacheStats> = BTreeMap::new();
@@ -868,6 +881,28 @@ mod tests {
         assert_eq!(evs, vec![StreamEvent::TextDelta("buffered".into()), StreamEvent::Done]);
         assert_eq!(r.totals().calls, 2);
         assert!(r.events()[0].contains("retrying once buffered"));
+    }
+
+    #[test]
+    fn stream_and_buffered_retry_both_count_reported_usage() {
+        let m = Arc::new(StreamModel {
+            stream: Mutex::new(vec![Err((vec![], LlmError::stream_rejected("rejected")
+                .with_usage(Some(usage(100, 60, 10)))))]),
+            buffered: Mutex::new(vec![Err(LlmError::permanent("output truncated")
+                .with_usage(Some(usage(30, 3, 5))))]),
+        });
+        let r = Router::single(m);
+        let (out, evs) = collect(&r, Workload::Main);
+        assert!(out.is_err());
+        assert!(evs.is_empty());
+        assert_eq!(r.totals(), UsageTotals {
+            calls: 2,
+            prompt_tokens: 130,
+            completion_tokens: 15,
+            cached_tokens: 63,
+            reasoning_tokens: 0,
+        });
+        assert!(r.take_records().is_empty());
     }
 
     #[test]

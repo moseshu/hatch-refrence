@@ -18,7 +18,6 @@ use serde_json::Value;
 pub(crate) struct ResponsesStreamState {
     text: String,
     calls: Vec<ToolCall>,
-    usage: Usage,
     model: String,
     final_response: Option<Value>,
 }
@@ -52,14 +51,14 @@ impl ResponsesStreamState {
             }
             "response.completed" | "response.incomplete" => {
                 if let Some(r) = v.get("response") {
-                    self.usage = parse_usage(r.get("usage"));
                     self.final_response = Some(r.clone());
                 }
                 return Ok(false);
             }
             "response.failed" | "error" => {
                 let detail = v.pointer("/response/error").or_else(|| v.get("error")).or_else(|| v.get("message"));
-                return Err(LlmError::permanent(format!("stream error: {}", detail.cloned().unwrap_or(Value::Null))));
+                let usage = parse_usage(v.pointer("/response/usage")).or_else(|| parse_usage(v.get("usage")));
+                return Err(LlmError::permanent(format!("stream error: {}", detail.cloned().unwrap_or(Value::Null))).with_usage(usage));
             }
             _ => {}
         }
@@ -71,12 +70,12 @@ impl ResponsesStreamState {
             Some(v) => OpenAiResponses::parse_response(&v)?,
             None => {
                 if self.text.trim().is_empty() && self.calls.is_empty() {
-                    return Err(truncation_error("stream ended without output", self.usage.completion_tokens, self.usage.reasoning_tokens));
+                    return Err(truncation_error("stream ended without output", None));
                 }
                 ChatResponse {
                     content: if self.text.is_empty() { None } else { Some(self.text) },
                     tool_calls: self.calls,
-                    usage: self.usage,
+                    usage: Usage::default(),
                     model: self.model,
                 }
             }

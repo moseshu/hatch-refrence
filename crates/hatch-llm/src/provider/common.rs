@@ -1,6 +1,6 @@
 //! Helpers shared by the HTTP providers.
 
-use crate::LlmError;
+use crate::{LlmError, Usage};
 use serde_json::{json, Value};
 
 /// Tool-call arguments that arrive as a JSON *string* (Chat Completions,
@@ -17,10 +17,11 @@ pub(crate) fn parse_arguments(raw: Option<&Value>) -> Value {
 
 /// The model hit its output limit before producing any answer — typical of
 /// reasoning models whose hidden thinking used up the whole budget.
-pub(crate) fn truncation_error(detail: &str, completion_tokens: u64, reasoning_tokens: u64) -> LlmError {
+pub(crate) fn truncation_error(detail: &str, usage: Option<Usage>) -> LlmError {
+    let Usage { completion_tokens, reasoning_tokens, .. } = usage.unwrap_or_default();
     LlmError::permanent(format!(
         "output truncated before any answer ({detail}, completion_tokens={completion_tokens}, reasoning_tokens={reasoning_tokens}); raise max_tokens or lower reasoning_effort"
-    ))
+    )).with_usage(usage)
 }
 
 /// Read a `u64` at a JSON pointer below `v`, defaulting to 0.

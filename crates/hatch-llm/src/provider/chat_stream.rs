@@ -26,22 +26,22 @@ pub(crate) struct ChatStreamState {
     text: String,
     calls: BTreeMap<u64, PartialCall>,
     finish: String,
-    usage: Usage,
+    usage: Option<Usage>,
     model: String,
 }
 
 impl ChatStreamState {
     pub(crate) fn on_chunk(&mut self, v: &Value, sink: &mut StreamSink<'_>) -> Result<(), LlmError> {
+        if let Some(usage) = parse_usage(v.get("usage")) {
+            self.usage = Some(usage);
+        }
         if let Some(err) = v.get("error") {
-            return Err(LlmError::permanent(format!("stream error: {err}")));
+            return Err(LlmError::permanent(format!("stream error: {err}")).with_usage(self.usage));
         }
         if let Some(m) = v.get("model").and_then(Value::as_str) {
             if self.model.is_empty() {
                 self.model = m.to_string();
             }
-        }
-        if v.get("usage").is_some_and(|u| !u.is_null()) {
-            self.usage = parse_usage(v.get("usage"));
         }
         let Some(choices) = v.get("choices").and_then(Value::as_array) else {
             return Ok(());
@@ -89,13 +89,13 @@ impl ChatStreamState {
             })
             .collect();
         if self.finish == "length" && self.text.trim().is_empty() && tool_calls.is_empty() {
-            return Err(truncation_error("finish_reason=length", self.usage.completion_tokens, self.usage.reasoning_tokens));
+            return Err(truncation_error("finish_reason=length", self.usage));
         }
         sink(StreamEvent::Done);
         Ok(ChatResponse {
             content: if self.text.is_empty() { None } else { Some(self.text) },
             tool_calls,
-            usage: self.usage,
+            usage: self.usage.unwrap_or_default(),
             model: self.model,
         })
     }
@@ -152,8 +152,18 @@ mod tests {
 
     #[test]
     fn empty_truncated_stream_is_an_error() {
-        let sse = "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"length\"}],\"usage\":{\"completion_tokens\":30,\"completion_tokens_details\":{\"reasoning_tokens\":30}}}\n\n";
+        let sse = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"length\"}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":17,\"completion_tokens\":30,\"completion_tokens_details\":{\"reasoning_tokens\":30}}}\n\n"
+        );
         let (r, _) = run(sse);
-        assert!(r.unwrap_err().message.contains("reasoning_tokens=30"));
+        let error = r.unwrap_err();
+        assert!(error.message.contains("reasoning_tokens=30"));
+        assert_eq!(error.usage, Some(Usage {
+            prompt_tokens: 17,
+            completion_tokens: 30,
+            reasoning_tokens: 30,
+            ..Default::default()
+        }));
     }
 }

@@ -40,6 +40,8 @@ pub struct Exchange {
     pub settings: Value,
     pub response: Option<Response>,
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_usage: Option<Usage>,
     pub redacted_response: bool,
 }
 
@@ -128,7 +130,7 @@ impl Capture {
             })
         }).collect();
         let mut redacted_response = false;
-        let (response, error) = match response {
+        let (response, error, error_usage) = match response {
             Ok(value) => {
                 let content = value.content.as_deref().map(secrets::redact);
                 let tool_calls = safe_calls(&value.tool_calls);
@@ -140,9 +142,10 @@ impl Capture {
                         usage: value.usage,
                     }),
                     None,
+                    None,
                 )
             }
-            Err(err) => (None, Some(secrets::redact(&err.message))),
+            Err(err) => (None, Some(secrets::redact(&err.message)), err.usage),
         };
         trace.exchanges.push(Exchange {
             router_id: router_budget.0,
@@ -171,6 +174,7 @@ impl Capture {
             }),
             response,
             error,
+            error_usage,
             redacted_response,
         });
     }
@@ -204,11 +208,13 @@ impl Capture {
         };
         let mut activity = crate::scorecard::Activity::default();
         for exchange in &trace.exchanges {
+            if let Some(usage) = exchange.response.as_ref().map(|r| r.usage).or(exchange.error_usage) {
+                totals.prompt_tokens += usage.prompt_tokens;
+                totals.completion_tokens += usage.completion_tokens;
+                totals.cached_tokens += usage.cached_tokens;
+                totals.reasoning_tokens += usage.reasoning_tokens;
+            }
             if let Some(response) = &exchange.response {
-                totals.prompt_tokens += response.usage.prompt_tokens;
-                totals.completion_tokens += response.usage.completion_tokens;
-                totals.cached_tokens += response.usage.cached_tokens;
-                totals.reasoning_tokens += response.usage.reasoning_tokens;
                 activity.tool_steps += usize::from(!response.tool_calls.is_empty());
                 for call in &response.tool_calls {
                     match call.name.as_str() {
