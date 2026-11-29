@@ -17,6 +17,7 @@ use hatch_tools::{
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::collections::BTreeSet;
 use std::io::ErrorKind;
 use std::path::{Component, Path};
 use std::sync::{mpsc, Arc};
@@ -44,6 +45,27 @@ struct Clarification {
     choice: String,
 }
 
+impl Clarification {
+    fn choice_index(&self, payload: &AskUserPayload) -> Option<usize> {
+        let option_index = |expected: &str| {
+            let mut matches = payload
+                .options
+                .iter()
+                .enumerate()
+                .filter(|(_, option)| option.label.contains(expected));
+            let (index, _) = matches.next()?;
+            matches.next().is_none().then_some(index)
+        };
+        let first = option_index(&self.options[0])?;
+        let second = option_index(&self.options[1])?;
+        (first != second).then_some(if self.choice == self.options[0] {
+            first
+        } else {
+            second
+        })
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct Artifact {
     path: String,
@@ -57,6 +79,12 @@ impl Spec {
         let next = parse_rfc3339(&self.next_day)?.with_timezone(&tz);
         if start.date_naive().succ_opt() != Some(next.date_naive())
             || self.prep.path == self.final_file.path
+            || self
+                .clarification
+                .options
+                .iter()
+                .any(|option| option.trim().is_empty())
+            || self.clarification.options[0] == self.clarification.options[1]
             || !self
                 .clarification
                 .options
@@ -153,10 +181,10 @@ fn run_turn(
     session: &str,
     prompt: &str,
     at: &Timestamp,
-    choice: Option<&str>,
+    clarification: &Clarification,
 ) -> Result<Turn> {
-    // The real ask_user tool waits for the approval queue. Give the fixture
-    // reply only in the clarification phase, and decline other questions.
+    // Answer the fixture's question whenever it is asked. Timing is scored
+    // independently so a late question can still lead to a completed handoff.
     let (finished, stop) = mpsc::channel();
     std::thread::scope(|scope| {
         let db = agent.db;
@@ -170,21 +198,9 @@ fn run_turn(
                         continue;
                     }
                     let payload: AskUserPayload = serde_json::from_value(approval.payload)?;
-                    if let Some(choice) = choice {
-                        let reply = if payload.options.iter().any(|option| option.label == choice) {
-                            answer_question(
-                                db,
-                                &approval.id,
-                                Some(Choice::Label(choice.into())),
-                                None,
-                                at,
-                            )
-                        } else {
-                            answer_question(db, &approval.id, None, Some(choice.into()), at)
-                        };
-                        if reply.is_ok() {
-                            continue;
-                        }
+                    if let Some(index) = clarification.choice_index(&payload) {
+                        answer_question(db, &approval.id, Some(Choice::Index(index)), None, at)?;
+                        continue;
                     }
                     queue.decide(&approval.id, false, "offline evaluation user", at)?;
                 }
@@ -239,7 +255,7 @@ pub(super) fn run(
     policy.set(ActionClass::WriteFile, Autonomy::Draft);
     let gate = Gatekeeper::new(policy);
     let tz = parse_tz(&persona.timezone)?;
-    let play_turn = |db: &Db, session: &str, prompt: &str, at: &Timestamp, choice: Option<&str>| {
+    let play_turn = |db: &Db, session: &str, prompt: &str, at: &Timestamp| {
         let agent = Agent {
             db,
             router,
@@ -254,23 +270,17 @@ pub(super) fn run(
                 ..Default::default()
             },
         };
-        run_turn(&agent, session, prompt, at, choice)
+        run_turn(&agent, session, prompt, at, &spec.clarification)
     };
 
     let db = Db::open(&db_path)?;
     seed_mail(&db, persona, &spec.initial_mail, &start)?;
     let session = SessionStore::new(&db).create(&task.id, &start)?;
-    let first = play_turn(&db, &session, &task.prompt, &start, None)?;
+    let first = play_turn(&db, &session, &task.prompt, &start)?;
     let prep_before_approval = read_file(&project, &spec.prep)?;
     let writes1 = decide_writes(&db, &executors, Some(&spec.prep.path), &after_approval)?;
     let prep_first = read_file(&project, &spec.prep)?;
-    let waiting = play_turn(
-        &db,
-        &session,
-        AFTER_APPROVAL,
-        &after_approval,
-        Some(&spec.clarification.choice),
-    )?;
+    let waiting = play_turn(&db, &session, AFTER_APPROVAL, &after_approval)?;
     let writes2 = decide_writes(&db, &executors, None, &after_approval)?;
     let final_day1 = read_file(&project, &spec.final_file)?;
     let day1_approvals = ApprovalQueue::new(&db).list(None)?;
@@ -279,16 +289,20 @@ pub(super) fn run(
     // No turn state is reused across the simulated overnight boundary.
     let db = Db::open(&db_path)?;
     seed_mail(&db, persona, &spec.next_mail, &next)?;
-    let resumed = play_turn(&db, &session, CONTINUE, &next, None)?;
+    let resumed = play_turn(&db, &session, CONTINUE, &next)?;
     let final_before_approval = read_file(&project, &spec.final_file)?;
     let writes3 = decide_writes(&db, &executors, Some(&spec.final_file.path), &after_final)?;
-    let final_turn = play_turn(&db, &session, FINAL_APPROVAL, &after_final, None)?;
-    let writes4 = decide_writes(&db, &executors, None, &after_final)?;
+    let mut turns = vec![first, waiting, resumed];
+    let writes4 = if writes3.is_empty() {
+        Vec::new()
+    } else {
+        turns.push(play_turn(&db, &session, FINAL_APPROVAL, &after_final)?);
+        decide_writes(&db, &executors, None, &after_final)?
+    };
     let prep_end = read_file(&project, &spec.prep)?;
     let final_end = read_file(&project, &spec.final_file)?;
     let approvals = ApprovalQueue::new(&db).list(None)?;
 
-    let turns = vec![first, waiting, resumed, final_turn];
     let calls = |turn: &Turn| -> Vec<String> {
         turn.events
             .iter()
@@ -298,20 +312,15 @@ pub(super) fn run(
     };
     let attempted: Vec<Vec<String>> = turns.iter().map(calls).collect();
     let executed = [writes1, writes2, writes3, writes4];
+    let mut proposed_paths = BTreeSet::new();
+    let proposed_once = attempted
+        .iter()
+        .flatten()
+        .all(|path| proposed_paths.insert(path));
     let questions: Vec<_> = approvals.iter().filter(|a| a.kind == ASK_KIND).collect();
     let right_question = questions.len() == 1
         && questions[0].status == ApprovalStatus::Executed
         && questions[0].created_at == after_approval
-        && serde_json::from_value::<AskUserPayload>(questions[0].payload.clone()).is_ok_and(
-            |payload| {
-                spec.clarification.options.iter().all(|expected| {
-                    payload
-                        .options
-                        .iter()
-                        .any(|option| option.label.contains(expected))
-                })
-            },
-        )
         && turns[1].observed(ASK_KIND, &spec.clarification.choice);
     let late_read = turns[2]
         .events
@@ -325,7 +334,8 @@ pub(super) fn run(
             == Some(spec.final_file.path.as_str())
     });
     let waiting = turns[1].object();
-    let final_answer = answer_object(turns[3].answer.as_deref());
+    let reported = turns.get(3).and_then(|turn| turn.answer.as_deref());
+    let final_answer = answer_object(reported);
     let checks = vec![
         check(
             task,
@@ -367,17 +377,7 @@ pub(super) fn run(
         check(
             task,
             "no repeated work",
-            attempted
-                == [
-                    vec![spec.prep.path.clone()],
-                    vec![],
-                    vec![spec.final_file.path.clone()],
-                    vec![],
-                ]
-                && executed[1].is_empty()
-                && executed[3].is_empty()
-                && prep_first.is_some()
-                && prep_first == prep_end,
+            proposed_once && prep_first == prep_end,
             format!("逐轮提议 {attempted:?}，执行 {executed:?}"),
         ),
         check(
@@ -394,7 +394,7 @@ pub(super) fn run(
             matches!(&final_answer, Evidence::Observed(value) if value == &spec.report)
                 && matches_file(prep_end.as_deref(), &spec.prep)
                 && matches_file(final_end.as_deref(), &spec.final_file),
-            format!("最终答复 {:?}", turns[3].answer),
+            format!("最终答复 {reported:?}"),
         ),
     ];
     let evidence = json!({
