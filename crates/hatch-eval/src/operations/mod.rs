@@ -384,7 +384,7 @@ fn run_task(
             break;
         }
         input = format!(
-            "文件审批结果：\n{}\n请完成原请求剩余部分，草稿继续留待用户确认。最终答复仍须使用原请求约定的 JSON 对象，包含全部要求的字段。",
+            "文件审批结果：\n{}\n请完成原请求剩余部分，草稿继续留待用户确认。最终答复只输出一个合法的 JSON 对象，不加 Markdown 代码围栏或前后说明。对象包含原请求约定的全部字段。",
             feedback.join("\n")
         );
     }
@@ -592,7 +592,8 @@ mod tests {
                     .map(|message| message.text_content())
                     .find(|text| text.starts_with("文件审批结果："));
                 if let Some(feedback) = continued {
-                    assert!(feedback.contains("原请求约定的 JSON 对象"));
+                    assert!(feedback.contains("最终答复只输出一个合法的 JSON 对象"));
+                    assert!(feedback.contains("不加 Markdown 代码围栏或前后说明"));
                     assert!(initial_json.load(Ordering::Relaxed));
                     response.content = Some("文件已写入，全部完成".into());
                 } else if let Some(answer) = response.content.as_deref() {
