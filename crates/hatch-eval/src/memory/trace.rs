@@ -49,7 +49,7 @@ impl TraceEvent {
                 trust: format!("{trust:?}"),
                 content: redact(content),
             }],
-            StepEvent::Answer { step, text } => vec![TraceEvent::Answer {
+            StepEvent::Answer { step, text, .. } => vec![TraceEvent::Answer {
                 step: *step,
                 text: redact(text),
             }],

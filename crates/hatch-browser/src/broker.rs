@@ -138,7 +138,9 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 impl Broker {
     pub fn new(cfg: BrowserConfig) -> Broker {
         let proxied = ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"].iter().any(|k| std::env::var(k).is_ok_and(|v| !v.trim().is_empty()));
-        let policy = Arc::new(UrlPolicy::new(cfg.allow_loopback, cfg.blocklist.clone(), proxied));
+        let mut policy = UrlPolicy::new(cfg.allow_loopback, cfg.blocklist.clone(), proxied);
+        policy.local_site_port = cfg.local_site_port;
+        let policy = Arc::new(policy);
         Broker { cfg, policy, browsers: Mutex::new(HashMap::new()), tabs: Mutex::new(HashMap::new()), browser_conns: Mutex::new(HashMap::new()), downloads: Mutex::new(HashMap::new()) }
     }
 

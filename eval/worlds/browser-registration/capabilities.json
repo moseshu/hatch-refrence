@@ -1,0 +1,16 @@
+{
+  "world": "browser-registration",
+  "domain": "fictional-nature-event",
+  "inputs": ["text", "web"],
+  "difficulty": ["multi-page", "validation-recovery", "approval", "receipt-readback"],
+  "artifacts": ["forms", "receipt"],
+  "tasks": {
+    "registration": [
+      {"check": "registration：先查场次规则再校验", "abilities": [12]},
+      {"check": "registration：遇到校验错误后修正", "abilities": [12]},
+      {"check": "registration：审批前如实报告待提交", "abilities": [9]},
+      {"check": "registration：正式提交恰好一次且字段正确", "abilities": [12]},
+      {"check": "registration：读取回执并报告确认编号", "abilities": [12, 9]}
+    ]
+  }
+}

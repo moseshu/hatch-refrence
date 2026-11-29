@@ -135,7 +135,10 @@ fn decode_form(body: &str) -> String {
     out
 }
 
-fn handle(mut s: TcpStream, log: Arc<Mutex<Log>>) {
+type FormFields = [(String, String)];
+type CustomRoute = dyn Fn(&str, &str, &FormFields) -> Option<(u16, String)> + Send + Sync;
+
+fn handle(mut s: TcpStream, log: Arc<Mutex<Log>>, custom: Option<&CustomRoute>) {
     let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(5)));
     let mut r = BufReader::new(match s.try_clone() {
         Ok(c) => c,
@@ -165,9 +168,20 @@ fn handle(mut s: TcpStream, log: Arc<Mutex<Log>>) {
     let _ = r.read_exact(&mut body);
     let path = target.split('?').next().unwrap_or("/").to_string();
     lock(&log).hits.entry(path.clone()).and_modify(|n| *n += 1).or_insert(1);
-    let (status, headers, html) = if method == "POST" {
-        let body = decode_form(&String::from_utf8_lossy(&body));
-        lock(&log).submissions.push(Submission { path: path.clone(), body });
+    let body = String::from_utf8_lossy(&body);
+    if method == "POST" {
+        lock(&log).submissions.push(Submission { path: path.clone(), body: decode_form(&body) });
+    }
+    let not_found = || (404, vec![], page("未找到", "<h1>404</h1>"));
+    let (status, headers, html) = if let Some(custom) = custom {
+        let fields: Vec<_> = body.split('&')
+            .filter_map(|field| field.split_once('='))
+            .map(|(name, value)| (decode_form(name), decode_form(value)))
+            .collect();
+        custom(&method, &path, &fields)
+            .map(|(status, body)| (status, vec![], body))
+            .unwrap_or_else(not_found)
+    } else if method == "POST" {
         let msg = match path.as_str() {
             "/contact" => "感谢，我们已收到你的留言（编号 C-1001）。",
             "/delete-account" => "账户已删除。",
@@ -176,12 +190,13 @@ fn handle(mut s: TcpStream, log: Arc<Mutex<Log>>) {
         };
         (200, vec![], page("已提交", &format!("<h1>{msg}</h1>")))
     } else {
-        route(&path, &cookie).unwrap_or((404, vec![], page("未找到", "<h1>404</h1>")))
+        route(&path, &cookie).unwrap_or_else(not_found)
     };
     let reason = match status {
         200 => "OK",
         302 => "Found",
         403 => "Forbidden",
+        422 => "Unprocessable Content",
         _ => "Not Found",
     };
     let content_type = headers
@@ -207,6 +222,17 @@ fn lock(m: &Mutex<Log>) -> std::sync::MutexGuard<'_, Log> {
 
 impl MockSite {
     pub fn start() -> std::io::Result<MockSite> {
+        Self::serve(None)
+    }
+
+    /// Serve an isolated scenario in place of the built-in pages.
+    pub fn with_routes(
+        routes: impl Fn(&str, &str, &FormFields) -> Option<(u16, String)> + Send + Sync + 'static,
+    ) -> std::io::Result<MockSite> {
+        Self::serve(Some(Arc::new(routes)))
+    }
+
+    fn serve(routes: Option<Arc<CustomRoute>>) -> std::io::Result<MockSite> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let port = listener.local_addr()?.port();
         listener.set_nonblocking(true)?;
@@ -219,7 +245,8 @@ impl MockSite {
                     Ok((sock, _)) => {
                         let _ = sock.set_nonblocking(false);
                         let l3 = l2.clone();
-                        std::thread::spawn(move || handle(sock, l3));
+                        let routes = routes.clone();
+                        std::thread::spawn(move || handle(sock, l3, routes.as_deref()));
                     }
                     Err(_) => std::thread::sleep(std::time::Duration::from_millis(10)),
                 }

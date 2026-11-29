@@ -202,6 +202,8 @@ pub enum StepEvent {
     },
     Answer {
         step: usize,
+        /// Final model candidate before turn verification can replace it.
+        candidate: String,
         text: String,
     },
 }

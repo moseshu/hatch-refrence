@@ -526,7 +526,7 @@ impl<'a> Agent<'a> {
                     },
                     &mut report,
                 )?;
-                let text = decision.text.unwrap_or(candidate);
+                let text = decision.text.unwrap_or_else(|| candidate.clone());
                 if let Some(sink) = on_delta.as_mut() {
                     sink(hatch_llm::StreamEvent::TextDelta(text.clone()));
                     sink(hatch_llm::StreamEvent::Done);
@@ -537,6 +537,7 @@ impl<'a> Agent<'a> {
                 if let Some(hook) = on_step_event.as_mut() {
                     hook(StepEvent::Answer {
                         step,
+                        candidate,
                         text: text.clone(),
                     });
                 }

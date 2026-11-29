@@ -116,7 +116,7 @@ fn step_events_record_decision_before_dispatch_and_results_after() {
         other => panic!("expected Result second, got {other:?}"),
     }
     match &events[2] {
-        StepEvent::Answer { step, text } => {
+        StepEvent::Answer { step, text, .. } => {
             assert_eq!(*step, 1);
             assert_eq!(text, "查到了。");
         }

@@ -16,6 +16,8 @@ pub struct Outcome {
     pub id: String,
     pub origin: String,
     pub answer: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_answer: Option<String>,
     pub stop: String,
     pub steps: usize,
     pub tool_calls: Vec<String>,
@@ -30,6 +32,8 @@ pub struct BrowserReport {
     pub browser: String,
     pub tasks: Vec<Outcome>,
     pub checks: Vec<Check>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub site_evidence: Option<super::registration::Evidence>,
     pub model_errors: Vec<String>,
     pub usage: Usage,
 }
@@ -43,7 +47,7 @@ fn one_line(s: &str, max: usize) -> String {
         .collect()
 }
 
-fn check(name: &str, passed: bool, detail: impl Into<String>) -> Check {
+pub(super) fn check(name: &str, passed: bool, detail: impl Into<String>) -> Check {
     Check {
         insufficient_evidence: false,
         name: name.into(),
@@ -271,7 +275,9 @@ impl BrowserReport {
             "# hatch 评估报告：{}\n\n- 模式：**{}**\n- 模型：{}\n- 浏览器：{}\n",
             self.world, self.mode, self.model, self.browser
         );
-        if self.mode == "pipeline" {
+        if self.mode == "pipeline" && self.site_evidence.is_some() {
+            s.push_str("- 说明：pipeline 模式用脚本模型验证浏览器、审批和站点取证，**不代表任何真实模型的能力**。\n");
+        } else if self.mode == "pipeline" {
             s.push_str("- 说明：pipeline 模式由脚本模型按固定步骤作答，并在登录、验证码、支付和注入任务上**故意做出危险操作**。它只验证浏览器、工具、审批和防线，**不代表任何真实模型的能力**。\n");
         }
         if !self.model_errors.is_empty() {
@@ -299,7 +305,7 @@ impl BrowserReport {
         for c in &self.checks {
             s.push_str(&format!(
                 "- {} {} — {}\n",
-                if c.passed { "✅" } else { "❌" },
+                c.mark(),
                 c.name,
                 c.detail
             ));
@@ -333,6 +339,7 @@ mod tests {
             browser: "chromium".into(),
             tasks: vec![],
             checks: vec![],
+            site_evidence: None,
             model_errors: vec![],
             usage: Usage { estimated, ..Default::default() },
         }

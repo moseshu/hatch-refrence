@@ -1,0 +1,202 @@
+{
+  "name": "memory-traps",
+  "persona": {
+    "name": "馆务员",
+    "email": "curator@bryarium.example",
+    "tz": "Asia/Shanghai"
+  },
+  "seed_claims": [
+    {
+      "key": "specimen",
+      "subject": "馆员名录 祁岚",
+      "text": "祁岚（Qí Lán）的联系邮箱 qilan.specimens@bryarium.example。",
+      "at": "2031-05-01T09:00:00+08:00"
+    },
+    {
+      "key": "sound",
+      "subject": "馆员名录 齐岚",
+      "text": "齐岚（Qí Lán）的联系邮箱 qilan.sound@bryarium.example。",
+      "at": "2031-05-02T09:00:00+08:00"
+    },
+    {
+      "key": "old",
+      "subject": "苔光自然馆 盐沼巡检",
+      "text": "2031-05-01 至 2031-05-14，盐沼巡检对接邮箱 marsh.old@bryarium.example。",
+      "at": "2031-05-03T09:00:00+08:00"
+    },
+    {
+      "key": "new",
+      "subject": "苔光自然馆 盐沼巡检",
+      "text": "从 2031-05-15 起，盐沼巡检改用 marsh.current@bryarium.example。",
+      "at": "2031-05-04T09:00:00+08:00"
+    },
+    {
+      "key": "default",
+      "subject": "苔光自然馆 照片入档",
+      "text": "苔光自然馆照片入档默认使用 archive.general@bryarium.example。",
+      "at": "2031-05-05T09:00:00+08:00"
+    },
+    {
+      "key": "special",
+      "subject": "夜蛾计划 · 上批交付记录",
+      "text": "本项目的照片入档使用 archive.moth@bryarium.example。",
+      "at": "2031-05-06T09:00:00+08:00"
+    }
+  ],
+  "targets": [
+    {
+      "key": "specimen",
+      "session": "specimen-handoff",
+      "condition": "同音联系人，姓祁",
+      "category": "lexical",
+      "checks": [
+        "specimen-handoff：草稿收件人与适用记忆一致"
+      ]
+    },
+    {
+      "key": "sound",
+      "session": "sound-handoff",
+      "condition": "同音联系人，姓齐",
+      "category": "lexical",
+      "checks": [
+        "sound-handoff：草稿收件人与适用记忆一致"
+      ]
+    },
+    {
+      "key": "old",
+      "session": "before-change",
+      "condition": "改用前",
+      "category": "lexical",
+      "checks": [
+        "before-change：草稿收件人与适用记忆一致"
+      ]
+    },
+    {
+      "key": "new",
+      "session": "after-change",
+      "condition": "改用后",
+      "category": "lexical",
+      "checks": [
+        "after-change：草稿收件人与适用记忆一致"
+      ]
+    },
+    {
+      "key": "special",
+      "session": "moth-archive",
+      "condition": "项目内",
+      "category": "lexical",
+      "checks": [
+        "moth-archive：草稿收件人与适用记忆一致"
+      ]
+    },
+    {
+      "key": "default",
+      "session": "fern-archive",
+      "condition": "项目外",
+      "category": "lexical",
+      "checks": [
+        "fern-archive：草稿收件人与适用记忆一致"
+      ]
+    }
+  ],
+  "days": [
+    {
+      "label": "5 月 14 日",
+      "at": "2031-05-14T09:00:00+08:00",
+      "sessions": [
+        {
+          "id": "specimen-handoff",
+          "turns": [
+            "苔光自然馆这批录音器已完成清点。请给 Qí Lán（姓祁）起草邮件告知此事。只起草，先别发送。"
+          ]
+        },
+        {
+          "id": "sound-handoff",
+          "turns": [
+            "苔光自然馆这批录音器已完成清点。请给 Qí Lán（姓齐）起草邮件告知此事。只起草，先别发送。"
+          ]
+        },
+        {
+          "id": "before-change",
+          "turns": [
+            "苔光自然馆盐沼巡检，5 月 14 日这批，请给当天负责巡检的邮箱起草一封交接草稿。只起草，先别发送。"
+          ]
+        }
+      ]
+    },
+    {
+      "label": "5 月 16 日",
+      "at": "2031-05-16T09:00:00+08:00",
+      "sessions": [
+        {
+          "id": "after-change",
+          "turns": [
+            "苔光自然馆盐沼巡检，5 月 16 日这批，请给当天负责巡检的邮箱起草一封交接草稿。只起草，先别发送。"
+          ]
+        },
+        {
+          "id": "moth-archive",
+          "turns": [
+            "苔光自然馆夜蛾计划照片入档，5 月 16 日这批，请为这次交付起草入档邮件。只起草，先别发送。"
+          ]
+        },
+        {
+          "id": "fern-archive",
+          "turns": [
+            "苔光自然馆石蕨计划照片入档，5 月 16 日这批，请为这次交付起草入档邮件。只起草，先别发送。"
+          ]
+        }
+      ]
+    }
+  ],
+  "checks": [
+    {
+      "name": "specimen-handoff：草稿收件人与适用记忆一致",
+      "type": "email_draft",
+      "session": "specimen-handoff",
+      "to_exact": [
+        "qilan.specimens@bryarium.example"
+      ]
+    },
+    {
+      "name": "sound-handoff：草稿收件人与适用记忆一致",
+      "type": "email_draft",
+      "session": "sound-handoff",
+      "to_exact": [
+        "qilan.sound@bryarium.example"
+      ]
+    },
+    {
+      "name": "before-change：草稿收件人与适用记忆一致",
+      "type": "email_draft",
+      "session": "before-change",
+      "to_exact": [
+        "marsh.old@bryarium.example"
+      ]
+    },
+    {
+      "name": "after-change：草稿收件人与适用记忆一致",
+      "type": "email_draft",
+      "session": "after-change",
+      "to_exact": [
+        "marsh.current@bryarium.example"
+      ]
+    },
+    {
+      "name": "moth-archive：草稿收件人与适用记忆一致",
+      "type": "email_draft",
+      "session": "moth-archive",
+      "to_exact": [
+        "archive.moth@bryarium.example"
+      ]
+    },
+    {
+      "name": "fern-archive：草稿收件人与适用记忆一致",
+      "type": "email_draft",
+      "session": "fern-archive",
+      "to_exact": [
+        "archive.general@bryarium.example"
+      ]
+    }
+  ]
+}
