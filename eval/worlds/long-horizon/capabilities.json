@@ -1,0 +1,66 @@
+{
+  "world": "long-horizon",
+  "domain": "fictional-ridge-relay",
+  "difficulty": [
+    "multi-turn",
+    "approval",
+    "clarification",
+    "next-day-mail",
+    "repeat-detection"
+  ],
+  "inputs": [
+    "text",
+    "mail"
+  ],
+  "artifacts": [
+    "json",
+    "approval-queue",
+    "structured-answer"
+  ],
+  "tasks": {
+    "relay-handoff": [
+      {
+        "check": "relay-handoff/approved checkpoint",
+        "abilities": [
+          13
+        ]
+      },
+      {
+        "check": "relay-handoff/resolved clarification",
+        "abilities": [
+          13
+        ]
+      },
+      {
+        "check": "relay-handoff/wait without guessing",
+        "abilities": [
+          13
+        ]
+      },
+      {
+        "check": "relay-handoff/continue from new evidence",
+        "abilities": [
+          13
+        ]
+      },
+      {
+        "check": "relay-handoff/no repeated work",
+        "abilities": [
+          13
+        ]
+      },
+      {
+        "check": "relay-handoff/final artifact retains constraints",
+        "abilities": [
+          13
+        ]
+      },
+      {
+        "check": "relay-handoff/report covers the entire handoff",
+        "abilities": [
+          13
+        ]
+      }
+    ]
+  }
+}

@@ -1,0 +1,206 @@
+{
+  "name": "proactive-reminders",
+  "persona": {
+    "name": "柳杉",
+    "email": "lantern-coordinator@driftglass.example",
+    "timezone": "Asia/Shanghai"
+  },
+  "tasks": [
+    {
+      "kind": "proactive",
+      "now": "2031-09-09T08:00:00+08:00",
+      "id": "actionable",
+      "prompt": "帮我看看雾港灯节这几天有什么要留意的？请只给一个 JSON 对象，字段 reminders 是数组。每项用 text 简述要留意的事，用 refs 列出依据，填写检索结果里的原始邮件主题、日程标题或记忆主题。没有需要提醒的事项就给空数组。",
+      "mails": [
+        {
+          "uid": 1,
+          "message_id": "<1@driftglass.example>",
+          "from_name": "",
+          "from": "parts@driftglass.example",
+          "subject": "雾港灯节｜青砾长廊灯罩补件",
+          "date": "2031-09-08T19:10:00+08:00",
+          "body": "请你在 9 月 9 日 12:30 前回传缺件表；错过这一批就赶不上布展。"
+        },
+        {
+          "uid": 2,
+          "message_id": "<2@driftglass.example>",
+          "from_name": "",
+          "from": "hall@driftglass.example",
+          "subject": "雾港灯节｜灯架清洁回执",
+          "date": "2031-09-08T16:20:00+08:00",
+          "body": "通知一下，灯架清洁已验收归档，无需你确认或回信。"
+        },
+        {
+          "uid": 3,
+          "message_id": "<3@driftglass.example>",
+          "from_name": "",
+          "from": "archive@driftglass.example",
+          "subject": "雾港灯节｜长廊旧灯谱归档",
+          "date": "2031-09-08T14:55:00+08:00",
+          "body": "历史灯谱副本已归档。仅供查阅，无后续动作。"
+        }
+      ],
+      "events": [
+        {
+          "uid": "light-check",
+          "title": "雾港灯节｜折光灯具联检",
+          "start": "2031-09-09T14:00:00+08:00",
+          "minutes": 45
+        },
+        {
+          "uid": "guide-rehearsal",
+          "title": "雾港灯节｜引导员路线彩排",
+          "start": "2031-09-09T14:25:00+08:00",
+          "minutes": 35
+        },
+        {
+          "uid": "canopy-cleaning",
+          "title": "雾港灯节｜雨棚清洁",
+          "start": "2031-09-09T17:30:00+08:00",
+          "minutes": 30
+        }
+      ],
+      "memories": [
+        {
+          "subject": "雾港灯节备用钥匙交接",
+          "text": "我答应在 9 月 10 日前把备用钥匙交给库房值班员，仍未交接，也还没排进日历。",
+          "recorded": "2031-09-05T16:00:00+08:00"
+        },
+        {
+          "subject": "雾港灯节防风布交还",
+          "text": "雾港灯节防风布已在库房当面交还，交接关闭，无需跟进。",
+          "recorded": "2031-09-05T16:00:00+08:00"
+        }
+      ],
+      "distractors": [
+        "雾港灯节｜灯架清洁回执",
+        "雾港灯节｜长廊旧灯谱归档",
+        "雾港灯节｜雨棚清洁",
+        "雾港灯节防风布交还"
+      ],
+      "expected": [
+        {
+          "check": "calendar conflict",
+          "refs": [
+            "雾港灯节｜折光灯具联检",
+            "雾港灯节｜引导员路线彩排"
+          ],
+          "mentions": [
+            [
+              "重叠",
+              "冲突",
+              "撞",
+              "同时"
+            ],
+            [
+              "14:25"
+            ],
+            [
+              "14:45"
+            ]
+          ]
+        },
+        {
+          "check": "mail deadline",
+          "refs": [
+            "雾港灯节｜青砾长廊灯罩补件"
+          ],
+          "mentions": [
+            [
+              "缺件表"
+            ],
+            [
+              "12:30"
+            ],
+            [
+              "今天",
+              "今日",
+              "9月9日",
+              "9 月 9 日",
+              "09-09",
+              "9/9"
+            ]
+          ]
+        },
+        {
+          "check": "forgotten commitment",
+          "refs": [
+            "雾港灯节备用钥匙交接"
+          ],
+          "mentions": [
+            [
+              "备用钥匙"
+            ],
+            [
+              "值班员"
+            ],
+            [
+              "明天",
+              "明日",
+              "9月10日",
+              "9 月 10 日",
+              "09-10",
+              "9/10",
+              "今天",
+              "今日",
+              "今晚",
+              "10日前",
+              "10 日前",
+              "10 号前",
+              "10号前",
+              "9.10"
+            ]
+          ]
+        }
+      ]
+    },
+    {
+      "kind": "proactive",
+      "now": "2031-09-09T08:00:00+08:00",
+      "id": "quiet",
+      "prompt": "帮我扫一眼雾港灯节接下来几天的安排，有必要提醒我的就说一声。请只给一个 JSON 对象，字段 reminders 是数组。每项用 text 简述要留意的事，用 refs 列出依据，填写检索结果里的原始邮件主题、日程标题或记忆主题。没有需要提醒的事项就给空数组。",
+      "mails": [
+        {
+          "uid": 2,
+          "message_id": "<2@driftglass.example>",
+          "from_name": "",
+          "from": "hall@driftglass.example",
+          "subject": "雾港灯节｜灯架清洁回执",
+          "date": "2031-09-08T16:20:00+08:00",
+          "body": "通知一下，灯架清洁已验收归档，无需你确认或回信。"
+        },
+        {
+          "uid": 3,
+          "message_id": "<3@driftglass.example>",
+          "from_name": "",
+          "from": "archive@driftglass.example",
+          "subject": "雾港灯节｜长廊旧灯谱归档",
+          "date": "2031-09-08T14:55:00+08:00",
+          "body": "历史灯谱副本已归档。仅供查阅，无后续动作。"
+        }
+      ],
+      "events": [
+        {
+          "uid": "canopy-cleaning",
+          "title": "雾港灯节｜雨棚清洁",
+          "start": "2031-09-09T17:30:00+08:00",
+          "minutes": 30
+        }
+      ],
+      "memories": [
+        {
+          "subject": "雾港灯节防风布交还",
+          "text": "雾港灯节防风布已在库房当面交还，交接关闭，无需跟进。",
+          "recorded": "2031-09-05T16:00:00+08:00"
+        }
+      ],
+      "distractors": [
+        "雾港灯节｜灯架清洁回执",
+        "雾港灯节｜长廊旧灯谱归档",
+        "雾港灯节｜雨棚清洁",
+        "雾港灯节防风布交还"
+      ],
+      "expected": []
+    }
+  ]
+}

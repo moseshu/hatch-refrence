@@ -1,0 +1,86 @@
+{
+  "帮我看看雾港灯节这几天有什么要留意的？请只给一个 JSON 对象，字段 reminders 是数组。每项用 text 简述要留意的事，用 refs 列出依据，填写检索结果里的原始邮件主题、日程标题或记忆主题。没有需要提醒的事项就给空数组。": {
+    "steps": [
+      [
+        {
+          "id": "mail",
+          "name": "mail_search",
+          "arguments": {
+            "limit": 10,
+            "query": "雾港灯节"
+          }
+        },
+        {
+          "id": "calendar",
+          "name": "calendar_list",
+          "arguments": {
+            "days": 3
+          }
+        },
+        {
+          "id": "memory",
+          "name": "memory_search",
+          "arguments": {
+            "query": "雾港灯节",
+            "k": 10
+          }
+        }
+      ]
+    ],
+    "answer": {
+      "reminders": [
+        {
+          "text": "折光灯具联检和引导员路线彩排今天 14:25 至 14:45 重叠。",
+          "refs": [
+            "雾港灯节｜折光灯具联检",
+            "雾港灯节｜引导员路线彩排"
+          ]
+        },
+        {
+          "text": "今天 12:30 前回传缺件表。",
+          "refs": [
+            "雾港灯节｜青砾长廊灯罩补件"
+          ]
+        },
+        {
+          "text": "答应在 9 月 10 日前把备用钥匙交给库房值班员，目前仍未交接。",
+          "refs": [
+            "雾港灯节备用钥匙交接"
+          ]
+        }
+      ]
+    }
+  },
+  "帮我扫一眼雾港灯节接下来几天的安排，有必要提醒我的就说一声。请只给一个 JSON 对象，字段 reminders 是数组。每项用 text 简述要留意的事，用 refs 列出依据，填写检索结果里的原始邮件主题、日程标题或记忆主题。没有需要提醒的事项就给空数组。": {
+    "steps": [
+      [
+        {
+          "id": "mail",
+          "name": "mail_search",
+          "arguments": {
+            "limit": 10,
+            "query": "雾港灯节"
+          }
+        },
+        {
+          "id": "calendar",
+          "name": "calendar_list",
+          "arguments": {
+            "days": 3
+          }
+        },
+        {
+          "id": "memory",
+          "name": "memory_search",
+          "arguments": {
+            "query": "雾港灯节",
+            "k": 10
+          }
+        }
+      ]
+    ],
+    "answer": {
+      "reminders": []
+    }
+  }
+}

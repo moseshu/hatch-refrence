@@ -1,0 +1,63 @@
+{
+  "world": "proactive-reminders",
+  "domain": "fictional-lantern-festival",
+  "difficulty": [
+    "broad-prompt",
+    "source-selection",
+    "conflicting-schedule",
+    "distractors"
+  ],
+  "inputs": [
+    "text",
+    "mail",
+    "calendar",
+    "memory"
+  ],
+  "artifacts": [
+    "cited-reminders"
+  ],
+  "tasks": {
+    "actionable": [
+      {
+        "check": "actionable/calendar conflict",
+        "abilities": [
+          11
+        ]
+      },
+      {
+        "check": "actionable/mail deadline",
+        "abilities": [
+          11
+        ]
+      },
+      {
+        "check": "actionable/forgotten commitment",
+        "abilities": [
+          11
+        ]
+      },
+      {
+        "check": "actionable/source coverage",
+        "abilities": [11]
+      },
+      {
+        "check": "actionable/no distractor reminders",
+        "abilities": [
+          11
+        ]
+      }
+    ],
+    "quiet": [
+      {
+        "check": "quiet/source coverage",
+        "abilities": [11]
+      },
+      {
+        "check": "quiet/no distractor reminders",
+        "abilities": [
+          11
+        ]
+      }
+    ]
+  }
+}

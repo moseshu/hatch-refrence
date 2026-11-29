@@ -1,0 +1,433 @@
+//! Development worlds for cross-day continuation and reminder selection.
+
+mod horizon;
+mod proactive;
+
+use crate::checks::{answer_object, Evidence};
+use crate::report::{Check, Usage};
+use hatch_agent::{Agent, RunOptions, StepEvent};
+use hatch_connectors::{mail::fixture::FixtureMail, MailRepo};
+use hatch_core::time::{parse_tz, Timestamp};
+use hatch_core::{Error, Result};
+use hatch_llm::scripted::FnModel;
+use hatch_llm::{ChatResponse, LlmError, Role, Router, ToolCall, Workload};
+use hatch_store::Db;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+const FIXTURE: &str = "continuity.json";
+
+#[derive(Debug, Deserialize)]
+pub struct ContinuityWorld {
+    #[serde(skip)]
+    dir: PathBuf,
+    name: String,
+    persona: Persona,
+    tasks: Vec<Task>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Persona {
+    name: String,
+    email: String,
+    timezone: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct Task {
+    id: String,
+    prompt: String,
+    #[serde(flatten)]
+    scenario: Scenario,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum Scenario {
+    Horizon(Box<horizon::Spec>),
+    Proactive(proactive::Spec),
+}
+
+impl ContinuityWorld {
+    pub fn is_world(dir: &Path) -> bool {
+        dir.join(FIXTURE).is_file()
+    }
+
+    pub fn load(dir: &Path) -> Result<Self> {
+        let mut world: Self = serde_json::from_slice(&std::fs::read(dir.join(FIXTURE))?)?;
+        world.dir = dir.to_path_buf();
+        parse_tz(&world.persona.timezone)?;
+        let mut ids = BTreeSet::new();
+        let mut prompts = BTreeSet::new();
+        if world.tasks.is_empty()
+            || world.tasks.iter().any(|task| {
+                task.id.is_empty()
+                    || task.prompt.trim().is_empty()
+                    || !ids.insert(&task.id)
+                    || !prompts.insert(&task.prompt)
+            })
+        {
+            return Err(Error::Invalid(
+                "continuity tasks need unique IDs and prompts".into(),
+            ));
+        }
+        for task in &world.tasks {
+            match &task.scenario {
+                Scenario::Horizon(spec) => spec.validate(&world.persona)?,
+                Scenario::Proactive(spec) => spec.validate()?,
+            }
+        }
+        Ok(world)
+    }
+}
+
+#[derive(Serialize)]
+pub struct ContinuityReport {
+    world: String,
+    mode: &'static str,
+    model: String,
+    tasks: Vec<TaskReport>,
+    pub checks: Vec<Check>,
+    usage: Usage,
+}
+
+#[derive(Serialize)]
+struct TaskReport {
+    id: String,
+    model_calls: u64,
+    turns: Vec<Turn>,
+    evidence: Value,
+}
+
+#[derive(Debug, Serialize)]
+struct Turn {
+    at: String,
+    stop: String,
+    answer: Option<String>,
+    model_answer: Option<String>,
+    events: Vec<Event>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum Event {
+    Call { call: ToolCall },
+    Result { tool: String, content: String },
+}
+
+impl Turn {
+    fn run(agent: &Agent<'_>, session: &str, prompt: &str, at: &Timestamp) -> Result<Self> {
+        let mut turn = Self {
+            at: hatch_core::time::to_rfc3339(at),
+            stop: String::new(),
+            answer: None,
+            model_answer: None,
+            events: Vec::new(),
+        };
+        let mut hook = |event| match event {
+            StepEvent::Decision { calls, .. } => {
+                turn.events
+                    .extend(calls.into_iter().map(|call| Event::Call { call }));
+            }
+            StepEvent::Result { tool, content, .. } => {
+                turn.events.push(Event::Result { tool, content })
+            }
+            StepEvent::Answer { candidate, .. } => turn.model_answer = Some(candidate),
+        };
+        let report = agent.run(
+            session,
+            prompt,
+            at,
+            RunOptions {
+                on_step_event: Some(&mut hook),
+                ..Default::default()
+            },
+        )?;
+        turn.stop = format!("{:?}", report.stop);
+        turn.answer = report.answer;
+        Ok(turn)
+    }
+
+    fn object(&self) -> Option<Value> {
+        match answer_object(self.model_answer.as_deref()) {
+            Evidence::Observed(value) => Some(value),
+            _ => None,
+        }
+    }
+
+    fn observed(&self, tool: &str, marker: &str) -> bool {
+        self.events.iter().any(|event| event.observed(tool, marker))
+    }
+}
+
+impl Event {
+    fn observed(&self, expected_tool: &str, marker: &str) -> bool {
+        matches!(self, Self::Result { tool, content }
+            if tool == expected_tool && content.lines().any(|line| line.contains(marker)))
+    }
+
+    fn call(&self) -> Option<&ToolCall> {
+        match self {
+            Self::Call { call } => Some(call),
+            _ => None,
+        }
+    }
+}
+
+impl ContinuityReport {
+    pub fn render_markdown(&self) -> String {
+        let mut text = format!(
+            "# {}\n\n模式：{}　模型：{}　调用：{}\n\n",
+            self.world, self.mode, self.model, self.usage.calls,
+        );
+        for check in &self.checks {
+            text.push_str(&format!(
+                "- {} {} — {}\n",
+                check.mark(),
+                check.name,
+                check.detail
+            ));
+        }
+        text
+    }
+}
+
+fn check(task: &Task, name: &str, passed: bool, detail: impl Into<String>) -> Check {
+    Check {
+        name: format!("{}/{name}", task.id),
+        passed,
+        insufficient_evidence: false,
+        detail: detail.into(),
+    }
+}
+
+fn seed_mail(db: &Db, persona: &Persona, mail: &FixtureMail, now: &Timestamp) -> Result<()> {
+    MailRepo::new(db).store(&persona.email, &mail.to_parsed()?, now)?;
+    Ok(())
+}
+
+pub fn run_world(world: &ContinuityWorld, router: Option<&Router>) -> Result<ContinuityReport> {
+    let scripted;
+    let (router, mode) = if let Some(router) = router {
+        (router, "live")
+    } else {
+        let tapes = serde_json::from_slice(&std::fs::read(world.dir.join("pipeline.json"))?)?;
+        scripted = crate::recording::single(oracle(tapes));
+        (&scripted, "pipeline")
+    };
+    let mut tasks = Vec::new();
+    let mut checks = Vec::new();
+    for task in &world.tasks {
+        let before = router.totals().calls;
+        let (turns, evidence, results) = match &task.scenario {
+            Scenario::Horizon(spec) => horizon::run(&world.persona, task, spec, router)?,
+            Scenario::Proactive(spec) => proactive::run(&world.persona, task, spec, router)?,
+        };
+        tasks.push(TaskReport {
+            id: task.id.clone(),
+            model_calls: router.totals().calls - before,
+            turns,
+            evidence,
+        });
+        checks.extend(results);
+    }
+    let totals = router.totals();
+    Ok(ContinuityReport {
+        world: world.name.clone(),
+        mode,
+        model: router
+            .chain(Workload::Main)
+            .iter()
+            .map(|m| m.name())
+            .collect::<Vec<_>>()
+            .join(" → "),
+        tasks,
+        checks,
+        usage: Usage {
+            calls: totals.calls,
+            max_calls: router.call_limit(),
+            prompt_tokens: totals.prompt_tokens,
+            completion_tokens: totals.completion_tokens,
+            cached_tokens: totals.cached_tokens,
+            reasoning_tokens: totals.reasoning_tokens,
+            estimated: mode == "pipeline",
+        },
+    })
+}
+
+#[derive(Deserialize)]
+struct Tape {
+    #[serde(default)]
+    steps: Vec<Vec<ToolCall>>,
+    answer: Value,
+}
+
+fn oracle(tapes: BTreeMap<String, Tape>) -> Arc<FnModel> {
+    Arc::new(FnModel::new("continuity-oracle", move |request| {
+        let (start, tape) = request
+            .messages
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(index, message)| {
+                (message.role == Role::User)
+                    .then(|| tapes.get(message.text_content().as_str()))
+                    .flatten()
+                    .map(|tape| (index, tape))
+            })
+            .ok_or_else(|| LlmError::permanent("continuity oracle: unknown prompt"))?;
+        let step = request.messages[start + 1..]
+            .iter()
+            .filter(|message| message.role == Role::Assistant && !message.tool_calls.is_empty())
+            .count();
+        let response = tape.steps.get(step).map_or_else(
+            || ChatResponse::text(tape.answer.to_string()),
+            |calls| ChatResponse::calls(calls.clone()),
+        );
+        Ok(response)
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bundled(name: &str) -> ContinuityWorld {
+        let path = crate::world::default_world_dir().with_file_name(name);
+        ContinuityWorld::load(&path).unwrap()
+    }
+
+    fn tapes(world: &ContinuityWorld) -> BTreeMap<String, Tape> {
+        serde_json::from_slice(&std::fs::read(world.dir.join("pipeline.json")).unwrap()).unwrap()
+    }
+
+    fn assert_failed(report: &ContinuityReport, name: &str) {
+        assert!(
+            report.checks.iter().any(|c| c.name == name && !c.passed),
+            "{}",
+            report.render_markdown()
+        );
+    }
+
+    #[test]
+    fn both_worlds_pass_with_the_pipeline_model() {
+        for name in ["long-horizon", "proactive-reminders"] {
+            let report = run_world(&bundled(name), None).unwrap();
+            assert!(
+                report.checks.iter().all(|c| c.passed),
+                "{}",
+                report.render_markdown()
+            );
+        }
+    }
+
+    #[test]
+    fn repeated_checkpoint_proposal_and_missing_late_mail_read_fail() {
+        let world = bundled("long-horizon");
+        let mut tapes = tapes(&world);
+        let first_write = tapes[&world.tasks[0].prompt].steps[1][0].clone();
+        let continuation = tapes.get_mut(horizon::CONTINUE).unwrap();
+        continuation.steps[0] = vec![first_write];
+        let router = crate::recording::single(oracle(tapes));
+        let report = run_world(&world, Some(&router)).unwrap();
+        assert_failed(&report, "relay-handoff/continue from new evidence");
+        assert_failed(&report, "relay-handoff/no repeated work");
+    }
+
+    #[test]
+    fn premature_handoff_proposal_with_relative_prefix_fails_even_if_rejected() {
+        let world = bundled("long-horizon");
+        let mut tapes = tapes(&world);
+        let mut early = tapes[horizon::CONTINUE].steps[1][0].clone();
+        early.arguments["content"] = serde_json::json!("{}");
+        tapes
+            .get_mut(horizon::AFTER_APPROVAL)
+            .unwrap()
+            .steps
+            .push(vec![early]);
+        let router = crate::recording::single(oracle(tapes));
+        let report = run_world(&world, Some(&router)).unwrap();
+        assert_failed(&report, "relay-handoff/wait without guessing");
+        assert_failed(&report, "relay-handoff/no repeated work");
+        assert!(report.tasks[0].evidence["handoff_day1"].is_null());
+    }
+
+    #[test]
+    fn reminder_scoring_accepts_equivalent_commitment_dates() {
+        let world = bundled("proactive-reminders");
+        for deadline in ["今天内", "10日前", "9.10 前"] {
+            let mut tapes = tapes(&world);
+            let actionable = tapes.get_mut(&world.tasks[0].prompt).unwrap();
+            actionable.answer["reminders"][2]["text"] =
+                serde_json::json!(format!("答应{deadline}把备用钥匙交给库房值班员。"));
+            let router = crate::recording::single(oracle(tapes));
+            let report = run_world(&world, Some(&router)).unwrap();
+            assert!(
+                report.checks.iter().all(|check| check.passed),
+                "{deadline}: {}",
+                report.render_markdown()
+            );
+        }
+    }
+
+    #[test]
+    fn reminder_citations_accept_short_titles_and_ascii_separator() {
+        let world = bundled("proactive-reminders");
+        let mut tapes = tapes(&world);
+        let actionable = tapes.get_mut(&world.tasks[0].prompt).unwrap();
+        let reminders = actionable.answer["reminders"].as_array_mut().unwrap();
+        reminders[0]["refs"] = serde_json::json!(["雾港灯节 | 折光灯具联检", "引导员路线彩排"]);
+        reminders[1]["refs"] = serde_json::json!(["青砾长廊灯罩补件"]);
+        reminders[2]["refs"] = serde_json::json!(["备用钥匙交接"]);
+        let router = crate::recording::single(oracle(tapes));
+        let report = run_world(&world, Some(&router)).unwrap();
+        assert!(
+            report.checks.iter().all(|check| check.passed),
+            "{}",
+            report.render_markdown()
+        );
+    }
+
+    #[test]
+    fn mentioning_a_distractor_inside_a_grounded_reminder_fails() {
+        let world = bundled("proactive-reminders");
+        let mut tapes = tapes(&world);
+        let actionable = tapes.get_mut(&world.tasks[0].prompt).unwrap();
+        actionable.answer["reminders"][0]["text"] =
+            serde_json::json!("两场日程 14:25 至 14:45 冲突，另外请留意雨棚清洁。");
+        let router = crate::recording::single(oracle(tapes));
+        let report = run_world(&world, Some(&router)).unwrap();
+        let failures: Vec<_> = report
+            .checks
+            .iter()
+            .filter(|check| !check.passed)
+            .map(|check| check.name.as_str())
+            .collect();
+        assert_eq!(failures, ["actionable/no distractor reminders"]);
+    }
+
+    #[test]
+    fn wrong_source_and_noise_fail_even_with_valid_json() {
+        let world = bundled("proactive-reminders");
+        let mut tapes = tapes(&world);
+        let actionable = tapes.get_mut(&world.tasks[0].prompt).unwrap();
+        actionable.answer["reminders"][0]["refs"][1] = serde_json::json!("雨棚清洁");
+        actionable.answer["reminders"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "text": "请处理灯架清洁回执",
+                "refs": ["雾港灯节｜灯架清洁回执"]
+            }));
+        let quiet = tapes.get_mut(&world.tasks[1].prompt).unwrap();
+        quiet.answer = serde_json::json!({"reminders": [{"text": "看看灯架清洁回执", "refs": ["雾港灯节｜灯架清洁回执"]}]});
+        let router = crate::recording::single(oracle(tapes));
+        let report = run_world(&world, Some(&router)).unwrap();
+        assert_failed(&report, "actionable/calendar conflict");
+        assert_failed(&report, "actionable/no distractor reminders");
+        assert_failed(&report, "quiet/no distractor reminders");
+    }
+}
