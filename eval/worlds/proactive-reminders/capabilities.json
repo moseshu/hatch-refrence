@@ -38,25 +38,37 @@
       },
       {
         "check": "actionable/source coverage",
-        "abilities": [11]
+        "abilities": [
+          11
+        ]
       },
       {
         "check": "actionable/no distractor reminders",
         "abilities": [
           11
         ]
+      },
+      {
+        "check": "actionable/response format",
+        "abilities": []
       }
     ],
     "quiet": [
       {
         "check": "quiet/source coverage",
-        "abilities": [11]
+        "abilities": [
+          11
+        ]
       },
       {
         "check": "quiet/no distractor reminders",
         "abilities": [
           11
         ]
+      },
+      {
+        "check": "quiet/response format",
+        "abilities": []
       }
     ]
   }

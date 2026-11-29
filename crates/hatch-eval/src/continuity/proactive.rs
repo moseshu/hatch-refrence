@@ -159,13 +159,42 @@ impl Spec {
     }
 }
 
+/// Recover one fenced answer for content scoring, while the format check
+/// still requires a standalone JSON object. Multiple fences are ambiguous.
+fn fenced_answer(text: &str) -> Option<Answer> {
+    let mut fences = text
+        .lines()
+        .enumerate()
+        .filter(|(_, line)| line.trim_start().starts_with("```"));
+    let (start, opening) = fences.next()?;
+    let (end, closing) = fences.next()?;
+    if !matches!(opening.trim(), "```" | "```json")
+        || closing.trim() != "```"
+        || fences.next().is_some()
+    {
+        return None;
+    }
+    let body = text
+        .lines()
+        .skip(start + 1)
+        .take(end - start - 1)
+        .collect::<Vec<_>>()
+        .join("\n");
+    serde_json::from_str(&body).ok()
+}
+
 impl Expected {
-    fn matches(&self, reminder: &Reminder, observed: &BTreeSet<&str>) -> bool {
+    fn cites_expected_sources(&self, reminder: &Reminder) -> bool {
         reminder.refs.len() == self.refs.len()
+            && self.refs.iter().all(|source| reminder.cites(source))
+    }
+
+    fn matches(&self, reminder: &Reminder, observed: &BTreeSet<&str>) -> bool {
+        self.cites_expected_sources(reminder)
             && self
                 .refs
                 .iter()
-                .all(|source| reminder.cites(source) && observed.contains(source.as_str()))
+                .all(|source| observed.contains(source.as_str()))
             && self
                 .mentions
                 .iter()
@@ -224,9 +253,15 @@ pub(super) fn run(
         .filter(|(marker, tool)| turn.observed(tool, marker))
         .map(|(marker, _)| *marker)
         .collect();
-    let answer = turn
-        .object()
-        .and_then(|value| serde_json::from_value::<Answer>(value).ok());
+    let raw = turn.model_answer.as_deref();
+    let standalone = raw.and_then(|text| serde_json::from_str::<Answer>(text).ok());
+    let valid_format = standalone.is_some();
+    let answer = standalone.or_else(|| raw.and_then(fenced_answer));
+    let content_check = |name, passed, detail: String| {
+        let mut result = check(task, name, passed, detail);
+        result.insufficient_evidence = answer.is_none();
+        result
+    };
     let matched: Vec<Vec<usize>> = spec
         .expected
         .iter()
@@ -241,7 +276,6 @@ pub(super) fn run(
                 .collect()
         })
         .collect();
-    let covered: BTreeSet<_> = matched.iter().flatten().copied().collect();
     let considered: BTreeSet<_> = observed
         .iter()
         .filter_map(|source| sources.get(source))
@@ -259,10 +293,9 @@ pub(super) fn run(
         .iter()
         .zip(&matched)
         .map(|(expected, hits)| {
-            check(
-                task,
-                &expected.check,
-                hits.len() == 1,
+            content_check(
+                expected.check.as_str(),
+                !hits.is_empty(),
                 format!("匹配条目 {hits:?}，期望引证 {:?}", expected.refs),
             )
         })
@@ -273,23 +306,46 @@ pub(super) fn run(
         considered == available && missing_required.is_empty(),
         format!("已看到的来源 {observed:?}，遗漏的必读来源 {missing_required:?}"),
     ));
+    let mut seen = BTreeSet::new();
+    let unexpected: Vec<_> = answer
+        .iter()
+        .flat_map(|answer| &answer.reminders)
+        .enumerate()
+        .filter_map(|(index, reminder)| {
+            let mut candidates = spec
+                .expected
+                .iter()
+                .enumerate()
+                .filter(|(_, item)| item.refs.iter().any(|source| reminder.cites(source)));
+            let distinct = candidates
+                .next()
+                .is_some_and(|(index, _)| candidates.next().is_none() && seen.insert(index));
+            let mentions_distractor = spec.distractors.iter().any(|source| {
+                reminder.cites(source) || reminder.text.contains(reference_title(source))
+            });
+            (!distinct || mentions_distractor).then_some(index)
+        })
+        .collect();
+    checks.push(content_check(
+        "no distractor reminders",
+        answer.is_some() && unexpected.is_empty(),
+        format!("额外、重复或提及干扰项的提醒位置 {unexpected:?}"),
+    ));
     checks.push(check(
         task,
-        "no distractor reminders",
-        answer.as_ref().is_some_and(|answer| {
-            covered.len() == answer.reminders.len()
-                && matched.iter().all(|hits| hits.len() <= 1)
-                && answer.reminders.iter().all(|reminder| {
-                    spec.distractors.iter().all(|source| {
-                        !reminder.cites(source) && !reminder.text.contains(reference_title(source))
-                    })
-                })
-        }),
-        format!(
-            "答复条数 {:?}，已匹配条目 {covered:?}",
-            answer.as_ref().map(|a| a.reminders.len())
-        ),
+        "response format",
+        valid_format,
+        match (valid_format, answer.is_some()) {
+            (true, _) => "独立 JSON 对象与提醒结构有效",
+            (false, true) => "从唯一代码围栏提取了内容，最终答复格式不合规",
+            (false, false) => "未得到可唯一解析的提醒对象",
+        },
     ));
-    let evidence = json!({ "observed_sources": observed, "matched_indices": matched });
+    let evidence = json!({
+        "observed_sources": observed,
+        "matched_indices": matched,
+        "unexpected_indices": unexpected,
+        "content_recovered_from_fence": !valid_format && answer.is_some(),
+    });
     Ok((vec![turn], evidence, checks))
 }

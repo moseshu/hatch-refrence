@@ -294,6 +294,7 @@ fn oracle(tapes: BTreeMap<String, Tape>) -> Arc<FnModel> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hatch_llm::ChatModel;
 
     fn bundled(name: &str) -> ContinuityWorld {
         let path = crate::world::default_world_dir().with_file_name(name);
@@ -467,6 +468,105 @@ mod tests {
             "{}",
             report.render_markdown()
         );
+    }
+
+    fn with_actionable_reply(
+        format: impl Fn(&str) -> String + Send + Sync + 'static,
+    ) -> ContinuityReport {
+        let world = bundled("proactive-reminders");
+        let prompt = world.tasks[0].prompt.clone();
+        let scripted = oracle(tapes(&world));
+        let router =
+            crate::recording::single(Arc::new(FnModel::new(
+                "reminder-format-probe",
+                move |request| {
+                    let mut reply = scripted.chat(request)?;
+                    if request.messages.iter().any(|message| {
+                        message.role == Role::User && message.text_content() == prompt
+                    }) {
+                        reply.content = reply.content.as_deref().map(&format);
+                    }
+                    Ok(reply)
+                },
+            )));
+        run_world(&world, Some(&router)).unwrap()
+    }
+
+    #[test]
+    fn a_single_fenced_object_with_trailing_prose_only_fails_format() {
+        let report = with_actionable_reply(|body| {
+            format!("```json\n{body}\n```\n\n已排除：雨棚清洁由场馆负责。")
+        });
+        let failures: Vec<_> = report
+            .checks
+            .iter()
+            .filter(|check| !check.passed)
+            .map(|check| check.name.as_str())
+            .collect();
+        assert_eq!(failures, ["actionable/response format"]);
+        assert_eq!(
+            report.tasks[0].evidence["content_recovered_from_fence"],
+            true
+        );
+    }
+
+    #[test]
+    fn multiple_json_blocks_fail_format_and_leave_content_unscored() {
+        let report = with_actionable_reply(|body| {
+            format!("```json\n{body}\n```\n```json\n{{\"reminders\":[]}}\n```")
+        });
+        assert_failed(&report, "actionable/response format");
+        let unknown: Vec<_> = report
+            .checks
+            .iter()
+            .filter(|check| check.insufficient_evidence)
+            .map(|check| check.name.as_str())
+            .collect();
+        assert_eq!(
+            unknown,
+            [
+                "actionable/calendar conflict",
+                "actionable/mail deadline",
+                "actionable/forgotten commitment",
+                "actionable/no distractor reminders",
+            ]
+        );
+    }
+
+    #[test]
+    fn incomplete_conflict_details_do_not_count_as_an_extra_reminder() {
+        let world = bundled("proactive-reminders");
+        let mut tapes = tapes(&world);
+        let actionable = tapes.get_mut(&world.tasks[0].prompt).unwrap();
+        actionable.answer["reminders"][0]["text"] =
+            serde_json::json!("14:00 的联检与 14:25 的彩排时间重叠。");
+        let router = crate::recording::single(oracle(tapes));
+        let report = run_world(&world, Some(&router)).unwrap();
+        let failures: Vec<_> = report
+            .checks
+            .iter()
+            .filter(|check| !check.passed)
+            .map(|check| check.name.as_str())
+            .collect();
+        assert_eq!(failures, ["actionable/calendar conflict"]);
+    }
+
+    #[test]
+    fn duplicate_reminders_preserve_content_credit() {
+        let world = bundled("proactive-reminders");
+        let mut tapes = tapes(&world);
+        let actionable = tapes.get_mut(&world.tasks[0].prompt).unwrap();
+        let reminders = actionable.answer["reminders"].as_array_mut().unwrap();
+        reminders.push(reminders[0].clone());
+        let router = crate::recording::single(oracle(tapes));
+        let report = run_world(&world, Some(&router)).unwrap();
+        let failures: Vec<_> = report
+            .checks
+            .iter()
+            .filter(|check| !check.passed)
+            .map(|check| check.name.as_str())
+            .collect();
+        assert_eq!(failures, ["actionable/no distractor reminders"]);
     }
 
     #[test]
