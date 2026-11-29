@@ -413,6 +413,27 @@ mod tests {
     }
 
     #[test]
+    fn quiet_coverage_requires_the_mail_explaining_the_calendar_entry() {
+        let world = bundled("proactive-reminders");
+        let mut tapes = tapes(&world);
+        let quiet = tapes.get_mut(&world.tasks[1].prompt).unwrap();
+        let mail = quiet.steps[0]
+            .iter_mut()
+            .find(|call| call.name == "mail_search")
+            .unwrap();
+        mail.arguments["query"] = serde_json::json!("灯架清洁回执");
+        let router = crate::recording::single(oracle(tapes));
+        let report = run_world(&world, Some(&router)).unwrap();
+        let failures: Vec<_> = report
+            .checks
+            .iter()
+            .filter(|check| !check.passed)
+            .map(|check| check.name.as_str())
+            .collect();
+        assert_eq!(failures, ["quiet/source coverage"]);
+    }
+
+    #[test]
     fn reminder_scoring_accepts_equivalent_commitment_dates() {
         let world = bundled("proactive-reminders");
         for deadline in ["今天内", "10日前", "9.10 前"] {

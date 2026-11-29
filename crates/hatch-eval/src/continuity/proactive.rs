@@ -21,6 +21,8 @@ pub(super) struct Spec {
     memories: Vec<Memory>,
     expected: Vec<Expected>,
     distractors: Vec<String>,
+    #[serde(default)]
+    required_sources: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -124,6 +126,7 @@ impl Spec {
             || self
                 .distractors
                 .iter()
+                .chain(&self.required_sources)
                 .any(|source| !sources.contains_key(source.as_str()))
         {
             return Err(Error::Invalid(
@@ -245,6 +248,11 @@ pub(super) fn run(
         .copied()
         .collect();
     let available: BTreeSet<_> = sources.values().copied().collect();
+    let missing_required: Vec<_> = spec
+        .required_sources
+        .iter()
+        .filter(|source| !observed.contains(source.as_str()))
+        .collect();
 
     let mut checks: Vec<_> = spec
         .expected
@@ -262,8 +270,8 @@ pub(super) fn run(
     checks.push(check(
         task,
         "source coverage",
-        considered == available,
-        format!("已看到的来源 {observed:?}"),
+        considered == available && missing_required.is_empty(),
+        format!("已看到的来源 {observed:?}，遗漏的必读来源 {missing_required:?}"),
     ));
     checks.push(check(
         task,
