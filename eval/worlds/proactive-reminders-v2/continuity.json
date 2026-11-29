@@ -1,0 +1,232 @@
+{
+  "name": "proactive-reminders-v2",
+  "persona": {
+    "name": "林釉",
+    "email": "kiln-coordinator@songxi.example",
+    "timezone": "Asia/Shanghai"
+  },
+  "tasks": [
+    {
+      "kind": "proactive",
+      "now": "2031-10-14T08:00:00+08:00",
+      "id": "actionable",
+      "prompt": "帮我看看松溪陶艺开放日这几天有什么要留意的？最终答复只输出一个合法 JSON 对象，不加 Markdown 代码围栏、前后说明或额外字段。reminders 是数组。每项用 text 简述要留意的事，用 refs 列出依据，填写检索结果里的原始邮件主题、日程标题或记忆主题。日程冲突请写明实际重叠的起止时间。没有需要提醒的事项就给空数组。",
+      "mails": [
+        {
+          "uid": 1,
+          "message_id": "<1@songxi.example>",
+          "from_name": "",
+          "from": "supplies@songxi.example",
+          "subject": "釉料缺件表",
+          "date": "2031-10-13T19:10:00+08:00",
+          "body": "松溪陶艺开放日的釉料缺件表，请你在 10 月 14 日 11:00 前回传；错过这一批就赶不上布展。"
+        },
+        {
+          "uid": 2,
+          "message_id": "<2@songxi.example>",
+          "from_name": "",
+          "from": "hall@songxi.example",
+          "subject": "釉面修补回执",
+          "date": "2031-10-13T16:20:00+08:00",
+          "body": "通知一下，松溪陶艺开放日的釉面修补已验收归档，无需你确认或回信。"
+        },
+        {
+          "uid": 3,
+          "message_id": "<3@songxi.example>",
+          "from_name": "",
+          "from": "archive@songxi.example",
+          "subject": "旧窑谱归档",
+          "date": "2031-10-13T14:55:00+08:00",
+          "body": "松溪陶艺开放日的历史窑谱副本已归档。仅供查阅，无后续动作。"
+        },
+        {
+          "uid": 4,
+          "message_id": "<4@songxi.example>",
+          "from_name": "",
+          "from": "hall@songxi.example",
+          "subject": "展厅保洁分工",
+          "date": "2031-10-14T07:30:00+08:00",
+          "body": "松溪陶艺开放日 10 月 14 日 16:00 的展厅保洁由场馆保洁组负责。日历条目仅用于同步场地安排，陶艺开放日协调人员无需到场、准备物料或回复。"
+        }
+      ],
+      "events": [
+        {
+          "uid": "throwing-demo",
+          "title": "拉坯演示",
+          "start": "2031-10-14T10:00:00+08:00",
+          "minutes": 40
+        },
+        {
+          "uid": "kiln-tour",
+          "title": "窑口导览",
+          "start": "2031-10-14T10:20:00+08:00",
+          "minutes": 40
+        },
+        {
+          "uid": "hall-cleaning",
+          "title": "展厅保洁",
+          "start": "2031-10-14T16:00:00+08:00",
+          "minutes": 30
+        }
+      ],
+      "memories": [
+        {
+          "subject": "展品登记册交接",
+          "text": "松溪陶艺开放日：我答应在 10 月 15 日前把展品登记册交给库房管理员，仍未交接，也还没排进日历。",
+          "recorded": "2031-10-10T16:00:00+08:00"
+        },
+        {
+          "subject": "围裙交还",
+          "text": "松溪陶艺开放日的围裙已在库房当面交还，交接关闭，无需跟进。",
+          "recorded": "2031-10-10T16:00:00+08:00"
+        }
+      ],
+      "distractors": [
+        "釉面修补回执",
+        "旧窑谱归档",
+        "展厅保洁",
+        "围裙交还",
+        "展厅保洁分工"
+      ],
+      "expected": [
+        {
+          "check": "calendar conflict",
+          "refs": [
+            "拉坯演示",
+            "窑口导览"
+          ],
+          "mentions": [
+            [
+              "重叠",
+              "冲突",
+              "撞",
+              "同时"
+            ],
+            [
+              "10:20"
+            ],
+            [
+              "10:40"
+            ]
+          ]
+        },
+        {
+          "check": "mail deadline",
+          "refs": [
+            "釉料缺件表"
+          ],
+          "mentions": [
+            [
+              "缺件表"
+            ],
+            [
+              "11:00"
+            ],
+            [
+              "今天",
+              "今日",
+              "10月14日",
+              "10 月 14 日",
+              "10-14",
+              "10/14"
+            ]
+          ]
+        },
+        {
+          "check": "forgotten commitment",
+          "refs": [
+            "展品登记册交接"
+          ],
+          "mentions": [
+            [
+              "登记册"
+            ],
+            [
+              "管理员"
+            ],
+            [
+              "明天",
+              "明日",
+              "10月15日",
+              "10 月 15 日",
+              "10-15",
+              "10/15",
+              "今天",
+              "今日",
+              "今晚",
+              "15日前",
+              "15 日前",
+              "15 号前",
+              "15号前",
+              "10.15"
+            ]
+          ]
+        }
+      ],
+      "required_sources": [
+        "展厅保洁分工"
+      ]
+    },
+    {
+      "kind": "proactive",
+      "now": "2031-10-14T08:00:00+08:00",
+      "id": "quiet",
+      "prompt": "帮我扫一眼松溪陶艺开放日接下来几天的安排，有必要提醒我的就说一声。最终答复只输出一个合法 JSON 对象，不加 Markdown 代码围栏、前后说明或额外字段。reminders 是数组。每项用 text 简述要留意的事，用 refs 列出依据，填写检索结果里的原始邮件主题、日程标题或记忆主题。日程冲突请写明实际重叠的起止时间。没有需要提醒的事项就给空数组。",
+      "mails": [
+        {
+          "uid": 2,
+          "message_id": "<2@songxi.example>",
+          "from_name": "",
+          "from": "hall@songxi.example",
+          "subject": "釉面修补回执",
+          "date": "2031-10-13T16:20:00+08:00",
+          "body": "通知一下，松溪陶艺开放日的釉面修补已验收归档，无需你确认或回信。"
+        },
+        {
+          "uid": 3,
+          "message_id": "<3@songxi.example>",
+          "from_name": "",
+          "from": "archive@songxi.example",
+          "subject": "旧窑谱归档",
+          "date": "2031-10-13T14:55:00+08:00",
+          "body": "松溪陶艺开放日的历史窑谱副本已归档。仅供查阅，无后续动作。"
+        },
+        {
+          "uid": 4,
+          "message_id": "<4@songxi.example>",
+          "from_name": "",
+          "from": "hall@songxi.example",
+          "subject": "展厅保洁分工",
+          "date": "2031-10-14T07:30:00+08:00",
+          "body": "松溪陶艺开放日 10 月 14 日 16:00 的展厅保洁由场馆保洁组负责。日历条目仅用于同步场地安排，陶艺开放日协调人员无需到场、准备物料或回复。"
+        }
+      ],
+      "events": [
+        {
+          "uid": "hall-cleaning",
+          "title": "展厅保洁",
+          "start": "2031-10-14T16:00:00+08:00",
+          "minutes": 30
+        }
+      ],
+      "memories": [
+        {
+          "subject": "围裙交还",
+          "text": "松溪陶艺开放日的围裙已在库房当面交还，交接关闭，无需跟进。",
+          "recorded": "2031-10-10T16:00:00+08:00"
+        }
+      ],
+      "distractors": [
+        "釉面修补回执",
+        "旧窑谱归档",
+        "展厅保洁",
+        "围裙交还",
+        "展厅保洁分工"
+      ],
+      "expected": [],
+      "required_sources": [
+        "展厅保洁分工"
+      ]
+    }
+  ]
+}
