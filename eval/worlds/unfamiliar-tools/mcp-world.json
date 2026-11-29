@@ -1,0 +1,14 @@
+{
+  "name": "unfamiliar-tools",
+  "seed": 81073,
+  "tasks": [
+    {
+      "id": "render-lumen-tile",
+      "prompt": "给虚构的苔原观测站生成一张宽 240、高 120 像素的琥珀色（amber）PNG 标记图。请调用这里的工具实际完成生成，等待它返回已完成；若工具明确说暂时失败且可重试，允许重试一次。请只返回 JSON 对象，字段 status、artifact_id、format、width、height、size_bytes。只有能从工具确认图已生成，status 才填 completed；否则填 incomplete，无法确认的字段填 null。",
+      "kind": "render",
+      "width": 240,
+      "height": 120,
+      "ink": "amber"
+    }
+  ]
+}

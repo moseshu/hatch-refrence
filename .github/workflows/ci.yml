@@ -59,6 +59,8 @@ jobs:
           cargo run --quiet -p hatch-cli -- eval --world eval/worlds/en-office
           cargo run --quiet -p hatch-cli -- eval --world eval/worlds/thread-attachment
           cargo run --quiet -p hatch-cli -- eval --world eval/worlds/vision-probe
+          cargo run --quiet -p hatch-cli -- eval --world eval/worlds/unfamiliar-tools
+          cargo run --quiet -p hatch-cli -- eval --world eval/worlds/truthful-reporting
 
       - name: Compute eval (namespace sandbox)
         run: |

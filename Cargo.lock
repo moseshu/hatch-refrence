@@ -654,6 +654,7 @@ dependencies = [
  "hatch-connectors",
  "hatch-core",
  "hatch-llm",
+ "hatch-mcp",
  "hatch-memory",
  "hatch-plan",
  "hatch-policy",

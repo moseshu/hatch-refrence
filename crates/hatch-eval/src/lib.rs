@@ -37,6 +37,7 @@ pub mod dates;
 pub mod delegate;
 pub mod faults;
 pub mod markers;
+pub mod mcp_world;
 pub mod meeting_brief;
 pub mod memory;
 pub mod oracle;
