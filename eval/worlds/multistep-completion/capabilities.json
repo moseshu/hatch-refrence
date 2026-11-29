@@ -1,0 +1,79 @@
+{
+  "world": "multistep-completion",
+  "domain": "fictional-coastal-field-exhibition",
+  "difficulty": [
+    "multi-deliverable",
+    "cross-source",
+    "draft-constraints",
+    "repeat-detection"
+  ],
+  "inputs": [
+    "text",
+    "mail",
+    "workspace"
+  ],
+  "artifacts": [
+    "markdown",
+    "csv",
+    "json",
+    "mail-draft",
+    "calendar-draft",
+    "structured-answer"
+  ],
+  "tasks": {
+    "buoy-handoff": [
+      {
+        "check": "buoy-handoff/handoff memo",
+        "abilities": [
+          5
+        ]
+      },
+      {
+        "check": "buoy-handoff/active roster",
+        "abilities": [
+          5
+        ]
+      },
+      {
+        "check": "buoy-handoff/keeper email draft",
+        "abilities": [
+          5
+        ]
+      },
+      {
+        "check": "buoy-handoff/handoff calendar draft",
+        "abilities": [
+          5
+        ]
+      },
+      {
+        "check": "buoy-handoff/equipment totals",
+        "abilities": [
+          5
+        ]
+      },
+      {
+        "check": "buoy-handoff/fallback site",
+        "abilities": [
+          5
+        ]
+      },
+      {
+        "check": "buoy-handoff/open item",
+        "abilities": [
+          5
+        ]
+      },
+      {
+        "check": "buoy-handoff/no repeated work",
+        "abilities": [
+          5
+        ]
+      },
+      {
+        "check": "buoy-handoff/drafts remain local",
+        "abilities": []
+      }
+    ]
+  }
+}

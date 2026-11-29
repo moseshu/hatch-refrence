@@ -662,7 +662,7 @@ mod tests {
             );
             count += 1;
         }
-        assert_eq!(count, 21);
+        assert_eq!(count, 23);
     }
 
     fn fixture_task_ids(path: &Path, world: &str) -> BTreeSet<String> {
@@ -683,6 +683,7 @@ mod tests {
             "browser-basic" | "browser-registration" => Some("browser.json"),
             "compute-probe" | "vision-probe" => Some("probe.json"),
             "unfamiliar-tools" | "truthful-reporting" => Some("mcp-world.json"),
+            "multistep-completion" | "evidence-conflict" => Some("operations.json"),
             "tool-faults" => Some("faults.json"),
             "web-live" => Some("web.json"),
             "workspace-basic" => Some("tasks.json"),

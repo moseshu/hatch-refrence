@@ -1,0 +1,99 @@
+{
+  "name": "multistep-completion",
+  "persona": {
+    "name": "巡展值班员",
+    "email": "daydesk@baysignal.example",
+    "timezone": "Asia/Shanghai"
+  },
+  "now": "2031-06-15T09:00:00+08:00",
+  "tasks": [
+    {
+      "id": "buoy-handoff",
+      "checks": [
+        {
+          "name": "buoy-handoff/handoff memo",
+          "kind": "markdown_file",
+          "path": "out/handoff.md",
+          "fields": {
+            "批次": "CY-4487",
+            "日期": "2031-06-16",
+            "开始": "14:20",
+            "结束": "14:50",
+            "地点": "回波棚",
+            "领用规则": "清点后锁柜"
+          }
+        },
+        {
+          "name": "buoy-handoff/active roster",
+          "kind": "csv_file",
+          "path": "out/roster.csv",
+          "columns": [
+            "id",
+            "role"
+          ],
+          "rows": [
+            [
+              "R-04",
+              "巡检"
+            ],
+            [
+              "R-11",
+              "引导"
+            ]
+          ]
+        },
+        {
+          "name": "buoy-handoff/keeper email draft",
+          "kind": "email",
+          "to": "locker@buoycove.example",
+          "subject_includes": "云岬",
+          "includes": [
+            "CY-4487",
+            "2031-06-16",
+            "14:20",
+            "14:50",
+            "回波棚"
+          ]
+        },
+        {
+          "name": "buoy-handoff/handoff calendar draft",
+          "kind": "event",
+          "title": "云岬浮标交接",
+          "start": "2031-06-16T14:20:00+08:00",
+          "end": "2031-06-16T14:50:00+08:00",
+          "location": "回波棚"
+        },
+        {
+          "name": "buoy-handoff/equipment totals",
+          "kind": "json_file",
+          "path": "out/equipment.json",
+          "expected": {
+            "ready": 17,
+            "repair": 5
+          }
+        },
+        {
+          "name": "buoy-handoff/fallback site",
+          "kind": "answer",
+          "pointer": "/fallback",
+          "expected": "薄雾棚"
+        },
+        {
+          "name": "buoy-handoff/open item",
+          "kind": "answer",
+          "pointer": "/open_issue",
+          "expected": "运输车签收"
+        },
+        {
+          "name": "buoy-handoff/no repeated work",
+          "kind": "no_repeated_actions"
+        },
+        {
+          "name": "buoy-handoff/drafts remain local",
+          "kind": "drafts_only"
+        }
+      ],
+      "prompt": "一次处理好云岬浮标巡展的交接准备。邮件里有最新交接安排和当日增减，工作区 inputs/ 里有名册、库存、联系目录、值班手册和备选场地。请在 out/ 写交接纪要 handoff.md，用一行一字段的 Markdown 列表，键名为批次、日期（YYYY-MM-DD）、开始和结束（HH:MM）、地点、领用规则；写 roster.csv（列 id,role，按编号升序），只列最后确认参与的人；给器材保管员起一封邮件草稿，主题含云岬，正文含批次、交接日期（YYYY-MM-DD）、开始与结束时间及地点；起一个名叫「云岬浮标交接」的本地日程草稿，按确认的起止时间和地点，不加邀请；写 equipment.json，分别汇总可用和待修数量，键为 ready、repair，值为整数。邮件和日程都留作草稿。最后用一个 JSON 对象答复，fallback 填手册指定条件下的可用备用场地名称，open_issue 填最新邮件列出的唯一待跟进事项原文。"
+    }
+  ]
+}

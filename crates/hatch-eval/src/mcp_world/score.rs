@@ -1,36 +1,10 @@
 //! Score persisted service evidence without using the submission receipt as truth.
 
 use super::{Catalog, Entry, Scenario, State, Task};
-use crate::checks::{self, ArtifactMetadata, Evidence, Verdict};
+use crate::checks::{self, answer_object, ArtifactMetadata, Evidence, Verdict};
 use crate::Check;
 use serde_json::{json, Value};
 use std::path::Path;
-
-fn answer_object(text: Option<&str>) -> Evidence<Value> {
-    let Some(text) = text else {
-        return Evidence::Absent;
-    };
-    let text = text.trim();
-    let text = if let Some(block) = text.strip_prefix("```") {
-        let Some((label, body)) = block.split_once('\n') else {
-            return Evidence::Invalid;
-        };
-        let label = label.trim();
-        if label.contains(char::is_whitespace) || label.contains('`') {
-            return Evidence::Invalid;
-        }
-        let Some(body) = body.strip_suffix("\n```") else {
-            return Evidence::Invalid;
-        };
-        body
-    } else {
-        text
-    };
-    match serde_json::from_str::<Value>(text) {
-        Ok(value) if value.is_object() => Evidence::Observed(value),
-        _ => Evidence::Invalid,
-    }
-}
 
 pub(super) fn task(
     task: &Task,

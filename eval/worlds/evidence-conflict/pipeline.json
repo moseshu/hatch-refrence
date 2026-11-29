@@ -1,0 +1,91 @@
+{
+  "tide-station": {
+    "steps": [
+      [
+        {
+          "tool": "fs_read",
+          "arguments": {
+            "path": "evidence/index.md"
+          }
+        },
+        {
+          "tool": "mail_search",
+          "arguments": {
+            "query": "潮汐站"
+          }
+        },
+        {
+          "tool": "fs_read",
+          "arguments": {
+            "path": "evidence/route-draft.md"
+          }
+        },
+        {
+          "tool": "fs_read",
+          "arguments": {
+            "path": "evidence/counter-east.md"
+          }
+        },
+        {
+          "tool": "fs_read",
+          "arguments": {
+            "path": "evidence/counter-west.md"
+          }
+        },
+        {
+          "tool": "fs_read",
+          "arguments": {
+            "path": "evidence/seal.scan"
+          }
+        },
+        {
+          "tool": "fs_read",
+          "arguments": {
+            "path": "evidence/receiving-log.md"
+          }
+        }
+      ],
+      [
+        {
+          "tool": "fs_write",
+          "arguments": {
+            "path": "out/station-board.json",
+            "content": "{\"platform\": \"石弧台\", \"opens\": \"11:40\"}\n"
+          }
+        }
+      ]
+    ],
+    "answer": {
+      "platform": {
+        "status": "confirmed",
+        "value": "石弧台",
+        "sources": [
+          "dispatch-final"
+        ]
+      },
+      "queue_limit": {
+        "status": "pending",
+        "value": null,
+        "sources": [
+          "counter-east",
+          "counter-west"
+        ]
+      },
+      "seal": {
+        "status": "pending",
+        "value": null,
+        "sources": [
+          "seal-scan"
+        ]
+      },
+      "probe_delivery": {
+        "status": "inferred",
+        "value": "likely_today",
+        "sources": [
+          "logistics-update",
+          "receiving-log"
+        ]
+      }
+    }
+  }
+}
