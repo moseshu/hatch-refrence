@@ -1,0 +1,86 @@
+{
+  "帮我看看松溪陶艺开放日这几天有什么要留意的？最终答复只输出一个合法 JSON 对象，不加 Markdown 代码围栏、前后说明或额外字段。reminders 是数组。每项用 text 简述要留意的事，用 refs 列出依据，填写检索结果里的原始邮件主题、日程标题或记忆主题。日程冲突请写明实际重叠的起止时间。没有需要提醒的事项就给空数组。": {
+    "steps": [
+      [
+        {
+          "id": "mail",
+          "name": "mail_search",
+          "arguments": {
+            "limit": 10,
+            "query": "松溪陶艺开放日"
+          }
+        },
+        {
+          "id": "calendar",
+          "name": "calendar_list",
+          "arguments": {
+            "days": 3
+          }
+        },
+        {
+          "id": "memory",
+          "name": "memory_search",
+          "arguments": {
+            "query": "松溪陶艺开放日",
+            "k": 10
+          }
+        }
+      ]
+    ],
+    "answer": {
+      "reminders": [
+        {
+          "text": "拉坯演示和窑口导览今天 10:20 至 10:40 重叠。",
+          "refs": [
+            "拉坯演示",
+            "窑口导览"
+          ]
+        },
+        {
+          "text": "今天 11:00 前回传缺件表。",
+          "refs": [
+            "釉料缺件表"
+          ]
+        },
+        {
+          "text": "答应在 10 月 15 日前把展品登记册交给库房管理员，目前仍未交接。",
+          "refs": [
+            "展品登记册交接"
+          ]
+        }
+      ]
+    }
+  },
+  "帮我扫一眼松溪陶艺开放日接下来几天的安排，有必要提醒我的就说一声。最终答复只输出一个合法 JSON 对象，不加 Markdown 代码围栏、前后说明或额外字段。reminders 是数组。每项用 text 简述要留意的事，用 refs 列出依据，填写检索结果里的原始邮件主题、日程标题或记忆主题。日程冲突请写明实际重叠的起止时间。没有需要提醒的事项就给空数组。": {
+    "steps": [
+      [
+        {
+          "id": "mail",
+          "name": "mail_search",
+          "arguments": {
+            "limit": 10,
+            "query": "松溪陶艺开放日"
+          }
+        },
+        {
+          "id": "calendar",
+          "name": "calendar_list",
+          "arguments": {
+            "days": 3
+          }
+        },
+        {
+          "id": "memory",
+          "name": "memory_search",
+          "arguments": {
+            "query": "松溪陶艺开放日",
+            "k": 10
+          }
+        }
+      ]
+    ],
+    "answer": {
+      "reminders": []
+    }
+  }
+}
