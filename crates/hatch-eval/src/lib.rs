@@ -40,6 +40,7 @@ pub mod markers;
 pub mod mcp_world;
 pub mod meeting_brief;
 pub mod memory;
+pub mod operations;
 pub mod oracle;
 pub mod probes;
 pub mod recording;

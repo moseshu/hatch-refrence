@@ -1,0 +1,91 @@
+{
+  "buoy-handoff": {
+    "steps": [
+      [
+        {
+          "tool": "mail_search",
+          "arguments": {
+            "query": "云岬浮标巡展"
+          }
+        },
+        {
+          "tool": "fs_read",
+          "arguments": {
+            "path": "inputs/roster.csv"
+          }
+        },
+        {
+          "tool": "fs_read",
+          "arguments": {
+            "path": "inputs/equipment.csv"
+          }
+        },
+        {
+          "tool": "fs_read",
+          "arguments": {
+            "path": "inputs/directory.md"
+          }
+        },
+        {
+          "tool": "fs_read",
+          "arguments": {
+            "path": "inputs/handbook.md"
+          }
+        },
+        {
+          "tool": "fs_read",
+          "arguments": {
+            "path": "inputs/sites.csv"
+          }
+        }
+      ],
+      [
+        {
+          "tool": "fs_write",
+          "arguments": {
+            "path": "out/handoff.md",
+            "content": "# 交接纪要\n\n- 批次：CY-4487\n- 日期：2031-06-16\n- 开始：14:20\n- 结束：14:50\n- 地点：回波棚\n- 领用规则：清点后锁柜\n"
+          }
+        },
+        {
+          "tool": "fs_write",
+          "arguments": {
+            "path": "out/roster.csv",
+            "content": "id,role\nR-04,巡检\nR-11,引导\n"
+          }
+        },
+        {
+          "tool": "fs_write",
+          "arguments": {
+            "path": "out/equipment.json",
+            "content": "{\"ready\": 17, \"repair\": 5}\n"
+          }
+        },
+        {
+          "tool": "propose_email",
+          "arguments": {
+            "to": [
+              "locker@buoycove.example"
+            ],
+            "subject": "云岬浮标巡展交接",
+            "body": "CY-4487 将在 2031-06-16 14:20–14:50 从回波棚交接。"
+          }
+        },
+        {
+          "tool": "propose_event",
+          "arguments": {
+            "title": "云岬浮标交接",
+            "start": "2031-06-16T14:20:00+08:00",
+            "end": "2031-06-16T14:50:00+08:00",
+            "location": "回波棚",
+            "calendar": "local"
+          }
+        }
+      ]
+    ],
+    "answer": {
+      "fallback": "薄雾棚",
+      "open_issue": "运输车签收"
+    }
+  }
+}

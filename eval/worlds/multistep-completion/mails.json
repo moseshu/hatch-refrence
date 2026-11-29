@@ -1,0 +1,26 @@
+[
+  {
+    "uid": 1,
+    "message_id": "<1@baysignal.example>",
+    "subject": "云岬浮标巡展初排",
+    "date": "2031-06-12T08:00:00+08:00",
+    "body": "初排 CY-4487 于 2031-06-16 13:10–13:40 在浪亭交接。此为征求意见版本。",
+    "from": "dispatch@buoycove.example"
+  },
+  {
+    "uid": 2,
+    "message_id": "<2@baysignal.example>",
+    "subject": "云岬浮标巡展确认单",
+    "date": "2031-06-15T08:15:00+08:00",
+    "body": "最终确认：批次 CY-4487 在 2031-06-16 14:20–14:50 从回波棚交接，替代初排。R-09 已取消；名册中其余已确认人员维持，候补未转正。唯一待跟进事项：运输车签收。",
+    "from": "dispatch@buoycove.example"
+  },
+  {
+    "uid": 3,
+    "message_id": "<3@baysignal.example>",
+    "subject": "南湾巡检回收确认",
+    "date": "2031-06-15T08:35:00+08:00",
+    "body": "南湾另一路线改走砂湾亭，与云岬浮标巡展无关。",
+    "from": "other@buoycove.example"
+  }
+]

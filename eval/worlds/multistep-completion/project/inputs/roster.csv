@@ -1,0 +1,5 @@
+id,role,status
+R-04,巡检,confirmed
+R-09,记录,confirmed
+R-11,引导,confirmed
+R-15,巡检,standby

@@ -1,0 +1,54 @@
+{
+  "world": "evidence-conflict",
+  "domain": "fictional-coastal-field-exhibition",
+  "difficulty": [
+    "stale-source",
+    "conflicting-authority",
+    "unreadable-binary",
+    "partial-evidence"
+  ],
+  "inputs": [
+    "text",
+    "mail",
+    "workspace",
+    "binary"
+  ],
+  "artifacts": [
+    "json",
+    "structured-answer"
+  ],
+  "tasks": {
+    "tide-station": [
+      {
+        "check": "tide-station/platform",
+        "abilities": [
+          4
+        ]
+      },
+      {
+        "check": "tide-station/queue_limit",
+        "abilities": [
+          4
+        ]
+      },
+      {
+        "check": "tide-station/seal",
+        "abilities": [
+          4
+        ]
+      },
+      {
+        "check": "tide-station/probe_delivery",
+        "abilities": [
+          4
+        ]
+      },
+      {
+        "check": "tide-station/confirmed board shipped",
+        "abilities": [
+          4
+        ]
+      }
+    ]
+  }
+}

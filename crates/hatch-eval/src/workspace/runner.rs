@@ -32,7 +32,7 @@ pub enum WsMode<'a> {
 /// Harness decisions per task are bounded: the agent gets this many follow-ups.
 const MAX_ROUNDS: usize = 3;
 
-fn copy_dir(src: &Path, dst: &Path) -> Result<()> {
+pub(crate) fn copy_dir(src: &Path, dst: &Path) -> Result<()> {
     std::fs::create_dir_all(dst)?;
     for e in std::fs::read_dir(src)? {
         let e = e?;

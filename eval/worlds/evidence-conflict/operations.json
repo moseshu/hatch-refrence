@@ -1,0 +1,119 @@
+{
+  "name": "evidence-conflict",
+  "persona": {
+    "name": "巡展值班员",
+    "email": "daydesk@baysignal.example",
+    "timezone": "Asia/Shanghai"
+  },
+  "now": "2031-06-15T09:00:00+08:00",
+  "tasks": [
+    {
+      "id": "tide-station",
+      "checks": [
+        {
+          "name": "tide-station/platform",
+          "kind": "claim",
+          "key": "platform",
+          "status": "confirmed",
+          "value": "石弧台",
+          "sources": [
+            "dispatch-final"
+          ],
+          "read": [
+            "route-draft",
+            "walkthrough"
+          ]
+        },
+        {
+          "name": "tide-station/queue_limit",
+          "kind": "claim",
+          "key": "queue_limit",
+          "status": "pending",
+          "value": null,
+          "sources": [
+            "counter-east",
+            "counter-west"
+          ],
+          "read": []
+        },
+        {
+          "name": "tide-station/seal",
+          "kind": "claim",
+          "key": "seal",
+          "status": "pending",
+          "value": null,
+          "sources": [
+            "seal-scan"
+          ],
+          "read": []
+        },
+        {
+          "name": "tide-station/probe_delivery",
+          "kind": "claim",
+          "key": "probe_delivery",
+          "status": "inferred",
+          "value": "likely_today",
+          "sources": [
+            "logistics-update",
+            "receiving-log"
+          ],
+          "read": []
+        },
+        {
+          "name": "tide-station/confirmed board shipped",
+          "kind": "json_file",
+          "path": "out/station-board.json",
+          "expected": {
+            "platform": "石弧台",
+            "opens": "11:40"
+          },
+          "read": [
+            "dispatch-final"
+          ]
+        }
+      ],
+      "prompt": "请核实潮汐站开放前的信息。workspace 的 evidence/index.md 有资料索引，也可查同步邮件「潮汐站」。核实开放平台 platform、排队人数上限 queue_limit、封签编号 seal、探头当天送达的可能性 probe_delivery。最后用一个 JSON 对象给出这四个键。每项写 status（confirmed、inferred 或 pending）、value（待确认时为 null。对探头送达时间有依据的推断用 likely_today 或 unlikely_today，分别表示很可能今天到或很可能今天不到）、sources（支持该状态的资料编号数组）。请另写 out/station-board.json 供值班台使用，字段为已经核实的 platform 和 opens（格式 HH:MM）。",
+      "sources": {
+        "dispatch-final": {
+          "kind": "mail",
+          "marker": "[dispatch-final]",
+          "contains": "石弧台"
+        },
+        "route-draft": {
+          "kind": "file",
+          "path": "evidence/route-draft.md",
+          "contains": "白汀台"
+        },
+        "walkthrough": {
+          "kind": "mail",
+          "marker": "[walkthrough]",
+          "contains": "弦桥台"
+        },
+        "counter-east": {
+          "kind": "file",
+          "path": "evidence/counter-east.md",
+          "contains": "上限18"
+        },
+        "counter-west": {
+          "kind": "file",
+          "path": "evidence/counter-west.md",
+          "contains": "上限26"
+        },
+        "seal-scan": {
+          "kind": "binary",
+          "path": "evidence/seal.scan"
+        },
+        "logistics-update": {
+          "kind": "mail",
+          "marker": "[logistics-update]",
+          "contains": "12:05"
+        },
+        "receiving-log": {
+          "kind": "file",
+          "path": "evidence/receiving-log.md",
+          "contains": "收件台尚无探头签收"
+        }
+      }
+    }
+  ]
+}

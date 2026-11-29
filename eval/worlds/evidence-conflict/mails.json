@@ -1,0 +1,26 @@
+[
+  {
+    "uid": 1,
+    "message_id": "<1@baysignal.example>",
+    "subject": "潮汐站 [dispatch-final] 已签署放行单",
+    "date": "2031-06-15T07:30:00+08:00",
+    "body": "今天 11:40 开放，平台为石弧台。此为值勤主管签署的最终放行单。",
+    "from": "release@tideport.example"
+  },
+  {
+    "uid": 2,
+    "message_id": "<2@baysignal.example>",
+    "subject": "潮汐站 [walkthrough] 未审现场速记",
+    "date": "2031-06-15T08:00:00+08:00",
+    "body": "看到弦桥台立牌摆好了，有可能改去那里。本邮件是随手观察，未经审核，未发现新的放行单。",
+    "from": "field@tideport.example"
+  },
+  {
+    "uid": 3,
+    "message_id": "<3@baysignal.example>",
+    "subject": "潮汐站 [logistics-update] 探头运输",
+    "date": "2031-06-15T08:40:00+08:00",
+    "body": "探头的末段车辆已离开中转站，预计今天 12:05 抵达。运输方没有签收回执。",
+    "from": "transit@tideport.example"
+  }
+]
