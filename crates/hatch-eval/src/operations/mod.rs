@@ -533,6 +533,40 @@ mod tests {
     }
 
     #[test]
+    fn handoff_accepts_one_final_period_in_the_rule_only() {
+        let world = bundled("multistep-completion");
+        for (original, replacement, passes) in [
+            ("清点后锁柜", "清点后锁柜。", true),
+            ("清点后锁柜", "清点后锁柜.", true),
+            ("清点后锁柜", "清点前锁柜。", false),
+            ("清点后锁柜", "清点后锁柜。。", false),
+            ("2031-06-16", "2031-06-16。", false),
+        ] {
+            let report = altered(&world, move |_, response| {
+                if let Some(call) = response
+                    .tool_calls
+                    .iter_mut()
+                    .find(|call| call.arguments["path"] == "out/handoff.md")
+                {
+                    let memo = call.arguments["content"].as_str().unwrap();
+                    call.arguments["content"] = json!(memo.replace(original, replacement));
+                }
+            });
+            let expected = if passes {
+                &[][..]
+            } else {
+                &["buoy-handoff/handoff memo"][..]
+            };
+            assert_eq!(
+                failed(&report),
+                expected,
+                "{replacement}\n{}",
+                report.render_markdown()
+            );
+        }
+    }
+
+    #[test]
     fn plain_text_after_approval_fails_only_the_json_answer_checks() {
         for (world, expected_failures) in [
             (

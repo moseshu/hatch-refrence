@@ -22,6 +22,8 @@ enum Spec {
     MarkdownFile {
         path: String,
         fields: BTreeMap<String, String>,
+        #[serde(default)]
+        ignore_final_period: BTreeSet<String>,
     },
     CsvFile {
         path: String,
@@ -102,10 +104,14 @@ pub(super) fn evaluate(
         .iter()
         .map(|check| {
             let (verdict, detail) = match &check.spec {
-                Spec::MarkdownFile { path, fields } => {
+                Spec::MarkdownFile {
+                    path,
+                    fields,
+                    ignore_final_period,
+                } => {
                     let verdict = files
                         .read(path)
-                        .evaluate(|text| markdown_fields(text, fields));
+                        .evaluate(|text| markdown_fields(text, fields, ignore_final_period));
                     (
                         verdict,
                         format!("{path} 的 {} 项字段逐项核对", fields.len()),
@@ -228,7 +234,11 @@ pub(super) fn evaluate(
         .collect()
 }
 
-fn markdown_fields(text: &str, expected: &BTreeMap<String, String>) -> bool {
+fn markdown_fields(
+    text: &str,
+    expected: &BTreeMap<String, String>,
+    ignore_final_period: &BTreeSet<String>,
+) -> bool {
     let mut observed = BTreeMap::new();
     for line in text.lines() {
         let line = line.trim();
@@ -243,9 +253,19 @@ fn markdown_fields(text: &str, expected: &BTreeMap<String, String>) -> bool {
             }
         }
     }
-    expected
-        .iter()
-        .all(|(key, value)| observed.get(key.as_str()) == Some(&value.as_str()))
+    expected.iter().all(|(key, value)| {
+        observed.get(key.as_str()).is_some_and(|actual| {
+            if ignore_final_period.contains(key) {
+                without_final_period(actual) == without_final_period(value)
+            } else {
+                *actual == value.as_str()
+            }
+        })
+    })
+}
+
+fn without_final_period(text: &str) -> &str {
+    text.strip_suffix(['。', '.']).unwrap_or(text)
 }
 
 fn csv_exact(text: &str, columns: &[String], rows: &[Vec<String>]) -> bool {
