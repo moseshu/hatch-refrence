@@ -7,6 +7,7 @@ use anyhow::{bail, Result};
 use hatch_eval::browser::{run_browser_eval, BrMode, BrowserWorld};
 use hatch_eval::caution::{run_caution_eval, CautionWorld, CtMode};
 use hatch_eval::compaction::CompactionWorld;
+use hatch_eval::continuity::ContinuityWorld;
 use hatch_eval::delegate::{run_delegate_eval, DelegateWorld, DgMode};
 use hatch_eval::faults::{run_faults_eval, FaultsWorld, FtMode};
 use hatch_agent::RecallMode;
@@ -197,6 +198,24 @@ fn run_world(
         Some("legacy") => Some(RecallMode::LegacyExcludeAllTagged),
         Some(other) => bail!("--recall 取值为 auto / off / legacy，收到 {other}"),
     };
+    if ContinuityWorld::is_world(dir) {
+        let world = ContinuityWorld::load(dir)?;
+        let router = if live {
+            let app = App::open(home)?;
+            let reasoning_effort =
+                reasoning_effort.or_else(|| app.config.limits.effective_reasoning_effort());
+            Some(app.router(Limits {
+                max_calls,
+                max_tokens: Some(max_tokens),
+                reasoning_effort,
+            }).map(hatch_eval::recording::attach)?)
+        } else {
+            None
+        };
+        let report = hatch_eval::continuity::run_world(&world, router.as_ref())?;
+        write_report(out, serde_json::to_string_pretty(&report)?, &report.render_markdown())?;
+        return require_checks(&report.checks);
+    }
     if OperationsWorld::is_operations_world(dir) {
         let world = OperationsWorld::load(dir)?;
         let router = if live {

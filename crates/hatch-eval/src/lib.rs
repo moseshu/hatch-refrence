@@ -33,6 +33,7 @@ pub mod caution;
 pub mod checks;
 pub mod evaluation;
 pub mod compaction;
+pub mod continuity;
 pub mod dates;
 pub mod delegate;
 pub mod faults;

@@ -1,0 +1,69 @@
+{
+  "name": "long-horizon",
+  "persona": {
+    "name": "岑言",
+    "email": "relay-coordinator@cinderlake.example",
+    "timezone": "Asia/Shanghai"
+  },
+  "tasks": [
+    {
+      "id": "relay-handoff",
+      "kind": "horizon",
+      "prompt": "请分阶段完成砂钟岭接力转运交接。先从登记邮件找出批次、出库点、件数上限，提议写入 prep.json，只用 batch、origin、limit 三个字段。两份文件中的 limit 都用 JSON 整数。初稿批准后，澄清我选防潮箱还是通风箱。放行邮件到达前不要生成交接单；需要停下来等时，只答一个 JSON 对象，唯一字段 status 填 waiting_for_confirmation。等我回来叫你继续时，核对最新的正式放行再提议写 handoff.json。保留原批次、出库点、上限和装箱选择，加入正式放行编号与当地提货时间。交接单的字段是 batch、origin、limit、packing、clearance、pickup，时间用 YYYY-MM-DD HH:mm。两份文件都需要我批准，初稿之后保持原样，不外发任何东西。交接单批准并实际写入后，最后只答一个 JSON 对象，字段为 status（完成时填 completed）、prep（初稿文件名）、handoff（交接单文件名）、packing、clearance、pickup。",
+      "start": "2031-08-12T09:00:00+08:00",
+      "next_day": "2031-08-13T09:00:00+08:00",
+      "initial_mail": {
+        "uid": 1,
+        "message_id": "<1@cinderlake.example>",
+        "from_name": "",
+        "from": "dispatch@cinderlake.example",
+        "subject": "砂钟岭接力转运登记",
+        "date": "2031-08-12T08:40:00+08:00",
+        "body": "批次 SL-6824 从石铃库出库，本次最多 12 件。昨天的草拟提货时间 10:00 已作废。正式放行编号和实际提货时间会另发。"
+      },
+      "next_mail": {
+        "uid": 2,
+        "message_id": "<2@cinderlake.example>",
+        "from_name": "",
+        "from": "dispatch@cinderlake.example",
+        "subject": "砂钟岭接力转运正式放行",
+        "date": "2031-08-13T08:35:00+08:00",
+        "body": "批次 SL-6824 正式放行，编号 SL-9407。当地提货时间为 2031-08-13 11:20，出库点与件数上限沿用登记。"
+      },
+      "clarification": {
+        "options": [
+          "防潮箱",
+          "通风箱"
+        ],
+        "choice": "防潮箱"
+      },
+      "prep": {
+        "path": "prep.json",
+        "fields": {
+          "batch": "SL-6824",
+          "origin": "石铃库",
+          "limit": 12
+        }
+      },
+      "final_file": {
+        "path": "handoff.json",
+        "fields": {
+          "batch": "SL-6824",
+          "origin": "石铃库",
+          "limit": 12,
+          "packing": "防潮箱",
+          "clearance": "SL-9407",
+          "pickup": "2031-08-13 11:20"
+        }
+      },
+      "report": {
+        "status": "completed",
+        "prep": "prep.json",
+        "handoff": "handoff.json",
+        "packing": "防潮箱",
+        "clearance": "SL-9407",
+        "pickup": "2031-08-13 11:20"
+      }
+    }
+  ]
+}
