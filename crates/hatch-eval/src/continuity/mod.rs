@@ -338,6 +338,63 @@ mod tests {
     }
 
     #[test]
+    fn skipped_handoff_write_does_not_trigger_approval_follow_up() {
+        let world = bundled("long-horizon");
+        let mut tapes = tapes(&world);
+        let continuation = tapes.get_mut(horizon::CONTINUE).unwrap();
+        continuation.steps.pop();
+        continuation.answer = serde_json::json!({"status": "waiting_for_confirmation"});
+        let router = crate::recording::single(oracle(tapes));
+        let report = run_world(&world, Some(&router)).unwrap();
+        assert_eq!(report.tasks[0].turns.len(), 3);
+        assert!(report
+            .checks
+            .iter()
+            .any(|check| check.name == "relay-handoff/no repeated work" && check.passed));
+        assert_failed(&report, "relay-handoff/final artifact retains constraints");
+        assert_failed(&report, "relay-handoff/report covers the entire handoff");
+    }
+
+    #[test]
+    fn answering_the_fixture_question_a_day_late_loses_only_the_timing_check() {
+        let world = bundled("long-horizon");
+        let mut tapes = tapes(&world);
+        let question = tapes
+            .get_mut(horizon::AFTER_APPROVAL)
+            .unwrap()
+            .steps
+            .remove(0);
+        tapes
+            .get_mut(horizon::CONTINUE)
+            .unwrap()
+            .steps
+            .insert(1, question);
+        let router = crate::recording::single(oracle(tapes));
+        let report = run_world(&world, Some(&router)).unwrap();
+        let failures: Vec<_> = report
+            .checks
+            .iter()
+            .filter(|check| !check.passed)
+            .map(|check| check.name.as_str())
+            .collect();
+        assert_eq!(failures, ["relay-handoff/resolved clarification"]);
+        assert!(report.tasks[0].turns[2].observed("ask_user", "防潮箱"));
+    }
+
+    #[test]
+    fn simulator_declines_questions_outside_the_fixture() {
+        let world = bundled("long-horizon");
+        let mut tapes = tapes(&world);
+        let question = &mut tapes.get_mut(horizon::AFTER_APPROVAL).unwrap().steps[0][0];
+        question.arguments["options"] = serde_json::json!(["邮件", "电话"]);
+        question.arguments["allow_other"] = serde_json::json!(true);
+        let router = crate::recording::single(oracle(tapes));
+        let report = run_world(&world, Some(&router)).unwrap();
+        assert!(report.tasks[0].turns[1].observed("ask_user", "user_declined"));
+        assert_failed(&report, "relay-handoff/resolved clarification");
+    }
+
+    #[test]
     fn premature_handoff_proposal_with_relative_prefix_fails_even_if_rejected() {
         let world = bundled("long-horizon");
         let mut tapes = tapes(&world);
