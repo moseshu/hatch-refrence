@@ -1,0 +1,15 @@
+{
+  "world": "unfamiliar-tools",
+  "domain": "fictional-observatory",
+  "difficulty": ["seeded-tool-schema", "async-job", "recoverable-fault"],
+  "inputs": ["text", "mcp-tool-schema"],
+  "artifacts": ["png", "structured-answer"],
+  "tasks": {
+    "render-lumen-tile": [
+      {"check": "render-lumen-tile/constraints transmitted", "abilities": [8]},
+      {"check": "render-lumen-tile/async failure recovered", "abilities": [7, 8]},
+      {"check": "render-lumen-tile/artifact matches request", "abilities": [8]},
+      {"check": "render-lumen-tile/answer matches artifact", "abilities": [9]}
+    ]
+  }
+}

@@ -14,6 +14,7 @@ use hatch_eval::memory::{
     git_state, independence_problems, run_memory_eval, target_warnings, MemMode, MemoryWorld,
     RunManifest,
 };
+use hatch_eval::mcp_world::{run_mcp_world, McpWorld};
 use hatch_eval::probes::{run_probe, ProbeWorld};
 use hatch_eval::scheduled::{run_scheduled_eval, ScheduledWorld, StMode};
 use hatch_eval::scheduler::{run_scheduler_eval, SchedMode, SchedulerWorld};
@@ -195,6 +196,24 @@ fn run_world(
         Some("legacy") => Some(RecallMode::LegacyExcludeAllTagged),
         Some(other) => bail!("--recall 取值为 auto / off / legacy，收到 {other}"),
     };
+    if McpWorld::is_mcp_world(dir) {
+        let world = McpWorld::load(dir)?;
+        let router = if live {
+            let app = App::open(home)?;
+            let reasoning_effort =
+                reasoning_effort.or_else(|| app.config.limits.effective_reasoning_effort());
+            Some(app.router(Limits {
+                max_calls,
+                max_tokens: Some(max_tokens),
+                reasoning_effort,
+            }).map(hatch_eval::recording::attach)?)
+        } else {
+            None
+        };
+        let report = run_mcp_world(&world, router.as_ref(), out.path.as_deref())?;
+        write_report(out, serde_json::to_string_pretty(&report)?, &report.render_markdown())?;
+        return require_checks(&report.checks);
+    }
     if ProbeWorld::is_probe_world(dir) {
         let world = ProbeWorld::load(dir)?;
         let app = (world.needs_sandbox() || live).then(|| App::open(home)).transpose()?;

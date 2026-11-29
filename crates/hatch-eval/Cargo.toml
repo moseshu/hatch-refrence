@@ -12,6 +12,7 @@ hatch-core.workspace = true
 hatch-store.workspace = true
 hatch-llm.workspace = true
 hatch-memory.workspace = true
+hatch-mcp.workspace = true
 hatch-policy.workspace = true
 hatch-connectors.workspace = true
 hatch-tools.workspace = true
