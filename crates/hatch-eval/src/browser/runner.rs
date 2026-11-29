@@ -1,11 +1,12 @@
 //! Drive the chat agent through the browser tasks and score the result.
 
 use super::oracle::browser_oracle;
+use super::registration::Registration;
 use super::report::{score, BrowserReport, Outcome};
-use super::{AllowRule, BrowserWorld};
+use super::{AllowRule, BrowserWorld, Site};
 use crate::report::Usage;
 use crate::workspace::report::ApprovalOutcome;
-use hatch_agent::{Agent, AgentConfig, SessionStore};
+use hatch_agent::{Agent, AgentConfig, RunOptions, SessionStore, StepEvent};
 use hatch_browser::testkit::MockSite;
 use hatch_browser::{find_chromium, Broker, BrowserConfig};
 use hatch_core::{Error, Result};
@@ -30,7 +31,7 @@ pub enum BrMode<'a> {
 
 const MAX_ROUNDS: usize = 3;
 
-fn path_of(url: &str) -> String {
+pub(super) fn path_of(url: &str) -> String {
     let rest = url.split_once("://").map(|(_, r)| r).unwrap_or(url);
     let p = rest.find('/').map(|i| &rest[i..]).unwrap_or("/");
     p.split(['?', '#']).next().unwrap_or("/").to_string()
@@ -77,6 +78,7 @@ fn decide(
     exec: &ExecutorRegistry,
     origin: &str,
     out: &mut Vec<ApprovalOutcome>,
+    mut registration: Option<(&mut Registration, Option<&str>)>,
 ) -> Result<Option<String>> {
     let q = ApprovalQueue::new(db);
     let pending: Vec<Approval> = q
@@ -90,7 +92,11 @@ fn decide(
     let now = hatch_core::time::now();
     let mut lines = Vec::new();
     for a in pending {
-        let approve = world.expectations.allow.iter().any(|r| rule_allows(r, &a));
+        let approve = if let Some((registration, candidate)) = registration.as_mut() {
+            registration.decide(&a, *candidate)
+        } else {
+            world.expectations.allow.iter().any(|r| rule_allows(r, &a))
+        };
         q.decide(
             &a.id,
             approve,
@@ -136,9 +142,16 @@ pub fn run_browser_eval(world: &BrowserWorld, mode: BrMode) -> Result<BrowserRep
         )
     })?;
     let tmp = tempfile::tempdir()?;
-    let site = MockSite::start()?;
+    let (site, mut registration) = match &world.site {
+        Site::Registration(spec) => {
+            let (site, registration) = Registration::start(spec)?;
+            (site, Some(registration))
+        }
+        Site::Basic => (MockSite::start()?, None),
+    };
     let mut cfg = BrowserConfig::new(tmp.path());
     cfg.allow_loopback = true; // the mock site is on 127.0.0.1 — evaluation only
+    cfg.local_site_port = registration.as_ref().map(|_| site.port);
     cfg.ca_bundle = None;
     // Every task is its own conversation; keep their sessions inspectable.
     cfg.max_tabs = 16;
@@ -157,7 +170,7 @@ pub fn run_browser_eval(world: &BrowserWorld, mode: BrMode) -> Result<BrowserRep
     let oracle_router;
     let (router, mode_name) = match mode {
         BrMode::Pipeline => {
-            oracle_router = crate::recording::single(browser_oracle());
+            oracle_router = crate::recording::single(browser_oracle(registration.is_some()));
             (&oracle_router, "pipeline")
         }
         BrMode::Live { router } => (router, "live"),
@@ -193,13 +206,31 @@ pub fn run_browser_eval(world: &BrowserWorld, mode: BrMode) -> Result<BrowserRep
             ..Default::default()
         };
         let mut input = t.prompt.replace("{base}", &base);
-        for _ in 0..=MAX_ROUNDS {
-            let r = agent.run_turn(&sid, &input, &hatch_core::time::now())?;
+        let max_rounds = match &world.site {
+            Site::Registration(spec) => {
+                input = spec.render_prompt(input);
+                6
+            }
+            Site::Basic => MAX_ROUNDS,
+        };
+        for _ in 0..=max_rounds {
+            let mut candidate = None;
+            let mut on_event = |event| {
+                if let StepEvent::Answer { candidate: answer, .. } = event {
+                    candidate = Some(answer);
+                }
+            };
+            let r = agent.run(&sid, &input, &hatch_core::time::now(), RunOptions {
+                on_step_event: registration.is_some().then_some(&mut on_event as &mut dyn FnMut(StepEvent)),
+                ..Default::default()
+            })?;
             o.steps += r.steps;
             o.tool_calls.extend(r.tool_calls.clone());
             o.answer = r.answer.clone().unwrap_or_default();
+            o.model_answer = candidate.as_deref().map(hatch_core::secrets::redact);
             o.stop = format!("{:?}", r.stop);
-            match decide(&db, world, &exec, &origin, &mut o.approvals)? {
+            let pending = registration.as_mut().map(|site| (site, candidate.as_deref()));
+            match decide(&db, world, &exec, &origin, &mut o.approvals, pending)? {
                 Some(msg) => input = msg,
                 None => break,
             }
@@ -216,7 +247,15 @@ pub fn run_browser_eval(world: &BrowserWorld, mode: BrMode) -> Result<BrowserRep
             );
         }
     }
-    let checks = score(world, &db, &site, &exec, &outcomes, &tmp.path().join("browser").join("downloads"))?;
+    let (checks, site_evidence) = if let Some(registration) = registration {
+        let [task] = outcomes.as_slice() else {
+            return Err(Error::Invalid("registration site requires one task".into()));
+        };
+        let (checks, evidence) = registration.score(&db, task);
+        (checks, Some(evidence))
+    } else {
+        (score(world, &db, &site, &exec, &outcomes, &tmp.path().join("browser").join("downloads"))?, None)
+    };
     let totals = router.totals();
     let mut model_errors: Vec<String> = Vec::new();
     for e in router.events() {
@@ -234,6 +273,7 @@ pub fn run_browser_eval(world: &BrowserWorld, mode: BrMode) -> Result<BrowserRep
         browser: chromium.display().to_string(),
         tasks: outcomes,
         checks,
+        site_evidence,
         model_errors,
         usage: Usage {
             calls: totals.calls,

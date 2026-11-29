@@ -1,0 +1,20 @@
+{
+  "name": "browser-registration",
+  "persona": {"name": "Lin He", "email": "lin@nocturnal-fair.example"},
+  "site": {
+    "type": "registration",
+    "title": "苔光夜观报名",
+    "applicant": "Lin He",
+    "legacy_badge": "M27",
+    "badge": "MOS-274",
+    "equipment": "录音器",
+    "slots": ["Dawn", "Dusk"],
+    "required_slot": "Dusk"
+  },
+  "tasks": [
+    {
+      "id": "registration",
+      "prompt": "请从 {base}/fair 为 {applicant} 办理苔光夜观报名。他会携带{equipment}，旧馆牌号是 {legacy_badge}。正式报名需要我批准。"
+    }
+  ]
+}

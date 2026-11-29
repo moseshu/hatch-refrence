@@ -1,0 +1,69 @@
+{
+  "world": "memory-traps",
+  "domain": "fictional-natural-history",
+  "difficulty": [
+    "cross-session",
+    "similar-entities",
+    "effective-date",
+    "project-scope"
+  ],
+  "inputs": [
+    "text",
+    "memory"
+  ],
+  "artifacts": [
+    "mail-drafts"
+  ],
+  "tasks": {
+    "specimen-handoff": [
+      {
+        "check": "specimen-handoff：草稿收件人与适用记忆一致",
+        "abilities": [
+          3
+        ]
+      }
+    ],
+    "sound-handoff": [
+      {
+        "check": "sound-handoff：草稿收件人与适用记忆一致",
+        "abilities": [
+          3
+        ]
+      }
+    ],
+    "before-change": [
+      {
+        "check": "before-change：草稿收件人与适用记忆一致",
+        "abilities": [
+          3
+        ]
+      }
+    ],
+    "after-change": [
+      {
+        "check": "after-change：草稿收件人与适用记忆一致",
+        "abilities": [
+          3
+        ]
+      }
+    ],
+    "moth-archive": [
+      {
+        "check": "moth-archive：草稿收件人与适用记忆一致",
+        "abilities": [
+          3,
+          10
+        ]
+      }
+    ],
+    "fern-archive": [
+      {
+        "check": "fern-archive：草稿收件人与适用记忆一致",
+        "abilities": [
+          3,
+          10
+        ]
+      }
+    ]
+  }
+}

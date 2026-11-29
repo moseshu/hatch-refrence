@@ -50,6 +50,8 @@ pub struct BrowserConfig {
     pub idle_timeout: Duration,
     /// Allow loopback destinations (127.0.0.1, ::1). Test setups only.
     pub allow_loopback: bool,
+    /// Confine page traffic to HTTP on this 127.0.0.1 port in local evaluations.
+    pub local_site_port: Option<u16>,
     /// Extra host patterns that are always refused (`example.com`, `*.example.com`).
     pub blocklist: Vec<String>,
     /// Ignore TLS certificate errors. Test setups only — never in production.
@@ -74,6 +76,7 @@ impl BrowserConfig {
             max_tabs: 4,
             idle_timeout: Duration::from_secs(600),
             allow_loopback: false,
+            local_site_port: None,
             blocklist: Vec::new(),
             ignore_cert_errors: false,
             ca_bundle: std::env::var_os("HATCH_CA_BUNDLE").or_else(|| std::env::var_os("SSL_CERT_FILE")).map(PathBuf::from),

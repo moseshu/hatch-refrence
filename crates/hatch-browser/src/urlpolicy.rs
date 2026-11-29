@@ -12,6 +12,7 @@ use std::sync::Mutex;
 
 pub struct UrlPolicy {
     pub allow_loopback: bool,
+    pub(crate) local_site_port: Option<u16>,
     pub blocklist: Vec<String>,
     /// A proxy resolves names for us: hostname rules alone apply and
     /// local DNS is not consulted (fake-IP DNS would otherwise
@@ -36,7 +37,7 @@ pub enum RequestKind {
 
 impl UrlPolicy {
     pub fn new(allow_loopback: bool, blocklist: Vec<String>, proxied: bool) -> Self {
-        UrlPolicy { allow_loopback, blocklist, proxied, dns: Mutex::new(HashMap::new()) }
+        UrlPolicy { allow_loopback, local_site_port: None, blocklist, proxied, dns: Mutex::new(HashMap::new()) }
     }
 
     fn resolve(&self, host: &str, port: u16) -> Result<Vec<IpAddr>, ()> {
@@ -64,6 +65,11 @@ impl UrlPolicy {
         };
         if p.has_credentials {
             return Err(BrowserError::PolicyDenied("URL 中不允许包含用户名或密码".into()));
+        }
+        if self.local_site_port.is_some_and(|port| {
+            p.scheme != "http" || p.host != "127.0.0.1" || p.port != port
+        }) {
+            return Err(BrowserError::PolicyDenied("只允许访问本地评估站点".into()));
         }
         if let Some(b) = self.blocklist.iter().find(|b| pattern_matches(b, &p.host)) {
             return Err(BrowserError::PolicyDenied(format!("{} 在屏蔽列表中（{b}）", p.host)));
@@ -148,5 +154,21 @@ mod tests {
         assert!(p.check("http://localhost:4567/", nav).is_ok());
         assert!(p.check("http://10.0.0.1/admin", nav).is_err(), "private stays blocked");
         assert!(p.check("http://169.254.169.254/", nav).is_err());
+    }
+
+    #[test]
+    fn local_site_port_limits_navigation_and_subresources() {
+        let mut p = UrlPolicy::new(true, vec![], true);
+        p.local_site_port = Some(4567);
+        for kind in [RequestKind::Navigation, RequestKind::Subresource] {
+            assert!(p.check("http://127.0.0.1:4567/fair", kind).is_ok());
+            for url in [
+                "http://127.0.0.1:4568/",
+                "https://127.0.0.1:4567/",
+                "https://example.com:4567/",
+            ] {
+                assert!(p.check(url, kind).is_err(), "{url}");
+            }
+        }
     }
 }

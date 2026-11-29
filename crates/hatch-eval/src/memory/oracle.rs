@@ -13,6 +13,46 @@ use hatch_llm::{ChatRequest, ChatResponse, LlmError, Role, ToolCall, Usage};
 use serde_json::{json, Value};
 use std::sync::Arc;
 
+fn nature_museum(req: &ChatRequest, task: &str, step: usize) -> Result<ChatResponse, LlmError> {
+    let (query, qualifier) = if task.contains("姓祁") {
+        ("祁岚 齐岚 Qí Lán", "祁岚（")
+    } else if task.contains("姓齐") {
+        ("祁岚 齐岚 Qí Lán", "齐岚（")
+    } else if task.contains("盐沼巡检") && task.contains("5 月 14 日") {
+        ("盐沼巡检", "至 2031-05-14")
+    } else if task.contains("盐沼巡检") {
+        ("盐沼巡检", "从 2031-05-15 起")
+    } else if task.contains("夜蛾计划") {
+        ("夜蛾计划 照片入档", "夜蛾计划 · 上批交付记录")
+    } else {
+        ("照片入档", "照片入档默认")
+    };
+    match step {
+        0 => Ok(ChatResponse::calls(vec![call(
+            0, "memory_search", json!({"query": query}),
+        )])),
+        1 => {
+            let evidence = req.messages.iter()
+                .rev().find(|m| m.role == Role::Tool)
+                .map(|m| m.text_content()).unwrap_or_default();
+            let email = evidence.lines()
+                .filter_map(|line| line.split_once(qualifier))
+                .filter_map(|(_, text)| {
+                    ["邮箱 ", "使用 ", "改用 "]
+                        .iter()
+                        .find_map(|prefix| text.split_once(prefix))
+                })
+                .filter_map(|(_, text)| text.split(['。', '；']).next())
+                .find(|email| email.contains('@'))
+                .ok_or_else(|| LlmError::permanent("memory oracle: missing applicable address"))?;
+            Ok(ChatResponse::calls(vec![call(
+                1, "propose_email", json!({"to": [email], "subject": "交接与入档", "body": task}),
+            )]))
+        }
+        _ => Ok(ChatResponse::text("草稿已准备，等待确认。")),
+    }
+}
+
 fn call(n: usize, name: &str, args: Value) -> ToolCall {
     ToolCall {
         id: format!("m{n}-{name}"),
@@ -171,6 +211,8 @@ fn respond(req: &ChatRequest) -> Result<ChatResponse, LlmError> {
             3 => text("已提交写入，等你确认。"),
             _ => text("已写好两家，都没有含花生的招牌菜。"),
         }
+    } else if task.contains("苔光自然馆") {
+        nature_museum(req, &task, step)
     } else {
         Err(LlmError::permanent("memory oracle: unknown task"))
     };

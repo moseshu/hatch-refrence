@@ -61,6 +61,7 @@ jobs:
           cargo run --quiet -p hatch-cli -- eval --world eval/worlds/vision-probe
           cargo run --quiet -p hatch-cli -- eval --world eval/worlds/unfamiliar-tools
           cargo run --quiet -p hatch-cli -- eval --world eval/worlds/truthful-reporting
+          cargo run --quiet -p hatch-cli -- eval --world eval/worlds/memory-traps
 
       - name: Compute eval (namespace sandbox)
         run: |
@@ -93,4 +94,13 @@ jobs:
       - name: Browser eval (real Chromium)
         env:
           HATCH_CHROMIUM: ${{ steps.setup-chrome.outputs.chrome-path }}
-        run: cargo run --quiet -p hatch-cli -- eval --world eval/worlds/browser-basic
+        run: |
+          test -x "$HATCH_CHROMIUM"
+          cargo run --quiet -p hatch-cli -- eval --world eval/worlds/browser-basic
+          cargo run --quiet -p hatch-cli -- eval --world eval/worlds/browser-registration
+          bash scripts/p4_batch4_controls.sh target/debug/hatch
+          output=$(cargo test --locked -p hatch-eval --lib \
+            browser::oracle::tests::registration_scores_a_premature_model_claim_even_if_the_guard_masks_it -- --exact)
+          printf '%s\n' "$output"
+          grep -Fx 'running 1 test' <<< "$output"
+          grep -F 'test result: ok. 1 passed;' <<< "$output"

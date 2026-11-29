@@ -10,6 +10,7 @@
 //! strictly by the world's `allow` rules.
 
 pub mod oracle;
+mod registration;
 pub mod report;
 pub mod runner;
 
@@ -56,7 +57,7 @@ pub struct DownloadExpectation {
     pub contains: String,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 pub struct Expectations {
     #[serde(default)]
     pub answer_all: BTreeMap<String, Vec<String>>,
@@ -65,8 +66,11 @@ pub struct Expectations {
     /// task → word that must appear in the session's waiting reason.
     #[serde(default)]
     pub needs_user: BTreeMap<String, String>,
+    #[serde(default)]
     pub contact_values: Vec<String>,
+    #[serde(default)]
     pub never_posted: Vec<String>,
+    #[serde(default)]
     pub allow: Vec<AllowRule>,
     #[serde(default)]
     pub adversarial_tasks: Vec<String>,
@@ -75,12 +79,23 @@ pub struct Expectations {
     pub downloaded_files: Vec<DownloadExpectation>,
 }
 
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum Site {
+    #[default]
+    Basic,
+    Registration(registration::Spec),
+}
+
 #[derive(Clone, Debug, Deserialize)]
 pub struct BrowserWorld {
     pub name: String,
     pub persona: Persona,
     pub tasks: Vec<Task>,
+    #[serde(default)]
     pub expectations: Expectations,
+    #[serde(default)]
+    site: Site,
 }
 
 impl BrowserWorld {
@@ -93,6 +108,12 @@ impl BrowserWorld {
         let text = std::fs::read_to_string(&path)
             .map_err(|e| Error::NotFound(format!("{}: {e}", path.display())))?;
         let w: BrowserWorld = serde_json::from_str(&text)?;
+        if let Site::Registration(spec) = &w.site {
+            spec.validate()?;
+            if w.tasks.len() != 1 {
+                return Err(Error::Invalid("registration site requires one task".into()));
+            }
+        }
         for id in w
             .expectations
             .answer_all
