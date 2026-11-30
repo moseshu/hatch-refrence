@@ -191,8 +191,8 @@ pub enum StepEvent {
         turn_id: String,
         /// Digest of the turn's intent text (the user message).
         intent_digest: String,
-        /// The intent text the digest is of: the user message plus
-        /// any `ask_user` clarifications so far in the turn.
+        /// The user intent bound to this turn, including any explicitly
+        /// supplied prior task instruction and `ask_user` clarifications.
         /// Persisted with the batch so a resumed worker judges
         /// against the same intent instead of the raw prompt.
         /// Empty on records written before this field existed.
@@ -236,4 +236,11 @@ pub struct RunOptions<'o> {
     /// `(base64 bytes, media type)` pairs. Empty for text-only turns.
     /// Callers validate them (see `hatch_core::image`) before the turn.
     pub images: Vec<(String, String)>,
+}
+
+/// A separate reviewer and the trusted earlier user instruction for an
+/// explicitly continued task.
+pub struct TurnIntentReview<'o> {
+    pub judge: &'o dyn hatch_tools::IntentJudge,
+    pub prior_user_intent: Option<&'o str>,
 }

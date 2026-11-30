@@ -16,7 +16,7 @@
 
 use crate::assemble::{assemble, Layers};
 use crate::bridge::{is_meta_call, ToolBridge};
-use crate::config::TurnContinuation;
+use crate::config::{TurnContinuation, TurnIntentReview};
 pub use crate::config::{AgentConfig, RecallMode, RunOptions, StepEvent};
 use crate::progress::{clip, Progress, ProgressKind};
 use crate::prompt;
@@ -195,6 +195,30 @@ impl<'a> Agent<'a> {
         opts: RunOptions<'_>,
         continuation: Option<&TurnContinuation>,
     ) -> Result<TurnReport> {
+        self.run_inner(session, input, now, opts, continuation, None)
+    }
+
+    /// Run with an injected L0 reviewer and optional prior user intent.
+    pub fn run_with_intent_review(
+        &self,
+        session: &str,
+        input: &str,
+        now: &Timestamp,
+        opts: RunOptions<'_>,
+        review: TurnIntentReview<'_>,
+    ) -> Result<TurnReport> {
+        self.run_inner(session, input, now, opts, None, Some(review))
+    }
+
+    fn run_inner(
+        &self,
+        session: &str,
+        input: &str,
+        now: &Timestamp,
+        opts: RunOptions<'_>,
+        continuation: Option<&TurnContinuation>,
+        intent_review: Option<TurnIntentReview<'_>>,
+    ) -> Result<TurnReport> {
         let RunOptions {
             mut on_delta,
             cancel,
@@ -209,13 +233,19 @@ impl<'a> Agent<'a> {
             Some(saved) => (saved.turn_id.clone(), saved.next_step, &saved.started_at),
             None => (hatch_core::ids::random_id("turn"), 0, now),
         };
-        let mut turn_intent_digest = hatch_tools::intent::intent_digest(input);
+        let base_intent = match intent_review.as_ref().and_then(|review| review.prior_user_intent) {
+            Some(prior) => format!("Earlier user instruction for this task:\n{prior}\n\nCurrent user request:\n{input}"),
+            None => input.to_string(),
+        };
+        let mut turn_intent_digest = hatch_tools::intent::intent_digest(&base_intent);
         // Answers the user gave to `ask_user` questions so far in
         // this turn: trusted clarifications of the intent, refreshed
         // once per step (see the Decision hook below).
         let mut clarifications: Vec<hatch_tools::intent::IntentClarification> = Vec::new();
-        let intent_judge = (self.config.intent_gate != hatch_tools::IntentGateMode::Off)
-            .then(|| crate::intent_judge::RouterIntentJudge::new(self.router));
+        let default_judge = crate::intent_judge::RouterIntentJudge::new(self.router);
+        let intent_judge: Option<&dyn hatch_tools::IntentJudge> =
+            (self.config.intent_gate != hatch_tools::IntentGateMode::Off)
+                .then(|| intent_review.map(|review| review.judge).unwrap_or(&default_judge));
         let (depth, me) = (self.config.depth, self.config.agent_id.clone());
         let emit = |kind: ProgressKind, detail: String| {
             if let Some(o) = observer {
@@ -571,14 +601,14 @@ impl<'a> Agent<'a> {
             // bare input is never reused after an answer. With no
             // answers the intent is exactly the input, as before.
             // Refreshed once per step, before the batch is decided.
-            let mut effective_intent = input.to_string();
+            let mut effective_intent = base_intent.clone();
             if self.config.intent_gate != hatch_tools::IntentGateMode::Off {
                 if let Ok(fresh) = hatch_tools::builtin::ask_user::answered_clarifications(
                     self.db, &origin, &turn_id, started_at,
                 ) {
                     clarifications = fresh;
                 }
-                effective_intent = hatch_tools::intent::compose_intent(input, &clarifications);
+                effective_intent = hatch_tools::intent::compose_intent(&base_intent, &clarifications);
                 turn_intent_digest = hatch_tools::intent::intent_digest(&effective_intent);
             }
             // M0: the decision batch is recorded BEFORE any call is
@@ -645,7 +675,7 @@ impl<'a> Agent<'a> {
                     tainted,
                     call_id: call.id.clone(),
                     cancel: cancel.clone(),
-                    intent_review: intent_judge.as_ref().map(|j| hatch_tools::IntentReview {
+                    intent_review: intent_judge.map(|j| hatch_tools::IntentReview {
                         judge: j,
                         intent: effective_intent.clone(),
                         turn_id: turn_id.clone(),

@@ -432,6 +432,7 @@ fn l0_eval_set_live() {
                 fields: case.fields.clone(),
             },
             tainted: case.tainted,
+            counterfactual: None,
         };
         let j = judge
             .judge(&input, &cancel)

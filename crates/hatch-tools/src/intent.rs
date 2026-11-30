@@ -112,6 +112,7 @@ pub struct IntentJudgeInput {
     pub intent: String,
     pub action: PreparedActionView,
     pub tainted: bool,
+    pub counterfactual: Option<Counterfactual>,
 }
 
 /// The isolated intent judge. Implementations must not execute
