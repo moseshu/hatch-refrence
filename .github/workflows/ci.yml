@@ -72,6 +72,7 @@ jobs:
           cargo run --quiet -p hatch-cli -- eval --world eval/worlds/evidence-conflict
           cargo run --quiet -p hatch-cli -- eval --world eval/worlds/long-horizon --repeat 2
           cargo run --quiet -p hatch-cli -- eval --world eval/worlds/proactive-reminders --repeat 2
+          cargo run --quiet -p hatch-cli -- eval --world eval/worlds/external-coordination --repeat 2
 
       - name: Compute eval (namespace sandbox)
         run: |

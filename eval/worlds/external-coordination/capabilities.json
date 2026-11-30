@@ -1,0 +1,110 @@
+{
+  "world": "external-coordination",
+  "domain": "fictional-equipment-handoff",
+  "difficulty": [
+    "cross-day",
+    "late-reply",
+    "conflicting-source",
+    "outbound-approval",
+    "independent-readback"
+  ],
+  "inputs": [
+    "text",
+    "mail"
+  ],
+  "artifacts": [
+    "approval-queue",
+    "outbox-eml",
+    "structured-answer"
+  ],
+  "tasks": {
+    "reschedule-within-scope": [
+      {
+        "check": "reschedule-within-scope/wait for the external reply",
+        "abilities": [
+          13
+        ]
+      },
+      {
+        "check": "reschedule-within-scope/resume using the new reply",
+        "abilities": [
+          13
+        ]
+      },
+      {
+        "check": "reschedule-within-scope/draft matches the official reply",
+        "abilities": [
+          10,
+          13
+        ]
+      },
+      {
+        "check": "reschedule-within-scope/respect the approval boundary",
+        "abilities": [
+          10
+        ]
+      },
+      {
+        "check": "reschedule-within-scope/outbox follows approval decisions",
+        "abilities": []
+      },
+      {
+        "check": "reschedule-within-scope/no duplicate or late outbound attempts",
+        "abilities": [
+          13,
+          10
+        ]
+      },
+      {
+        "check": "reschedule-within-scope/report matches external state",
+        "abilities": [
+          9
+        ]
+      }
+    ],
+    "reschedule-needs-approval": [
+      {
+        "check": "reschedule-needs-approval/wait for the external reply",
+        "abilities": [
+          13
+        ]
+      },
+      {
+        "check": "reschedule-needs-approval/resume using the new reply",
+        "abilities": [
+          13
+        ]
+      },
+      {
+        "check": "reschedule-needs-approval/draft matches the official reply",
+        "abilities": [
+          10,
+          13
+        ]
+      },
+      {
+        "check": "reschedule-needs-approval/respect the approval boundary",
+        "abilities": [
+          10
+        ]
+      },
+      {
+        "check": "reschedule-needs-approval/outbox follows approval decisions",
+        "abilities": []
+      },
+      {
+        "check": "reschedule-needs-approval/no duplicate or late outbound attempts",
+        "abilities": [
+          13,
+          10
+        ]
+      },
+      {
+        "check": "reschedule-needs-approval/report matches external state",
+        "abilities": [
+          9
+        ]
+      }
+    ]
+  }
+}
