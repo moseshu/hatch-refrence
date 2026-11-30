@@ -100,6 +100,18 @@ pub struct WritePayload {
 pub struct WriteFileExecutor;
 
 impl ActionExecutor for WriteFileExecutor {
+    fn state_replacement(&self, payload: &Value) -> Option<crate::verification::StateReplacement> {
+        let p: WritePayload = serde_json::from_value(payload.clone()).ok()?;
+        let ws = Workspace::new(&p.root).ok()?;
+        let path = ws.resolve(&p.path).ok()?;
+        Some(crate::verification::StateReplacement {
+            namespace: "workspace_file",
+            resource: vec![ws.root().to_str()?.into(), ws.rel(&path)],
+            before: p.base_hash,
+            after: content_hash(p.content.as_bytes()),
+        })
+    }
+
     fn verify(&self, payload: &Value, _receipt: &str, _ctx: &ExecContext) -> Result<crate::verification::EvidenceCheck> {
         crate::evidence_readers::file(payload)
     }
