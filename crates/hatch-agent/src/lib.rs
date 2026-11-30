@@ -47,6 +47,7 @@ pub mod unanswered;
 pub mod worker;
 
 pub use agent::{Agent, AgentConfig, RecallMode, RunOptions, StepEvent};
+pub use config::TurnIntentReview;
 pub use checkpoint::{
     create_checkpoint, get_checkpoint, list_checkpoints, restore_checkpoint, Checkpoint,
     CheckpointRestoreReport,

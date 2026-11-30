@@ -197,7 +197,7 @@ fn review_intent(
             &record.intent_digest,
             ctx.tainted,
             review.judge.version(),
-        ) {
+        ).map(|cached| cached.filter(|cached| cached.counterfactual == record.counterfactual)) {
             record.verdict = cached.verdict;
             record.reason = cached.reason;
             record.failure_kind = cached.failure_kind;
@@ -208,6 +208,7 @@ fn review_intent(
     }
     let input = IntentJudgeInput {
         intent: review.intent.clone(),
+        counterfactual: Some(counterfactual),
         action: PreparedActionView {
             tool: tool_label.to_string(),
             class,
