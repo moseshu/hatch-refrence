@@ -50,6 +50,11 @@ jobs:
       - name: Clippy (warnings allowed, see header)
         run: cargo clippy --workspace --all-targets
 
+      - name: Install PDF rendering tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq poppler-utils
+
       - name: Tests
         run: cargo test --workspace --no-fail-fast
 
@@ -59,6 +64,7 @@ jobs:
           cargo run --quiet -p hatch-cli -- eval --world eval/worlds/en-office
           cargo run --quiet -p hatch-cli -- eval --world eval/worlds/thread-attachment
           cargo run --quiet -p hatch-cli -- eval --world eval/worlds/vision-probe
+          cargo run --quiet -p hatch-cli -- eval --world eval/worlds/visual-documents --repeat 2
           cargo run --quiet -p hatch-cli -- eval --world eval/worlds/unfamiliar-tools
           cargo run --quiet -p hatch-cli -- eval --world eval/worlds/truthful-reporting
           cargo run --quiet -p hatch-cli -- eval --world eval/worlds/memory-traps
@@ -84,12 +90,16 @@ jobs:
             sudo apparmor_parser -r "$profile"
           fi
           eval_out=$(mktemp -d "$RUNNER_TEMP/hatch-compute.XXXXXXXX")
-          if ! "$hatch_bin" eval --world eval/worlds/compute-probe --out "$eval_out"; then
-            if [[ -f "$eval_out/report.json" ]]; then
-              cat "$eval_out/report.json"
+          for world in compute-probe compute-production; do
+            if ! "$hatch_bin" eval --world "eval/worlds/$world" --repeat 2 --out "$eval_out/$world"; then
+              for report in "$eval_out/$world"/round-*/report.json; do
+                if [[ -f "$report" ]]; then
+                  cat "$report"
+                fi
+              done
+              exit 1
             fi
-            exit 1
-          fi
+          done
 
       - name: Install Chromium (for the browser eval)
         id: setup-chrome

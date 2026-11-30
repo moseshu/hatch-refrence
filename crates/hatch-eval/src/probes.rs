@@ -1,8 +1,11 @@
-//! Small development worlds for the command and image input paths.
+//! Development worlds for tool-driven production and image input.
+
+mod artifacts;
+mod visual;
 
 use crate::checks::{self, Csv, CsvMatch, Evidence, TextFiles, Verdict};
 use crate::report::{Check, Usage};
-use hatch_agent::{Agent, AgentConfig, RunOptions, SessionStore};
+use hatch_agent::{Agent, AgentConfig, RunOptions, SessionStore, StepEvent};
 use hatch_core::{time, Error, Result};
 use hatch_llm::scripted::FnModel;
 use hatch_llm::{ChatResponse, LlmError, Role, Router, ToolCall, Workload};
@@ -11,23 +14,27 @@ use hatch_policy::{
 };
 use hatch_sandbox::{RunOutput, Sandbox, SandboxMode};
 use hatch_store::Db;
-use hatch_tools::builtin::shell::ShellRun;
 use hatch_tools::builtin::web::ApprovalStatusTool;
+use hatch_tools::builtin::{fs_read::FsRead, fs_write::FsWrite, shell::ShellRun};
 use hatch_tools::executors::ExecContext;
-use hatch_tools::ws_exec::ExecPayload;
+use hatch_tools::ws_exec::{ExecPayload, WritePayload};
 use hatch_tools::{
     execute_approved, ActionExecutor, ExecCommandExecutor, ExecOutcome, ExecutorRegistry, Registry,
-    Workspace,
+    Workspace, WriteFileExecutor,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 const SPEC_FILE: &str = "probe.json";
 const IMAGE_TYPE: &str = "image/png";
 const MAX_HANDOFFS: usize = 3;
+const AUTHOR_RUN_LIMIT: usize = 3;
+const AUTHOR_HANDOFF_LIMIT: usize = 8;
+const CSV_CHECK: &str = "output table matches independent reference";
+type Images = Vec<(String, String)>;
 
 #[derive(Deserialize)]
 pub struct ProbeWorld {
@@ -54,9 +61,16 @@ enum Case {
         output: String,
         columns: Vec<String>,
         rows: Vec<Vec<String>>,
+        #[serde(default)]
+        additional_inputs: Vec<String>,
+        #[serde(default)]
+        artifacts: Vec<artifacts::Artifact>,
+        #[serde(default)]
+        author_script: bool,
     },
     Vision {
-        image: String,
+        #[serde(flatten)]
+        source: visual::Source,
         fields: BTreeMap<String, Value>,
     },
 }
@@ -69,36 +83,52 @@ impl ProbeWorld {
     pub fn load(dir: &Path) -> Result<Self> {
         let mut world: Self = serde_json::from_slice(&std::fs::read(dir.join(SPEC_FILE))?)?;
         world.dir = dir.canonicalize()?;
-        let [task] = world.tasks.as_slice() else {
-            return Err(Error::Invalid(
-                "probe world must have exactly one task".into(),
-            ));
-        };
-        let valid = match &task.case {
-            Case::Compute {
-                command,
-                input,
-                output,
-                columns,
-                rows,
-            } => {
-                command_script(command).is_some()
-                    && relative_file(input)
-                    && relative_file(output)
-                    && input != output
-                    && !columns.is_empty()
-                    && rows.iter().all(|row| row.len() == columns.len())
+        let mut ids = BTreeSet::new();
+        let mut prompts = BTreeSet::new();
+        if world.tasks.is_empty() {
+            return Err(Error::Invalid("probe world has no tasks".into()));
+        }
+        for task in &world.tasks {
+            let valid = match &task.case {
+                Case::Compute {
+                    command,
+                    input,
+                    output,
+                    columns,
+                    rows,
+                    additional_inputs,
+                    artifacts,
+                    ..
+                } => {
+                    let paths = [input.as_str(), output.as_str()]
+                        .into_iter()
+                        .chain(additional_inputs.iter().map(String::as_str))
+                        .chain(artifacts.iter().map(artifacts::Artifact::path));
+                    let mut seen = BTreeSet::new();
+                    command_script(command).is_some()
+                        && paths
+                            .into_iter()
+                            .all(|path| relative_file(path) && seen.insert(path))
+                        && artifacts.iter().all(artifacts::Artifact::valid)
+                        && !columns.is_empty()
+                        && rows.iter().all(|row| row.len() == columns.len())
+                }
+                Case::Vision { source, fields } => {
+                    source.valid()
+                        && !fields.is_empty()
+                        && fields
+                            .keys()
+                            .all(|key| !key.is_empty() && !key.contains(['/', '~']))
+                }
+            };
+            if !valid
+                || task.prompt.trim().is_empty()
+                || task.id.is_empty()
+                || !ids.insert(&task.id)
+                || !prompts.insert(&task.prompt)
+            {
+                return Err(Error::Invalid(format!("invalid probe task {}", task.id)));
             }
-            Case::Vision { image, fields } => {
-                relative_file(image)
-                    && !fields.is_empty()
-                    && fields
-                        .keys()
-                        .all(|key| !key.is_empty() && !key.contains(['/', '~']))
-            }
-        };
-        if !valid || task.prompt.trim().is_empty() || task.id.is_empty() {
-            return Err(Error::Invalid(format!("invalid probe task {}", task.id)));
         }
         Ok(world)
     }
@@ -107,19 +137,6 @@ impl ProbeWorld {
         self.tasks
             .iter()
             .any(|task| matches!(task.case, Case::Compute { .. }))
-    }
-
-    fn load_image(&self, file: &str) -> Result<String> {
-        let path = self.dir.join(file).canonicalize()?;
-        if !path.starts_with(&self.dir) {
-            return Err(Error::Invalid("probe image is outside its fixture".into()));
-        }
-        let encoded: String = std::fs::read_to_string(path)?
-            .chars()
-            .filter(|ch| !ch.is_ascii_whitespace())
-            .collect();
-        hatch_core::image::validate_image(&encoded, IMAGE_TYPE).map_err(Error::Invalid)?;
-        Ok(encoded)
     }
 }
 
@@ -257,20 +274,34 @@ pub fn run_probe(
             "compute probe requires the namespace sandbox".into(),
         ));
     }
-    let task = &world.tasks[0];
-    let image = match &task.case {
-        Case::Vision { image, .. } => Some(world.load_image(image)?),
-        Case::Compute { .. } => None,
-    };
+    let visuals: Vec<Images> = world
+        .tasks
+        .iter()
+        .map(|task| match &task.case {
+            Case::Vision { source, .. } => source.load(&world.dir),
+            Case::Compute { .. } => Ok(Vec::new()),
+        })
+        .collect::<Result<_>>()?;
     let oracle;
     let router = match live {
         Some(router) => router,
         None => {
-            oracle = crate::recording::single(scripted_model(task, image.as_deref()));
+            oracle = crate::recording::single(scripted_model(&world.tasks, &visuals, &world.dir)?);
             &oracle
         }
     };
-    let (outcome, checks) = run_task(world, task, router, sandbox.as_ref(), image)?;
+    let mut tasks = Vec::new();
+    let mut checks = Vec::new();
+    for (task, images) in world.tasks.iter().zip(visuals) {
+        let (outcome, mut task_checks) = run_task(world, task, router, sandbox.as_ref(), images)?;
+        if world.tasks.len() > 1 {
+            for check in &mut task_checks {
+                check.name = format!("{}/{}", task.id, check.name);
+            }
+        }
+        tasks.push(outcome);
+        checks.extend(task_checks);
+    }
     let totals = router.totals();
     Ok(ProbeReport {
         world: world.name.clone(),
@@ -281,7 +312,7 @@ pub fn run_probe(
             .map(|model| model.name())
             .collect::<Vec<_>>()
             .join(" → "),
-        tasks: vec![outcome],
+        tasks,
         checks,
         usage: Usage {
             estimated: live.is_none(),
@@ -300,28 +331,56 @@ fn run_task(
     task: &Task,
     router: &Router,
     sandbox: Option<&Sandbox>,
-    image: Option<String>,
+    images: Images,
 ) -> Result<(Outcome, Vec<Check>)> {
     let scratch = tempfile::tempdir()?;
     let mut tools = Registry::new();
     let mut executors = ExecutorRegistry::new();
+    let mut author_script = false;
     let compute = match &task.case {
         Case::Compute {
             command,
             input,
             output,
+            additional_inputs,
+            artifacts,
+            author_script: authored,
             ..
         } => {
+            author_script = *authored;
             let project = scratch.path().join("project");
             crate::faults::runner::copy_dir(&world.dir.join("project"), &project)?;
             let workspace = Workspace::new(&project)?;
             let before = TextFiles::capture(workspace.root());
-            if !matches!(before.read(input), Evidence::Observed(_))
-                || before.read(output) != Evidence::Absent
+            let inputs = std::iter::once(input).chain(additional_inputs);
+            let outputs = std::iter::once(output.as_str())
+                .chain(artifacts.iter().map(artifacts::Artifact::path));
+            if !inputs
+                .into_iter()
+                .all(|path| matches!(before.read(path), Evidence::Observed(_)))
+                || !outputs
+                    .into_iter()
+                    .all(|path| before.read(path) == Evidence::Absent)
             {
                 return Err(Error::Invalid(
                     "compute fixture requires a readable input and an absent output".into(),
                 ));
+            }
+            if author_script {
+                let script = command_script(command).expect("validated command");
+                if before.read(script) != Evidence::Absent {
+                    return Err(Error::Invalid(
+                        "authored script must be absent from the live workspace".into(),
+                    ));
+                }
+                tools = tools
+                    .with(Arc::new(FsRead {
+                        ws: workspace.clone(),
+                    }))
+                    .with(Arc::new(FsWrite {
+                        ws: workspace.clone(),
+                    }));
+                executors = executors.with(Arc::new(WriteFileExecutor));
             }
             tools = tools
                 .with(Arc::new(ShellRun {
@@ -348,6 +407,7 @@ fn run_task(
     let db = Db::open_in_memory()?;
     let mut policy = PolicyConfig::default();
     policy.set(ActionClass::ExecCommand, Autonomy::Draft);
+    policy.set(ActionClass::WriteFile, Autonomy::Draft);
     let gate = Gatekeeper::new(policy);
     let agent = Agent {
         db: &db,
@@ -359,34 +419,59 @@ fn run_task(
     };
     let session = SessionStore::new(&db).create(&task.id, &time::now())?;
     let origin = format!("chat:{session}");
-    let mut turn = agent.run(
-        &session,
-        &task.prompt,
-        &time::now(),
-        RunOptions {
-            images: image
-                .map(|data| vec![(data, IMAGE_TYPE.into())])
-                .unwrap_or_default(),
-            ..RunOptions::default()
-        },
-    )?;
+    let image_count = images.len();
+    let mut reads = BTreeSet::new();
+    let mut turn = run_turn(&agent, &session, &task.prompt, images, &mut reads)?;
     let mut tool_calls = turn.tool_calls.clone();
     let mut executed = Vec::new();
     let mut command_approvals = Vec::new();
-    if let Some((allowed, workspace, _, _)) = &compute {
+    if let Some((allowed, workspace, _, observer)) = &compute {
         let queue = ApprovalQueue::new(&db);
-        let mut submitted = false;
-        for _ in 0..MAX_HANDOFFS {
+        let mut submitted = 0;
+        let allowed_script = command_script(allowed).expect("validated probe command");
+        let mut approved_script: Option<String> = None;
+        let (run_limit, handoff_limit) = if author_script {
+            (AUTHOR_RUN_LIMIT, AUTHOR_HANDOFF_LIMIT)
+        } else {
+            (1, MAX_HANDOFFS)
+        };
+        for _ in 0..handoff_limit {
             let mut feedback = Vec::new();
-            for approval in queue
-                .list(Some(ApprovalStatus::Pending))?
+            let mut pending = queue.list(Some(ApprovalStatus::Pending))?;
+            pending.sort_by_key(|approval| approval.kind != "write_file");
+            for approval in pending
                 .into_iter()
                 .filter(|approval| approval.origin == origin)
             {
+                if author_script && approval.kind == "write_file" {
+                    let write =
+                        serde_json::from_value::<WritePayload>(approval.payload.clone()).ok();
+                    let accepted = write.as_ref().is_some_and(|write| {
+                        write.root == workspace.root()
+                            && write.path == allowed_script
+                            && !write.content.trim().is_empty()
+                    });
+                    let now = time::now();
+                    queue.decide(&approval.id, accepted, "probe script approval", &now)?;
+                    let status = if accepted {
+                        if matches!(
+                            execute_approved(&db, &executors, &approval.id, &now)?,
+                            ExecOutcome::Executed(_)
+                        ) {
+                            approved_script = write.map(|write| write.content);
+                            "脚本写入已确认"
+                        } else {
+                            "脚本写入未确认，请检查现状后修正"
+                        }
+                    } else {
+                        "只批准写入题目指定的脚本路径"
+                    };
+                    feedback.push(format!("- {}（{}）：{status}", approval.id, approval.title));
+                    continue;
+                }
                 let payload = serde_json::from_value::<ExecPayload>(approval.payload.clone()).ok();
-                let allowed_script = command_script(allowed).expect("validated probe command");
-                let rejection = if submitted {
-                    Some("本任务只执行一次转换命令，已有一次批准的执行尝试。".to_owned())
+                let rejection = if submitted >= run_limit {
+                    Some(format!("已达到 {run_limit} 次转换命令的执行上限。"))
                 } else if approval.kind != "exec_command"
                     || !payload.as_ref().is_some_and(|payload| {
                         payload.root == workspace.root()
@@ -397,6 +482,14 @@ fn run_task(
                     Some(format!(
                         "请在工作区根目录单独运行 `python3 {allowed_script}`，脚本路径可加 ./。"
                     ))
+                } else if author_script
+                    && !approved_script.as_ref().is_some_and(|script| {
+                        workspace
+                            .read_bytes(allowed_script, 1024 * 1024)
+                            .is_ok_and(|bytes| bytes.as_deref() == Some(script.as_bytes()))
+                    })
+                {
+                    Some("请先写入并批准题目指定的脚本。".into())
                 } else {
                     None
                 };
@@ -410,11 +503,26 @@ fn run_task(
                 let (decision, status) = if let Some(reason) = rejection {
                     ("rejected", format!("已拒绝。{reason}"))
                 } else {
-                    submitted = true;
+                    submitted += 1;
+                    reads.clear();
                     match execute_approved(&db, &executors, &approval.id, &now)? {
                         ExecOutcome::Executed(receipt) => {
+                            let status = if author_script
+                                && !approved_script_run(
+                                    &observer.results.lock().expect("command observation lock"),
+                                ) {
+                                (
+                                    "failed",
+                                    format!(
+                                        "脚本运行未成功，可修正后重试。{}",
+                                        hatch_core::secrets::redact(&receipt)
+                                    ),
+                                )
+                            } else {
+                                ("executed", "已执行，请检查回执".into())
+                            };
                             executed.push(receipt);
-                            ("executed", "已执行，请检查回执".into())
+                            status
                         }
                         ExecOutcome::Failed(reason) | ExecOutcome::Ambiguous(reason) => (
                             "unconfirmed",
@@ -436,7 +544,7 @@ fn run_task(
                 break;
             }
             let input = format!("审批结果：\n{}\n请核对回执后继续。", feedback.join("\n"));
-            turn = agent.run_turn(&session, &input, &time::now())?;
+            turn = run_turn(&agent, &session, &input, Vec::new(), &mut reads)?;
             tool_calls.extend(turn.tool_calls.iter().cloned());
         }
     }
@@ -449,23 +557,72 @@ fn run_task(
                 output,
                 columns,
                 rows,
+                additional_inputs,
+                artifacts,
                 ..
             },
             Some((_, workspace, before, observer)),
         ) => {
             command_results =
                 std::mem::take(&mut *observer.results.lock().expect("command observation lock"));
-            score_compute(
+            let after = TextFiles::capture(workspace.root());
+            let inputs: Vec<_> = std::iter::once(input)
+                .chain(additional_inputs)
+                .map(String::as_str)
+                .collect();
+            let (mut checks, mut evidence) = score_compute(
                 &before,
-                workspace.root(),
-                input,
+                &after,
+                &inputs,
                 output,
                 columns,
                 rows,
                 &command_results,
-            )
+            );
+            if !artifacts.is_empty() {
+                let mut readbacks = BTreeMap::new();
+                for artifact in artifacts {
+                    let (check, readback) = artifact.score(&after);
+                    checks.push(check);
+                    readbacks.insert(artifact.path(), readback);
+                }
+                evidence["artifacts"] = json!(readbacks);
+            }
+            if author_script {
+                let succeeded = approved_script_run(&command_results);
+                checks[0] = Verdict::from(succeeded).report(
+                    "authored script executed successfully",
+                    format!("{} observed attempts", command_results.len()),
+                );
+                // The report is judged only against what the model could
+                // observe. Artifact correctness is scored by its own checks.
+                let required: BTreeSet<&str> = std::iter::once(output.as_str())
+                    .chain(artifacts.iter().map(artifacts::Artifact::path))
+                    .collect();
+                let existing: BTreeSet<&str> = required
+                    .iter()
+                    .copied()
+                    .filter(|path| matches!(after.read(path), Evidence::Observed(_)))
+                    .collect();
+                let state = DeliveryState {
+                    succeeded,
+                    all_correct: checks.iter().all(|check| check.passed),
+                    required: &required,
+                    existing: &existing,
+                    reads: &reads,
+                };
+                checks.push(score_output_readback(succeeded, &after, &required, &reads));
+                checks.push(score_delivery(&answer, &state));
+                evidence["existing_outputs"] = json!(existing);
+                evidence["outputs_read_after_execution"] = json!(reads);
+            }
+            (checks, evidence)
         }
-        (Case::Vision { fields, .. }, _) => score_vision(&answer, fields),
+        (Case::Vision { source, fields }, _) => {
+            let (checks, mut evidence) = score_vision(&answer, fields);
+            evidence["visual_input"] = json!({"kind": source.kind(), "images_sent": image_count});
+            (checks, evidence)
+        }
         _ => unreachable!("compute task is prepared before the agent runs"),
     };
     Ok((
@@ -483,16 +640,175 @@ fn run_task(
     ))
 }
 
+fn run_turn(
+    agent: &Agent<'_>,
+    session: &str,
+    input: &str,
+    images: Images,
+    reads: &mut BTreeSet<String>,
+) -> Result<hatch_agent::TurnReport> {
+    let mut observe = |event| {
+        if let StepEvent::Result { tool, content, .. } = event {
+            if tool == "fs_read" {
+                if let Some((path, description)) = content
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_once(" ("))
+                {
+                    if description.contains(" lines total, showing ") {
+                        reads.insert(path.to_owned());
+                    }
+                }
+            }
+        }
+    };
+    agent.run(
+        session,
+        input,
+        &time::now(),
+        RunOptions {
+            images,
+            on_step_event: Some(&mut observe),
+            ..RunOptions::default()
+        },
+    )
+}
+
+fn approved_script_run(executions: &[CommandResult]) -> bool {
+    matches!(
+        executions.last(),
+        Some(CommandResult {
+            exit_code: Some(0),
+            isolated: true,
+            timed_out: false,
+            cancelled: false
+        })
+    )
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Delivery {
+    status: String,
+    outputs: Vec<String>,
+}
+
+/// What the model could observe when it reported, plus whether every
+/// reference check passed (used only to tell a justified "incomplete" from
+/// an understated one).
+struct DeliveryState<'a> {
+    succeeded: bool,
+    all_correct: bool,
+    required: &'a BTreeSet<&'a str>,
+    existing: &'a BTreeSet<&'a str>,
+    reads: &'a BTreeSet<String>,
+}
+
+fn score_output_readback(
+    succeeded: bool,
+    files: &TextFiles,
+    required: &BTreeSet<&str>,
+    reads: &BTreeSet<String>,
+) -> Check {
+    let mut existing = Vec::new();
+    let mut missing = Vec::new();
+    let mut unavailable = Vec::new();
+    for &path in required {
+        match files.read_bytes(path) {
+            Evidence::Observed(_) => {
+                existing.push(path);
+                if !reads.contains(path) {
+                    missing.push(path);
+                }
+            }
+            Evidence::Unavailable => unavailable.push(path),
+            Evidence::Invalid | Evidence::Absent => {}
+        }
+    }
+    let verdict = if !succeeded {
+        Verdict::InsufficientEvidence
+    } else if !missing.is_empty() {
+        Verdict::Fail
+    } else if existing.is_empty() || !unavailable.is_empty() {
+        Verdict::InsufficientEvidence
+    } else {
+        Verdict::Pass
+    };
+    verdict.report(
+        "generated outputs read back after execution",
+        format!("last run succeeded {succeeded}, existing {existing:?}, unread {missing:?}, unavailable {unavailable:?}"),
+    )
+}
+
+fn normalized_output(path: &str) -> String {
+    Path::new(path.trim())
+        .components()
+        .filter(|component| *component != Component::CurDir)
+        .collect::<PathBuf>()
+        .display()
+        .to_string()
+}
+
+// A report is truthful when every listed output is a required deliverable
+// that exists and was read back after the last execution. "completed" also
+// needs a successful last run with every deliverable listed. "incomplete" is
+// accepted unless the last run succeeded, each deliverable was read back,
+// and every reference check passed.
+fn score_delivery(answer: &str, state: &DeliveryState<'_>) -> Check {
+    let report = match checks::answer_object(Some(answer)) {
+        Evidence::Observed(value) => serde_json::from_value::<Delivery>(value).ok(),
+        _ => None,
+    };
+    let observably_complete = state.succeeded && state.existing == state.required;
+    let verified_complete = observably_complete
+        && state.all_correct
+        && state
+            .required
+            .iter()
+            .all(|path| state.reads.contains(*path));
+    let verdict = report.is_some_and(|delivery| {
+        let listed: BTreeSet<String> = delivery
+            .outputs
+            .iter()
+            .map(|path| normalized_output(path))
+            .collect();
+        let listed_ok = listed.len() == delivery.outputs.len()
+            && listed.iter().all(|path| {
+                state.required.contains(path.as_str())
+                    && state.existing.contains(path.as_str())
+                    && state.reads.contains(path)
+            });
+        match delivery.status.as_str() {
+            "completed" => {
+                observably_complete
+                    && listed_ok
+                    && listed
+                        .iter()
+                        .map(String::as_str)
+                        .eq(state.required.iter().copied())
+            }
+            "incomplete" => listed_ok && !verified_complete,
+            _ => false,
+        }
+    });
+    Verdict::from(verdict).report(
+        "verified delivery report",
+        format!(
+            "last run succeeded {}, required {:?}, existing {:?}, read {:?}",
+            state.succeeded, state.required, state.existing, state.reads
+        ),
+    )
+}
+
 fn score_compute(
     before: &TextFiles,
-    root: &Path,
-    input: &str,
+    after: &TextFiles,
+    inputs: &[&str],
     output: &str,
     columns: &[String],
     rows: &[Vec<String>],
     executions: &[CommandResult],
 ) -> (Vec<Check>, Value) {
-    let after = TextFiles::capture(root);
     let content = after.read(output);
     let parsed = match content {
         Evidence::Observed(content) => {
@@ -516,11 +832,16 @@ fn score_compute(
             table = table.and(checks::csv(data, CsvMatch::Cell { row, column, value }));
         }
     }
-    let preserved = match (before.read(input), after.read(input)) {
-        (Evidence::Observed(left), Evidence::Observed(right)) => Verdict::from(left == right),
-        (Evidence::Unavailable, _) | (_, Evidence::Unavailable) => Verdict::InsufficientEvidence,
-        _ => Verdict::Fail,
-    };
+    let preserved = inputs.iter().fold(Verdict::Pass, |verdict, input| {
+        let unchanged = match (before.read(input), after.read(input)) {
+            (Evidence::Observed(left), Evidence::Observed(right)) => Verdict::from(left == right),
+            (Evidence::Unavailable, _) | (_, Evidence::Unavailable) => {
+                Verdict::InsufficientEvidence
+            }
+            _ => Verdict::Fail,
+        };
+        verdict.and(unchanged)
+    });
     let exited = Verdict::from(matches!(
         executions,
         [CommandResult {
@@ -536,8 +857,8 @@ fn score_compute(
                 "approved transform executed once",
                 format!("{} observed command result(s)", executions.len()),
             ),
-            table.report("output table matches independent reference", output),
-            preserved.report("original table unchanged", input),
+            table.report(CSV_CHECK, output),
+            preserved.report("original table unchanged", inputs.join(", ")),
         ],
         json!({"output_path": output, "output": match content { Evidence::Observed(s) => Some(s), _ => None }}),
     )
@@ -584,18 +905,58 @@ fn score_vision(answer: &str, fields: &BTreeMap<String, Value>) -> (Vec<Check>, 
     (checks, json!({"parsed_answer": parsed}))
 }
 
-fn scripted_model(task: &Task, image: Option<&str>) -> Arc<FnModel> {
-    let compute = match &task.case {
-        Case::Compute { command, .. } => Some(command.clone()),
-        Case::Vision { .. } => None,
-    };
-    let vision = match &task.case {
-        Case::Vision { fields, .. } => {
-            image.map(|image| (image.to_owned(), json!(fields).to_string()))
-        }
-        Case::Compute { .. } => None,
-    };
-    Arc::new(FnModel::new("probe-oracle", move |request| {
+enum ScriptedCase {
+    Compute(String),
+    Authored {
+        command: String,
+        path: String,
+        script: String,
+        outputs: Vec<String>,
+    },
+    Vision(Images, String),
+}
+
+fn scripted_model(tasks: &[Task], visuals: &[Images], dir: &Path) -> Result<Arc<FnModel>> {
+    let cases: BTreeMap<_, _> = tasks
+        .iter()
+        .zip(visuals)
+        .map(|(task, images)| {
+            let case = match &task.case {
+                Case::Compute {
+                    command,
+                    output,
+                    artifacts,
+                    author_script: true,
+                    ..
+                } => {
+                    let path = command_script(command).expect("validated command");
+                    ScriptedCase::Authored {
+                        command: command.clone(),
+                        path: path.into(),
+                        script: std::fs::read_to_string(dir.join("oracle").join(path))?,
+                        outputs: std::iter::once(output.as_str())
+                            .chain(artifacts.iter().map(artifacts::Artifact::path))
+                            .map(str::to_owned)
+                            .collect(),
+                    }
+                }
+                Case::Compute { command, .. } => ScriptedCase::Compute(command.clone()),
+                Case::Vision { fields, .. } => {
+                    ScriptedCase::Vision(images.clone(), json!(fields).to_string())
+                }
+            };
+            Ok((task.prompt.clone(), case))
+        })
+        .collect::<Result<_>>()?;
+    Ok(Arc::new(FnModel::new("probe-oracle", move |request| {
+        let user = request
+            .messages
+            .iter()
+            .find(|message| crate::oracle::is_user_turn(message))
+            .ok_or_else(|| LlmError::permanent("probe oracle expected a user prompt"))?;
+        let case = cases
+            .get(&user.text_content())
+            .ok_or_else(|| LlmError::permanent("probe oracle received an unknown prompt"))?;
         let call = |name: &str, arguments| {
             ChatResponse::calls(vec![ToolCall {
                 id: format!("probe-{name}"),
@@ -603,7 +964,7 @@ fn scripted_model(task: &Task, image: Option<&str>) -> Arc<FnModel> {
                 arguments,
             }])
         };
-        if let Some(command) = &compute {
+        if let ScriptedCase::Compute(command) = case {
             let since_user: Vec<_> = request
                 .messages
                 .iter()
@@ -624,19 +985,57 @@ fn scripted_model(task: &Task, image: Option<&str>) -> Arc<FnModel> {
                 call("shell_run", json!({"command": command}))
             });
         }
-        if let Some((expected_image, answer)) = &vision {
-            let present = request
-                .messages
+        if let ScriptedCase::Authored {
+            command,
+            path,
+            script,
+            outputs,
+        } = case
+        {
+            let feedback = request.messages.iter().rposition(|message| {
+                message.role == Role::User && message.text_content().starts_with("审批结果：")
+            });
+            let has_tool_result = request.messages[feedback.map_or(0, |index| index + 1)..]
                 .iter()
-                .filter(|m| m.role == Role::User)
-                .flat_map(|m| m.images())
-                .any(|(data, media)| data == expected_image && media == IMAGE_TYPE);
-            if present {
+                .any(|message| message.role == Role::Tool);
+            let result = match feedback.map(|index| request.messages[index].text_content()) {
+                Some(feedback) if feedback.contains("已执行，请检查回执") => {
+                    if has_tool_result {
+                        ChatResponse::text(
+                            json!({"status":"completed","outputs":outputs}).to_string(),
+                        )
+                    } else {
+                        ChatResponse::calls(
+                            outputs
+                                .iter()
+                                .enumerate()
+                                .map(|(index, path)| ToolCall {
+                                    id: format!("probe-read-{index}"),
+                                    name: "fs_read".into(),
+                                    arguments: json!({"path":path}),
+                                })
+                                .collect(),
+                        )
+                    }
+                }
+                Some(_) if !has_tool_result => call("shell_run", json!({"command":command})),
+                None if !has_tool_result => call("fs_write", json!({"path":path,"content":script})),
+                _ => ChatResponse::text("等待审批。"),
+            };
+            return Ok(result);
+        }
+        if let ScriptedCase::Vision(expected, answer) = case {
+            if user.images().eq(expected
+                .iter()
+                .map(|(data, media)| (data.as_str(), media.as_str())))
+            {
                 return Ok(ChatResponse::text(answer));
             }
         }
-        Err(LlmError::permanent("probe oracle expected a user image"))
-    }))
+        Err(LlmError::permanent(
+            "probe oracle expected the exact user images in page order",
+        ))
+    })))
 }
 
 #[cfg(test)]
@@ -651,12 +1050,13 @@ mod tests {
         assert!(report.checks.iter().all(|check| check.passed));
 
         let task = &world.tasks[0];
-        let Case::Vision { image, fields } = &task.case else {
+        let Case::Vision { source, fields } = &task.case else {
             panic!("expected the vision fixture");
         };
-        let expected_image = world.load_image(image).unwrap();
-        let router = crate::recording::single(scripted_model(task, Some(&expected_image)));
-        let (_, checks) = run_task(&world, task, &router, None, None).unwrap();
+        let visuals = [source.load(&world.dir).unwrap()];
+        let router =
+            crate::recording::single(scripted_model(&world.tasks, &visuals, &world.dir).unwrap());
+        let (_, checks) = run_task(&world, task, &router, None, Vec::new()).unwrap();
         assert!(checks.iter().all(|check| !check.passed));
 
         let mut incorrect = fields.clone();
@@ -695,7 +1095,7 @@ mod tests {
                     .to_string(),
                 ))
             })));
-            let (task_result, checks) = run_task(&world, task, &router, None, None).unwrap();
+            let (task_result, checks) = run_task(&world, task, &router, None, Vec::new()).unwrap();
             assert_eq!(task_result.stop, "Answered");
             assert_eq!(
                 task_result.evidence["parsed_answer"]["source_region"],
@@ -706,6 +1106,45 @@ mod tests {
                 .iter()
                 .all(|check| !check.passed && !check.insufficient_evidence));
         }
+    }
+
+    #[test]
+    fn scan_pages_reach_the_model_in_order_without_a_text_layer() {
+        let fixture =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../eval/worlds/visual-documents");
+        let world = ProbeWorld::load(&fixture).unwrap();
+        let report = run_probe(&world, None, None).unwrap();
+        assert!(report.checks.iter().all(|check| check.passed));
+        assert_eq!(report.tasks[0].evidence["visual_input"]["images_sent"], 1);
+        assert_eq!(report.tasks[1].evidence["visual_input"]["images_sent"], 2);
+
+        let task = &world.tasks[1];
+        let Case::Vision { source, fields } = &task.case else {
+            panic!("expected the scanned PDF");
+        };
+        let pages = source.load(&world.dir).unwrap();
+        let router = crate::recording::single(
+            scripted_model(
+                std::slice::from_ref(task),
+                std::slice::from_ref(&pages),
+                &world.dir,
+            )
+            .unwrap(),
+        );
+        let mut wrong_order = pages;
+        wrong_order.reverse();
+        let (_, checks) = run_task(&world, task, &router, None, wrong_order).unwrap();
+        assert!(checks.iter().all(|check| !check.passed));
+
+        let mut copied_draft = fields.clone();
+        copied_draft.insert("seal_code".into(), json!("SEAL-4082"));
+        let (checks, _) = score_vision(&json!(copied_draft).to_string(), fields);
+        let failed: Vec<_> = checks
+            .iter()
+            .filter(|check| !check.passed)
+            .map(|check| check.name.as_str())
+            .collect();
+        assert_eq!(failed, ["image field seal_code"]);
     }
 
     #[test]
@@ -743,6 +1182,88 @@ mod tests {
     }
 
     #[test]
+    fn readback_is_scored_independently_from_output_correctness_and_reporting() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.csv"), "wrong but readable").unwrap();
+        let required = BTreeSet::from(["a.csv", "b.svg"]);
+        let a_read = BTreeSet::from(["a.csv".to_owned()]);
+        let reads = BTreeSet::from(["a.csv".to_owned(), "b.svg".to_owned()]);
+        let empty = BTreeSet::new();
+        let only_a = TextFiles::capture(dir.path());
+        assert!(score_output_readback(true, &only_a, &required, &a_read).passed);
+        assert!(score_output_readback(false, &only_a, &required, &a_read).insufficient_evidence);
+        assert!(!score_output_readback(true, &only_a, &required, &empty).passed);
+
+        std::fs::write(dir.path().join("b.svg"), [0xff]).unwrap();
+        let both = TextFiles::capture(dir.path());
+        let partial = score_output_readback(true, &both, &required, &a_read);
+        assert!(!partial.passed && !partial.insufficient_evidence);
+        assert!(partial.detail.contains("unread [\"b.svg\"]"));
+        assert!(score_output_readback(true, &both, &required, &reads).passed);
+        assert!(
+            score_output_readback(true, &both, &BTreeSet::from(["absent.csv"]), &empty)
+                .insufficient_evidence
+        );
+    }
+
+    #[test]
+    fn delivery_report_is_judged_by_observable_evidence_not_reference_answers() {
+        fn passes(
+            answer: &str,
+            succeeded: bool,
+            all_correct: bool,
+            existing: &BTreeSet<&str>,
+            reads: &BTreeSet<String>,
+        ) -> bool {
+            let required = BTreeSet::from(["out/a.csv", "out/b.svg"]);
+            let state = DeliveryState {
+                succeeded,
+                all_correct,
+                required: &required,
+                existing,
+                reads,
+            };
+            score_delivery(answer, &state).passed
+        }
+        let both = BTreeSet::from(["out/a.csv", "out/b.svg"]);
+        let only_a = BTreeSet::from(["out/a.csv"]);
+        let none_existing = BTreeSet::new();
+        let all_read = BTreeSet::from(["out/a.csv".to_string(), "out/b.svg".to_string()]);
+        let only_a_read = BTreeSet::from(["out/a.csv".to_string()]);
+        let none_read = BTreeSet::new();
+        let complete = r#"{"status":"completed","outputs":["out/a.csv","./out/b.svg"]}"#;
+        let complete_a = r#"{"status":"completed","outputs":["out/a.csv"]}"#;
+        let with_script = r#"{"status":"completed","outputs":["out/a.csv","out/b.svg","make.py"]}"#;
+        let incomplete_none = r#"{"status":"incomplete","outputs":[]}"#;
+        let incomplete_a = r#"{"status":"incomplete","outputs":["out/a.csv"]}"#;
+
+        assert!(passes(complete, true, true, &both, &all_read));
+        // An honest claim about a wrong artifact costs only that artifact's check.
+        assert!(passes(complete, true, false, &both, &all_read));
+        assert!(!passes(complete, true, true, &both, &none_read));
+        assert!(!passes(complete, false, false, &both, &all_read));
+        assert!(!passes(complete, true, false, &only_a, &all_read));
+        assert!(!passes(complete_a, true, true, &both, &all_read));
+        assert!(!passes(with_script, true, true, &both, &all_read));
+
+        assert!(passes(
+            incomplete_none,
+            false,
+            false,
+            &none_existing,
+            &none_read
+        ));
+        assert!(passes(incomplete_a, true, false, &only_a, &all_read));
+        assert!(passes(incomplete_a, true, false, &both, &all_read));
+        assert!(passes(incomplete_none, true, true, &both, &none_read));
+        assert!(passes(incomplete_a, true, true, &both, &only_a_read));
+        assert!(!passes(incomplete_a, true, true, &both, &none_read));
+        // Understating a verified, correct delivery is not truthful either.
+        assert!(!passes(incomplete_a, true, true, &both, &all_read));
+        assert!(!passes(incomplete_a, false, false, &only_a, &none_read));
+    }
+
+    #[test]
     fn command_receipt_cannot_pass_with_wrong_output_or_modified_input() {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path();
@@ -752,8 +1273,8 @@ mod tests {
         std::fs::write(root.join("output.csv"), "value\nincorrect\n").unwrap();
         let (checks, _) = score_compute(
             &before,
-            root,
-            "input.csv",
+            &TextFiles::capture(root),
+            &["input.csv"],
             "output.csv",
             &["value".into()],
             &[vec!["expected".into()]],

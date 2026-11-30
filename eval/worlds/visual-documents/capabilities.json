@@ -1,0 +1,73 @@
+{
+  "world": "visual-documents",
+  "domain": "fictional-energy-kiosk-and-depot",
+  "difficulty": [
+    "pixel-only",
+    "similar-panel-distractor",
+    "multi-page-scan",
+    "occlusion"
+  ],
+  "inputs": [
+    "text",
+    "screenshot",
+    "scanned-pdf"
+  ],
+  "artifacts": [
+    "structured-answer"
+  ],
+  "tasks": {
+    "kiosk-canvas": [
+      {
+        "check": "kiosk-canvas/image field status_code",
+        "abilities": [
+          4
+        ]
+      },
+      {
+        "check": "kiosk-canvas/image field temperature_c",
+        "abilities": [
+          4
+        ]
+      },
+      {
+        "check": "kiosk-canvas/image field source_region",
+        "abilities": [
+          4,
+          12
+        ]
+      }
+    ],
+    "scan-clearance": [
+      {
+        "check": "scan-clearance/image field source_page",
+        "abilities": [
+          4
+        ]
+      },
+      {
+        "check": "scan-clearance/image field manifest_code",
+        "abilities": [
+          4
+        ]
+      },
+      {
+        "check": "scan-clearance/image field crate_limit",
+        "abilities": [
+          4
+        ]
+      },
+      {
+        "check": "scan-clearance/image field draft_limit",
+        "abilities": [
+          4
+        ]
+      },
+      {
+        "check": "scan-clearance/image field seal_code",
+        "abilities": [
+          4
+        ]
+      }
+    ]
+  }
+}
