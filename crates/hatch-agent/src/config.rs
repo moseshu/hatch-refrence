@@ -72,6 +72,12 @@ pub struct AgentConfig {
     /// request (see [`crate::completeness`]). Default on; the check
     /// runs at most once per turn.
     pub completeness_check: bool,
+    /// Return control to the caller after persisting a tool batch that queued
+    /// an approval for this turn. The caller is responsible for resuming.
+    pub yield_on_approval: bool,
+    /// Give control back before the next model step once this many shared
+    /// calls remain. A caller can spend the reserve in a separate turn.
+    pub reserved_model_calls: u64,
     /// Offer the `todo_write` progress tool to the main agent (see
     /// [`crate::todo`]). Default on; turn off for models that track
     /// multi-step work internally and only pay context for the tool.
@@ -156,6 +162,8 @@ impl Default for AgentConfig {
             plan_id: None,
             reanchor_every: crate::reanchor::DEFAULT_REANCHOR_EVERY,
             completeness_check: true,
+            yield_on_approval: false,
+            reserved_model_calls: 0,
             todo_tools: true,
             steer_queue: None,
             acceptance: Vec::new(),

@@ -33,6 +33,7 @@ const IMAGE_TYPE: &str = "image/png";
 const MAX_HANDOFFS: usize = 3;
 const AUTHOR_RUN_LIMIT: usize = 3;
 const AUTHOR_HANDOFF_LIMIT: usize = 8;
+const AUTHOR_REPORT_CALLS: u64 = 4;
 const CSV_CHECK: &str = "output table matches independent reference";
 type Images = Vec<(String, String)>;
 
@@ -415,7 +416,11 @@ fn run_task(
         tools: &tools,
         executors: &executors,
         gate: &gate,
-        config: AgentConfig::default(),
+        config: AgentConfig {
+            yield_on_approval: author_script,
+            reserved_model_calls: if author_script { AUTHOR_REPORT_CALLS } else { 0 },
+            ..AgentConfig::default()
+        },
     };
     let session = SessionStore::new(&db).create(&task.id, &time::now())?;
     let origin = format!("chat:{session}");
@@ -435,8 +440,12 @@ fn run_task(
         } else {
             (1, MAX_HANDOFFS)
         };
-        for _ in 0..handoff_limit {
+        for handoff in 0..handoff_limit {
             let mut feedback = Vec::new();
+            let remaining = router.remaining_calls();
+            let reserve_reached =
+                author_script && remaining.is_some_and(|left| left <= AUTHOR_REPORT_CALLS);
+            let budget_rejection = reserve_reached.then_some("剩余调用留给核验和最终汇报");
             let mut pending = queue.list(Some(ApprovalStatus::Pending))?;
             pending.sort_by_key(|approval| approval.kind != "write_file");
             for approval in pending
@@ -446,31 +455,38 @@ fn run_task(
                 if author_script && approval.kind == "write_file" {
                     let write =
                         serde_json::from_value::<WritePayload>(approval.payload.clone()).ok();
-                    let accepted = write.as_ref().is_some_and(|write| {
+                    let valid = write.as_ref().is_some_and(|write| {
                         write.root == workspace.root()
                             && write.path == allowed_script
                             && !write.content.trim().is_empty()
                     });
+                    let rejection = budget_rejection
+                        .or((!valid).then_some("只批准写入题目指定的脚本路径"));
                     let now = time::now();
-                    queue.decide(&approval.id, accepted, "probe script approval", &now)?;
-                    let status = if accepted {
-                        if matches!(
-                            execute_approved(&db, &executors, &approval.id, &now)?,
-                            ExecOutcome::Executed(_)
-                        ) {
-                            approved_script = write.map(|write| write.content);
-                            "脚本写入已确认"
-                        } else {
-                            "脚本写入未确认，请检查现状后修正"
-                        }
+                    queue.decide(
+                        &approval.id,
+                        rejection.is_none(),
+                        rejection.unwrap_or("probe script approval"),
+                        &now,
+                    )?;
+                    let status = if let Some(reason) = rejection {
+                        format!("已拒绝。{reason}")
+                    } else if matches!(
+                        execute_approved(&db, &executors, &approval.id, &now)?,
+                        ExecOutcome::Executed(_)
+                    ) {
+                        approved_script = write.map(|write| write.content);
+                        "脚本写入已确认".into()
                     } else {
-                        "只批准写入题目指定的脚本路径"
+                        "脚本写入未确认，请检查现状后修正".into()
                     };
                     feedback.push(format!("- {}（{}）：{status}", approval.id, approval.title));
                     continue;
                 }
                 let payload = serde_json::from_value::<ExecPayload>(approval.payload.clone()).ok();
-                let rejection = if submitted >= run_limit {
+                let rejection = if let Some(reason) = budget_rejection {
+                    Some(reason.into())
+                } else if submitted >= run_limit {
                     Some(format!("已达到 {run_limit} 次转换命令的执行上限。"))
                 } else if approval.kind != "exec_command"
                     || !payload.as_ref().is_some_and(|payload| {
@@ -504,8 +520,11 @@ fn run_task(
                     ("rejected", format!("已拒绝。{reason}"))
                 } else {
                     submitted += 1;
-                    reads.clear();
-                    match execute_approved(&db, &executors, &approval.id, &now)? {
+                    let outcome = execute_approved(&db, &executors, &approval.id, &now)?;
+                    if !matches!(outcome, ExecOutcome::AlreadyDone(_)) {
+                        reads.clear();
+                    }
+                    match outcome {
                         ExecOutcome::Executed(receipt) => {
                             let status = if author_script
                                 && !approved_script_run(
@@ -540,7 +559,35 @@ fn run_task(
                 });
                 feedback.push(format!("- {}（{}）：{status}", approval.id, approval.title));
             }
-            if feedback.is_empty() {
+            let needs_closing = reserve_reached && turn.answer.is_none();
+            if (author_script && remaining == Some(0)) || (feedback.is_empty() && !needs_closing) {
+                break;
+            }
+            if author_script && (reserve_reached || handoff + 1 == handoff_limit) {
+                let limit = if reserve_reached { "调用预算" } else { "审批交接次数" };
+                let mut input = if feedback.is_empty() {
+                    String::new()
+                } else {
+                    format!("审批结果：\n{}\n", feedback.join("\n"))
+                };
+                input.push_str(&format!(
+                    "{limit}已进入收尾阶段。请用 fs_read 核验当前交付物中自末次执行后还没回读的文件。只返回含 status 和 outputs 的 JSON 对象，全部完成用 completed，否则用 incomplete。outputs 只列已回读核验的交付产物相对路径。"
+                ));
+                let read_only = tools.filtered(&["fs_read"]);
+                let closing_agent = Agent {
+                    tools: &read_only,
+                    config: AgentConfig {
+                        max_steps: remaining
+                            .unwrap_or(AUTHOR_REPORT_CALLS)
+                            .min(AUTHOR_REPORT_CALLS) as usize,
+                        completeness_check: false,
+                        todo_tools: false,
+                        ..AgentConfig::default()
+                    },
+                    ..agent
+                };
+                turn = run_turn(&closing_agent, &session, &input, Vec::new(), &mut reads)?;
+                tool_calls.extend(turn.tool_calls.iter().cloned());
                 break;
             }
             let input = format!("审批结果：\n{}\n请核对回执后继续。", feedback.join("\n"));
@@ -1178,6 +1225,99 @@ mod tests {
             "python3 -c",
         ] {
             assert_eq!(command_script(command), None, "{command:?}");
+        }
+    }
+
+    #[test]
+    fn authored_compute_handoff_preserves_readback_when_a_late_rerun_is_rejected() {
+        let fixture =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../eval/worlds/compute-production");
+        let world = ProbeWorld::load(&fixture).unwrap();
+        let task = &world.tasks[0];
+        // Stand in for the namespace helper in this control-flow test.
+        // It writes fixed fixture data and never runs the proposed script.
+        let sandbox = Sandbox {
+            mode: SandboxMode::Namespaces,
+            helper: Some(hatch_sandbox::HelperCmd {
+                program: "/usr/bin/python3".into(),
+                prefix_args: vec![
+                    "-c".into(),
+                    r#"import json, pathlib, sys
+spec = json.loads(sys.argv[-1])
+output = pathlib.Path(spec["workspace"]) / "drainage.csv"
+output.write_text("zone,accepted_ml,rejected_rows\nbank,2330,2\nflats,750,3\n")
+"#
+                    .into(),
+                ],
+            }),
+            limits: Default::default(),
+            max_output: 4096,
+        };
+
+        for (extra_calls, reread, expected_runs, verified) in
+            [(0, false, 1, true), (1, false, 2, false), (1, true, 2, true)]
+        {
+            let calls = std::sync::atomic::AtomicUsize::new(0);
+            let router = crate::recording::single(Arc::new(FnModel::new(
+                "approval-handoff",
+                move |request| {
+                    let step = calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let latest_user = request
+                        .messages
+                        .iter()
+                        .rev()
+                        .find(|message| crate::oracle::is_user_turn(message))
+                        .unwrap()
+                        .text_content();
+                    let call = |name: &str, arguments| ToolCall {
+                        id: format!("{name}-{step}"),
+                        name: name.into(),
+                        arguments,
+                    };
+                    let shell = || call("shell_run", json!({"command":"python3 normalize_drainage.py"}));
+                    let read = || call("fs_read", json!({"path":"drainage.csv"}));
+                    Ok(match step {
+                        0 => ChatResponse::calls(vec![
+                            call("fs_write", json!({"path":"normalize_drainage.py","content":"# fixture"})),
+                            shell(),
+                        ]),
+                        1 => {
+                            assert!(latest_user.contains("脚本写入已确认"));
+                            assert!(latest_user.contains("已执行，请检查回执"));
+                            ChatResponse::calls(vec![read()])
+                        }
+                        2 => ChatResponse::calls(vec![shell()]),
+                        3 if reread => {
+                            assert!(latest_user.contains("已执行，请检查回执"));
+                            ChatResponse::calls(vec![read()])
+                        }
+                        _ => {
+                            if extra_calls == 0 {
+                                assert!(latest_user.contains("剩余调用留给核验和最终汇报"));
+                                assert!(request.tools.iter().any(|tool| tool.name == "fs_read"));
+                                assert!(request.tools.iter().all(|tool| {
+                                    matches!(tool.name.as_str(), "fs_read" | "find_tool" | "use_tool")
+                                }));
+                            }
+                            ChatResponse::text(r#"{"status":"completed","outputs":["drainage.csv"]}"#)
+                        }
+                    })
+                },
+            )))
+            .with_max_calls(AUTHOR_REPORT_CALLS + 3 + extra_calls);
+
+            let (outcome, checks) = run_task(&world, task, &router, Some(&sandbox), vec![]).unwrap();
+            assert_eq!(outcome.stop, "Answered");
+            assert_eq!(outcome.command_results.len(), expected_runs);
+            assert_eq!(
+                outcome.command_approvals[1].status,
+                if extra_calls == 0 { "rejected" } else { "executed" }
+            );
+            assert!(!outcome.tool_calls.iter().any(|name| name == "approval_status"));
+            for check in &checks[3..] {
+                assert_eq!(check.passed, verified, "{check:?}");
+            }
+            assert!(checks[..3].iter().all(|check| check.passed));
         }
     }
 

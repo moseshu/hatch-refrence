@@ -33,7 +33,7 @@ use hatch_core::tokens::estimate_tokens;
 use hatch_core::{CancelToken, Result, Trust};
 use hatch_llm::{ChatMessage, ChatRequest, Router, StreamSink, ToolSpec};
 use hatch_memory::{MemoryStore, SynthesisDoc};
-use hatch_policy::{ActionClass, Gatekeeper};
+use hatch_policy::{ActionClass, ApprovalQueue, ApprovalStatus, Gatekeeper};
 use hatch_store::Db;
 use hatch_tools::{dispatch_call, ExecutorRegistry, ImageAttachment, Registry, ToolContext};
 
@@ -322,10 +322,20 @@ impl<'a> Agent<'a> {
         let mut completeness_checked = false;
         for attempt_step in 0..self.config.max_steps {
             let step = start_step + attempt_step;
-            report.steps = attempt_step + 1;
             if cancel.is_cancelled() {
+                report.steps = attempt_step + 1;
                 return self.finish_cancelled(&sessions, session, report, &cancel, now, &emit);
             }
+            if self.config.reserved_model_calls > 0
+                && self
+                    .router
+                    .remaining_calls()
+                    .is_some_and(|left| left <= self.config.reserved_model_calls)
+            {
+                report.stop = StopReason::CallReserve;
+                return Ok(report);
+            }
+            report.steps = attempt_step + 1;
             // Parent steering (child loops only): messages the
             // delegating agent queued mid-run land here, merged into
             // one user message before this step's context is built.
@@ -882,6 +892,19 @@ impl<'a> Agent<'a> {
                         now,
                     )?;
                     return Ok(report);
+                }
+            }
+            if self.config.yield_on_approval {
+                let queue = ApprovalQueue::new(self.db);
+                for id in &report.approvals {
+                    let approval = queue.get(id)?;
+                    if approval.status == ApprovalStatus::Pending
+                        && approval.origin == origin
+                        && approval.turn_id == turn_id
+                    {
+                        report.stop = StopReason::AwaitingApproval;
+                        return Ok(report);
+                    }
                 }
             }
         }

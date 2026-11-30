@@ -10,6 +10,8 @@ pub enum StopReason {
     /// Candidate completion rejected by independent evidence or pending effects.
     VerificationBlocked(String),
     StepLimit,
+    AwaitingApproval,
+    CallReserve,
     Budget(String),
     ModelError(String),
     /// Stopped on request (Ctrl-C, parent cancelled). A third terminal state:
@@ -107,6 +109,8 @@ impl TurnReport {
             StopReason::Answered => return "已回答。".into(),
             StopReason::VerificationBlocked(m) => return format!("（{m}）"),
             StopReason::StepLimit => format!("达到单轮步数上限（{} 步），任务没有完成", self.steps),
+            StopReason::AwaitingApproval => "已提交审批，等待结果后继续".into(),
+            StopReason::CallReserve => "剩余调用已留给核验和汇报".into(),
             StopReason::Budget(m) => format!("模型调用预算用尽（{m}），任务没有完成"),
             StopReason::ModelError(m) => format!("模型调用失败（{m}），任务没有完成"),
             StopReason::Cancelled(r) => format!("已按你的要求停止（{r}），停在第 {} 步", self.steps),
