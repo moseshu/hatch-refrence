@@ -710,7 +710,13 @@ impl Router {
     }
 
     pub fn budget_exhausted(&self) -> bool {
-        matches!(self.max_calls, Some(m) if self.calls.load(Ordering::SeqCst) >= m)
+        self.remaining_calls() == Some(0)
+    }
+
+    /// Remaining provider attempts across all workloads and turns.
+    pub fn remaining_calls(&self) -> Option<u64> {
+        self.max_calls
+            .map(|limit| limit.saturating_sub(self.calls.load(Ordering::SeqCst)))
     }
 
     /// Per-workload cache stats from successful calls only (see

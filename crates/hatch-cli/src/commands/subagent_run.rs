@@ -354,6 +354,8 @@ fn run() -> Result<i32> {
         StopReason::Answered => ("completed", String::new()),
         StopReason::Cancelled(why) => ("cancelled", why.clone()),
         StopReason::StepLimit => ("failed", format!("达到步数上限（{} 步）", rep.steps)),
+        StopReason::AwaitingApproval => ("failed", "等待审批".into()),
+        StopReason::CallReserve => ("failed", "已到预留调用额度".into()),
         StopReason::Budget(m) => ("failed", format!("调用预算用尽：{m}")),
         StopReason::ModelError(m) => ("failed", m.clone()),
         StopReason::VerificationBlocked(m) => ("failed", format!("验证未通过：{m}")),

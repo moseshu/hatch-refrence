@@ -35,6 +35,8 @@ pub fn report_json(r: &TurnReport) -> Value {
     let (stop, detail) = match &r.stop {
         StopReason::Answered => ("answered", None),
         StopReason::StepLimit => ("step_limit", None),
+        StopReason::AwaitingApproval => ("awaiting_approval", None),
+        StopReason::CallReserve => ("call_reserve", None),
         StopReason::Budget(m) => ("budget", Some(m.clone())),
         StopReason::ModelError(m) => ("model_error", Some(m.clone())),
         StopReason::Cancelled(m) => ("cancelled", Some(m.clone())),

@@ -64,7 +64,7 @@ pub fn classify(round: &mut Round, report: &Value, metadata: Option<&Metadata>, 
                     .filter_map(|task| stops.get(task))
                     .find_map(|stop| match stop.split('(').next().unwrap_or_default() {
                         "StepLimit" => Some("step_limit"),
-                        "Budget" => Some("call_budget"),
+                        "Budget" | "CallReserve" => Some("call_budget"),
                         "ModelError" => Some("model_error"),
                         "PlanDeviation" => Some("plan_deviation"),
                         "VerificationBlocked" => Some("verification_blocked"),
