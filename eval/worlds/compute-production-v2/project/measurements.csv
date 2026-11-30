@@ -1,0 +1,10 @@
+sample,zone,volume,unit
+D-01,bank,1.25,L
+D-02,bank,75,mL
+D-02,bank,200,mL
+D-03,bank,,mL
+D-04,flats,0.75,L
+D-05,flats,-5,mL
+D-06,flats,3,oz
+D-07,flats,0.0125,L
+D-08,bank,1.005,L
