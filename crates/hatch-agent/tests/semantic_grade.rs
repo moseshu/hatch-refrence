@@ -15,14 +15,114 @@ use hatch_llm::{ChatResponse, Role};
 use hatch_plan::acceptance::AcceptanceItem;
 use hatch_plan::plan::{PlanStep, RiskLevel, StepStatus};
 use hatch_plan::PlanStore;
+use hatch_policy::{ActionClass, ApprovalQueue, NewApproval};
 use hatch_tools::builtin::{add_general_tools, default_registry, GeneralTools};
 use hatch_tools::verification::{EffectContract, EvidenceCheck, Layer, Verdict};
-use hatch_tools::{ActionExecutor, ExecContext, ExecutorRegistry};
+use hatch_tools::{execute_approved, ActionExecutor, ExecContext, ExecOutcome, ExecutorRegistry, WriteFileExecutor};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+fn verify_file_rewrite(
+    drift: Option<&str>,
+    version_gap: bool,
+) -> (hatch_agent::TurnReport, String, String) {
+    let mut h = Harness::new();
+    h.exec = ExecutorRegistry::new().with(Arc::new(WriteFileExecutor));
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("script.py");
+    let origin = "chat:file-rewrite";
+    let now = hatch_core::time::now();
+    let queue = ApprovalQueue::new(&h.db);
+    let submit = |content: &str, base_hash: Option<String>, created_at| {
+        let id = queue.submit(&NewApproval {
+            idempotency_key: format!("write-{content}"),
+            kind: "write_file".into(),
+            class: ActionClass::WriteFile,
+            title: "Write script".into(),
+            preview: "Write script".into(),
+            payload: json!({"root": dir.path(), "path": "script.py", "content": content, "base_hash": base_hash}),
+            reasons: vec![],
+            origin: origin.into(),
+            turn_id: String::new(),
+            ttl: chrono::Duration::hours(1),
+        }, &created_at).unwrap().id().to_string();
+        queue.decide(&id, true, "", &now).unwrap();
+        id
+    };
+    let base = if version_gap {
+        "external version"
+    } else {
+        "v1"
+    };
+    // Enqueue v2 first, then execute v1 followed by v2 at the same clock time.
+    let v2 = submit(
+        "v2",
+        Some(hatch_tools::checkpoint::content_hash(base.as_bytes())),
+        now - chrono::Duration::seconds(1),
+    );
+    let v1 = submit("v1", None, now);
+    assert!(matches!(
+        execute_approved(&h.db, &h.exec, &v1, &now).unwrap(),
+        ExecOutcome::Executed(_)
+    ));
+    if version_gap {
+        std::fs::write(&file, base).unwrap();
+    }
+    assert!(matches!(
+        execute_approved(&h.db, &h.exec, &v2, &now).unwrap(),
+        ExecOutcome::Executed(_)
+    ));
+    if let Some(content) = drift {
+        std::fs::write(&file, content).unwrap();
+    }
+    let (router, _) = model(|_| ChatResponse::text("脚本已更新。"));
+    let config = AgentConfig {
+        origin: Some(origin.into()),
+        completeness_check: false,
+        ..Default::default()
+    };
+    let (report, _) = h.run(router, config, "更新脚本");
+    (report, v1, v2)
+}
+
+#[test]
+fn final_file_version_follows_execution_order() {
+    let _g = ENV_LOCK.lock().unwrap();
+    let (report, _, v2) = verify_file_rewrite(None, false);
+    assert_eq!(report.stop, StopReason::Answered);
+    assert_eq!(report.verification.len(), 1);
+    assert_eq!(report.verification[0].step_id, v2);
+    assert_eq!(report.verification[0].verdict, Verdict::Pass);
+}
+
+#[test]
+fn changed_final_file_version_blocks_the_turn() {
+    let _g = ENV_LOCK.lock().unwrap();
+    let (report, _, v2) = verify_file_rewrite(Some("unapproved version"), false);
+    assert!(matches!(report.stop, StopReason::VerificationBlocked(_)));
+    assert_eq!(report.verification.len(), 1);
+    assert_eq!(report.verification[0].step_id, v2);
+    assert_eq!(report.verification[0].verdict, Verdict::Fail);
+}
+
+#[test]
+fn file_versions_with_a_gap_keep_both_checks() {
+    let _g = ENV_LOCK.lock().unwrap();
+    let (report, v1, v2) = verify_file_rewrite(None, true);
+    assert!(matches!(report.stop, StopReason::VerificationBlocked(_)));
+    assert_eq!(report.verification.len(), 2);
+    assert!(report
+        .verification
+        .iter()
+        .any(|r| r.step_id == v1 && r.verdict == Verdict::Fail));
+    assert!(report
+        .verification
+        .iter()
+        .any(|r| r.step_id == v2 && r.verdict == Verdict::Pass));
+}
 
 /// A `fetch_url` executor double: executes canned, verifies Pass,
 /// and (optionally) projects observed fields.

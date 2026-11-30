@@ -9,10 +9,11 @@ use hatch_plan::verification::{
     VerificationReport, VerificationStore, MAX_OBSERVATIONS, RULESET,
 };
 use hatch_plan::PlanStore;
-use hatch_policy::{ActionLedger, ApprovalQueue, ApprovalStatus};
+use hatch_policy::{ActionLedger, Approval, ApprovalQueue, ApprovalStatus};
 use hatch_store::{params, DbResultExt};
-use hatch_tools::verification::{EvidenceCheck, Verdict};
+use hatch_tools::verification::{result_reports_error, EvidenceCheck, StateReplacement, Verdict};
 use hatch_tools::ExecContext;
+use std::collections::{HashMap, HashSet};
 
 pub(crate) struct Decision {
     pub text: Option<String>,
@@ -49,7 +50,7 @@ pub(crate) fn check(
     // Keep historical evidence for effects that ran or may have run. Only
     // this turn's unexecuted approvals can replace its answer. A resumed
     // turn may have queued an approval before rebuilding its report.
-    let ids = {
+    let mut ids = {
         let c = agent.db.conn();
         let mut q = c
             .prepare(
@@ -68,44 +69,41 @@ pub(crate) fn check(
         rows.collect::<hatch_store::rusqlite::Result<Vec<_>>>()
             .db()?
     };
-    let mut ids = ids;
     for id in &report.approvals {
         if !ids.contains(id) {
             ids.push(id.clone());
         }
     }
+    let queue = ApprovalQueue::new(agent.db);
+    let mut approvals = Vec::with_capacity(ids.len());
+    for id in ids {
+        cancel.check()?;
+        approvals.push(queue.get(&id)?);
+    }
     // A retry supersedes the failed attempt it replaced: approvals
     // sharing a base idempotency key (`K`, `K#retry-…`) are one logical
-    // action, and only the latest executed attempt speaks for it. An
-    // earlier attempt's error receipt must not block the turn forever
-    // once a retry has succeeded.
-    let superseded: std::collections::HashSet<String> = {
-        let mut latest_by_base: std::collections::HashMap<String, String> = Default::default();
-        let mut executed: Vec<(String, String)> = Vec::new();
-        for id in &ids {
-            if let Ok(a) = ApprovalQueue::new(agent.db).get(id) {
-                if a.status == ApprovalStatus::Executed {
-                    let base = a.idempotency_key.split("#retry-").next().unwrap_or("").to_string();
-                    latest_by_base.insert(base.clone(), id.clone());
-                    executed.push((base, id.clone()));
-                }
+    // action, and only the latest executed attempt speaks for it.
+    let mut latest_by_base = HashMap::new();
+    let mut superseded = HashSet::new();
+    for a in &approvals {
+        if a.status == ApprovalStatus::Executed {
+            let base = a.idempotency_key.split("#retry-").next().unwrap_or("");
+            if let Some(previous) = latest_by_base.insert(base, a.id.as_str()) {
+                superseded.insert(previous);
             }
         }
-        executed
-            .into_iter()
-            .filter(|(base, id)| latest_by_base.get(base) != Some(id))
-            .map(|(_, id)| id)
-            .collect()
-    };
+    }
+    let replaced = superseded_states(agent, &approvals, &superseded, cancel)?;
+    superseded.extend(replaced);
     let mut blockers = Vec::new();
     let mut pending = 0;
     let mut semantic_evidence = Vec::new();
-    for id in ids {
+    for a in &approvals {
         cancel.check()?;
-        if superseded.contains(&id) {
+        let id = &a.id;
+        if superseded.contains(id.as_str()) {
             continue;
         }
-        let a = ApprovalQueue::new(agent.db).get(&id)?;
         if matches!(a.status, ApprovalStatus::Pending | ApprovalStatus::Approved) {
             pending += 1;
             continue;
@@ -119,21 +117,21 @@ pub(crate) fn check(
         }
         let contract = serde_json::json!({"rules":digest(RULESET.as_bytes()),"payload":a.payload,"kind":a.kind}).to_string();
         let mode = VerificationMode::configured()?;
-        if store.begin(&owner, 0, &id, &contract, mode, now)? {
+        if store.begin(&owner, 0, id, &contract, mode, now)? {
             let output = ActionLedger::new(agent.db)
                 .result(&a.idempotency_key)?
                 .unwrap_or_default();
             store.executed(&Executed {
                 owner: &owner,
                 version: 0,
-                step: &id,
+                step: id,
                 output: &output,
                 receipt: &a.idempotency_key,
-                approval: &id,
+                approval: id,
                 now,
             })?;
         }
-        let mut record = store.get(&owner, 0, &id)?.unwrap();
+        let mut record = store.get(&owner, 0, id)?.unwrap();
         if record.phase == "dispatching" {
             let output = ActionLedger::new(agent.db)
                 .result(&a.idempotency_key)?
@@ -141,19 +139,19 @@ pub(crate) fn check(
             store.executed(&Executed {
                 owner: &owner,
                 version: 0,
-                step: &id,
+                step: id,
                 output: &output,
                 receipt: &a.idempotency_key,
-                approval: &id,
+                approval: id,
                 now,
             })?;
-            record = store.get(&owner, 0, &id)?.unwrap();
+            record = store.get(&owner, 0, id)?.unwrap();
         }
         if record.contract != contract {
             blockers.push(format!("审批 {id} 的校验规则已变化，需要重新核对"));
             continue;
         }
-        let mut latest = store.latest(&owner, 0, &id)?;
+        let mut latest = store.latest(&owner, 0, id)?;
         if !latest.as_ref().is_some_and(|r| r.accepted()) {
             for attempt in record.attempts + 1..=MAX_OBSERVATIONS {
                 cancel.check()?;
@@ -171,7 +169,7 @@ pub(crate) fn check(
                         &ExecContext {
                             db: agent.db,
                             now: *now,
-                            approval_id: &id,
+                            approval_id: id,
                             origin: &a.origin,
                             cancel: Some(cancel),
                         },
@@ -208,7 +206,7 @@ pub(crate) fn check(
             if !r.accepted() {
                 blockers.push(r.reason());
             }
-            if r.verdict == Verdict::Pass && report.approvals.contains(&id) && a.payload_intact() {
+            if r.verdict == Verdict::Pass && report.approvals.contains(id) && a.payload_intact() {
                 // Semantic evidence is the observed state, projected
                 // by the same executor that verified the action —
                 // the same evidence shape the plan path grades over.
@@ -222,7 +220,7 @@ pub(crate) fn check(
                         &ExecContext {
                             db: agent.db,
                             now: *now,
-                            approval_id: &id,
+                            approval_id: id,
                             origin: &a.origin,
                             cancel: Some(cancel),
                         },
@@ -292,6 +290,94 @@ pub(crate) fn check(
         text: None,
         blocked: false,
     })
+}
+
+fn superseded_states<'a>(
+    agent: &Agent<'_>,
+    approvals: &'a [Approval],
+    retries: &HashSet<&str>,
+    cancel: &CancelToken,
+) -> Result<Vec<&'a str>> {
+    let mut resources: HashMap<_, Vec<_>> = HashMap::new();
+    for a in approvals {
+        cancel.check()?;
+        if a.status != ApprovalStatus::Executed
+            || !a.payload_intact()
+            || retries.contains(a.id.as_str())
+        {
+            continue;
+        }
+        if let Some(StateReplacement {
+            namespace,
+            resource,
+            before,
+            after,
+        }) = agent
+            .executors
+            .get(&a.kind)
+            .and_then(|e| e.state_replacement(&a.payload))
+        {
+            resources
+                .entry((&a.origin, namespace, resource))
+                .or_default()
+                .push((a, before, after));
+        }
+    }
+
+    let mut superseded = Vec::new();
+    let mut groups = resources
+        .into_values()
+        .filter(|writes| writes.len() > 1)
+        .peekable();
+    if groups.peek().is_none() {
+        return Ok(superseded);
+    }
+    let conn = agent.db.conn();
+    // Use the first recorded completion: reconciling an AlreadyDone
+    // ledger entry can record another executed event without a new write.
+    let mut completion = conn
+        .prepare(
+            "SELECT audit.id, ledger.result
+         FROM action_ledger AS ledger
+         JOIN audit ON audit.actor = 'approvals' AND audit.event = 'executed' AND audit.detail = ?1
+         WHERE ledger.idempotency_key = ?2 AND ledger.kind = ?3 AND ledger.status = 'done'
+         ORDER BY audit.id LIMIT 1",
+        )
+        .db()?;
+    for writes in groups {
+        let count = writes.len();
+        let mut ordered = Vec::with_capacity(count);
+        for (a, before, after) in writes {
+            cancel.check()?;
+            let mut rows = completion
+                .query(params![a.id, a.idempotency_key, a.kind])
+                .db()?;
+            let Some(row) = rows.next().db()? else {
+                break;
+            };
+            let receipt: String = row.get(1).db()?;
+            if receipt.trim().is_empty() || result_reports_error(&receipt) {
+                break;
+            }
+            let seq: i64 = row.get(0).db()?;
+            ordered.push((seq, a.id.as_str(), before, after));
+        }
+        if ordered.len() != count {
+            continue;
+        }
+        ordered.sort_unstable_by_key(|(seq, _, _, _)| *seq);
+        // An external edit or a concurrent write may break the chain.
+        // Only adjacent executions that agree on the replaced version
+        // can discharge the earlier state check.
+        for ((_, previous, _, after), (_, _, before, _)) in
+            ordered.iter().zip(ordered.iter().skip(1))
+        {
+            if before.as_deref() == Some(after.as_str()) {
+                superseded.push(*previous);
+            }
+        }
+    }
+    Ok(superseded)
 }
 
 /// Record a direct effect intent before dispatch so a process loss cannot

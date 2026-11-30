@@ -35,6 +35,11 @@ pub trait ActionExecutor: Send + Sync {
     fn contract(&self) -> crate::verification::EffectContract {
         crate::verification::EffectContract::ExternalEffect
     }
+    /// Identity and versions for end-of-turn verification of full
+    /// replacements. Actions with independent effects use the default.
+    fn state_replacement(&self, _payload: &Value) -> Option<crate::verification::StateReplacement> {
+        None
+    }
     /// Independent read-only check. Never execute the action from here.
     fn verify(
         &self,

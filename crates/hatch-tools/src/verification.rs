@@ -10,6 +10,16 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// A complete replacement of one resource. Versions are opaque to the
+/// verifier. Only declare this for actions that check the prior version
+/// during execution and replace everything their readback verifies.
+pub struct StateReplacement {
+    pub namespace: &'static str,
+    pub resource: Vec<String>,
+    pub before: Option<String>,
+    pub after: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Verdict {
