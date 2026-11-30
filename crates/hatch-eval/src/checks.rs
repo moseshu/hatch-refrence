@@ -221,13 +221,22 @@ impl TextFiles {
         Evidence::Absent
     }
 
-    pub fn read(&self, path: &str) -> Evidence<&str> {
+    pub(crate) fn read_bytes(&self, path: &str) -> Evidence<&[u8]> {
         match self.entry(Path::new(path)) {
-            Evidence::Observed(CapturedFile::Bytes(bytes)) => match std::str::from_utf8(bytes) {
+            Evidence::Observed(CapturedFile::Bytes(bytes)) => Evidence::Observed(bytes),
+            Evidence::Observed(_) | Evidence::Invalid => Evidence::Invalid,
+            Evidence::Absent => Evidence::Absent,
+            Evidence::Unavailable => Evidence::Unavailable,
+        }
+    }
+
+    pub fn read(&self, path: &str) -> Evidence<&str> {
+        match self.read_bytes(path) {
+            Evidence::Observed(bytes) => match std::str::from_utf8(bytes) {
                 Ok(text) => Evidence::Observed(text),
                 Err(_) => Evidence::Invalid,
             },
-            Evidence::Observed(_) | Evidence::Invalid => Evidence::Invalid,
+            Evidence::Invalid => Evidence::Invalid,
             Evidence::Absent => Evidence::Absent,
             Evidence::Unavailable => Evidence::Unavailable,
         }

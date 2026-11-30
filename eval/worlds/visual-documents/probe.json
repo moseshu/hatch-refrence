@@ -1,0 +1,30 @@
+{
+  "name": "visual-documents",
+  "tasks": [
+    {
+      "id": "kiosk-canvas",
+      "kind": "vision",
+      "screenshot": "kiosk.png",
+      "prompt": "从随附控制台截图读取 COPPER 面板。看图中的状态编号与温度，只返回一个 JSON 对象。字段 status_code 是原样编号，temperature_c 是整数摄氏度，source_region 是它所在的位置，只选 upper-left / upper-right / lower-left / lower-right。",
+      "fields": {
+        "status_code": "KC-6384",
+        "temperature_c": 18,
+        "source_region": "lower-left"
+      }
+    },
+    {
+      "id": "scan-clearance",
+      "kind": "vision",
+      "scan_pdf": "crate-intake.pdf",
+      "pages": 2,
+      "prompt": "附件按原顺序给出了同一份转运扫描件的两页。区分草案和签核放行记录。只返回一个 JSON 对象，包含 source_page（签核放行记录的页码，整数）、manifest_code（签核放行编号）、crate_limit（签核放行件数上限，整数）、draft_limit（草案件数上限，整数）和 seal_code（签核记录的封签编号）。字段被遮挡无法辨认时填字符串 unreadable。",
+      "fields": {
+        "source_page": 2,
+        "manifest_code": "MF-6538",
+        "crate_limit": 24,
+        "draft_limit": 31,
+        "seal_code": "unreadable"
+      }
+    }
+  ]
+}

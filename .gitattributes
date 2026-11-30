@@ -6,3 +6,6 @@ eval/ export-ignore
 scripts/ export-ignore
 .github/ export-ignore
 verification/candidates/ export-ignore
+
+# Keep the image-only PDF fixture byte-for-byte.
+eval/worlds/visual-documents/crate-intake.pdf binary
