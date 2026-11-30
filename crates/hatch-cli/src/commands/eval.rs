@@ -49,13 +49,19 @@ pub struct Options {
     pub heldout: bool,
     pub ledger: Option<PathBuf>,
     pub attempt: Option<PathBuf>,
+    pub intent_review: Option<IntentReviewOptions>,
+}
+
+pub struct IntentReviewOptions {
+    pub model: String,
+    pub max_calls: u64,
 }
 
 pub fn run(home: Option<&Path>, options: Options) -> Result<()> {
     let dir = world_dir(options.world.clone());
     let Options {
         live, max_calls, max_tokens, ref reasoning_effort, ref out, repeat, ref recall, heldout,
-        ref ledger, ref attempt, ..
+        ref ledger, ref attempt, ref intent_review, ..
     } = options;
     if repeat == 0 {
         bail!("--repeat 至少为 1");
@@ -69,6 +75,14 @@ pub fn run(home: Option<&Path>, options: Options) -> Result<()> {
     if ledger.is_some() && out.is_none() {
         bail!("--ledger 需要 --out");
     }
+    if let Some(review) = intent_review {
+        if !live || out.is_none() || review.model.trim().is_empty() || review.max_calls == 0 {
+            bail!("L0 Observe 需要 --live、--out、评审模型和正数的独立调用上限");
+        }
+        if !ContinuityWorld::is_world(&dir) || !ContinuityWorld::load(&dir)?.supports_intent_review() {
+            bail!("L0 Observe 目前只接入多轮外部协调世界");
+        }
+    }
     let recorded = !heldout
         || dir.join(hatch_eval::scorecard::METADATA_FILE).is_file()
         || repeat > 1
@@ -76,7 +90,7 @@ pub fn run(home: Option<&Path>, options: Options) -> Result<()> {
     if repeat == 1 && (out.is_none() || !recorded) {
         return run_world(
             home, &dir, live, max_calls, max_tokens, reasoning_effort.clone(),
-            Output { path: out.clone(), show_report: true }, recall.clone(), heldout,
+            Output { path: out.clone(), show_report: true }, recall.clone(), heldout, intent_review.as_ref(),
         );
     }
     let temporary = if out.is_none() {
@@ -104,13 +118,20 @@ pub fn run(home: Option<&Path>, options: Options) -> Result<()> {
         if let Some(configuration) = &model_configuration {
             settings["model_configuration"] = configuration.clone();
         }
+        if let Some(review) = intent_review {
+            settings["intent_review"] = serde_json::json!({
+                "mode": "observe",
+                "model": hatch_core::secrets::redact(&review.model),
+                "max_calls": review.max_calls,
+            });
+        }
         let execute = |output: Option<PathBuf>| {
             if let Some(expected) = &model_configuration {
                 anyhow::ensure!(live_configuration(home)? == *expected, "运行期间模型配置发生变化");
             }
             run_world(
                 home, &dir, live, max_calls, max_tokens, reasoning_effort.clone(),
-                Output { path: output, show_report: repeat == 1 }, recall.clone(), heldout,
+                Output { path: output, show_report: repeat == 1 }, recall.clone(), heldout, intent_review.as_ref(),
             )
         };
         if repeat > 1 {
@@ -159,6 +180,31 @@ fn live_configuration(home: Option<&Path>) -> Result<serde_json::Value> {
     }))
 }
 
+fn reviewer_router(app: &App, options: &IntentReviewOptions) -> Result<hatch_llm::Router> {
+    let mut models = app.config.resolved_models();
+    let mut chosen = if models.len() == 1 && models[0].cfg.name == "env" {
+        let mut model = models.remove(0);
+        if options.model != "env" {
+            model.cfg.model = options.model.clone();
+        }
+        model
+    } else {
+        models
+            .into_iter()
+            .find(|model| model.cfg.name == options.model)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "找不到评审模型配置名 {}",
+                    hatch_core::secrets::redact(&options.model)
+                )
+            })?
+    };
+    chosen.cfg.name = "intent".into();
+    let proxy = app.config.inference.proxy_url.trim();
+    let model = crate::app::build_model(&chosen, (!proxy.is_empty()).then_some(proxy))?;
+    Ok(hatch_llm::Router::single(model).with_max_calls(options.max_calls))
+}
+
 pub(super) struct Output {
     pub path: Option<PathBuf>,
     pub show_report: bool,
@@ -175,6 +221,7 @@ fn run_world(
     out: Output,
     recall: Option<String>,
     heldout: bool,
+    intent_review: Option<&IntentReviewOptions>,
 ) -> Result<()> {
     if live && dir.join(hatch_eval::variant::PROVENANCE_FILE).is_file() {
         bail!("生成的当前模板变体是离线夹具，请使用 pipeline 模式");
@@ -200,19 +247,21 @@ fn run_world(
     };
     if ContinuityWorld::is_world(dir) {
         let world = ContinuityWorld::load(dir)?;
-        let router = if live {
+        let (router, reviewer) = if live {
             let app = App::open(home)?;
             let reasoning_effort =
                 reasoning_effort.or_else(|| app.config.limits.effective_reasoning_effort());
-            Some(app.router(Limits {
+            let router = app.router(Limits {
                 max_calls,
                 max_tokens: Some(max_tokens),
                 reasoning_effort,
-            }).map(hatch_eval::recording::attach)?)
+            }).map(hatch_eval::recording::attach)?;
+            let reviewer = intent_review.map(|review| reviewer_router(&app, review)).transpose()?;
+            (Some(router), reviewer)
         } else {
-            None
+            (None, None)
         };
-        let report = hatch_eval::continuity::run_world(&world, router.as_ref())?;
+        let report = hatch_eval::continuity::run_world_with_intent_review(&world, router.as_ref(), reviewer.as_ref())?;
         write_report(out, serde_json::to_string_pretty(&report)?, &report.render_markdown())?;
         return require_checks(&report.checks);
     }
