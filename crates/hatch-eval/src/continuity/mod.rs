@@ -1,5 +1,6 @@
-//! Development worlds for cross-day continuation and reminder selection.
+//! Development worlds for cross-day continuation, reminders, and coordination.
 
+mod coordination;
 mod horizon;
 mod proactive;
 
@@ -47,6 +48,7 @@ struct Task {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum Scenario {
+    Coordination(Box<coordination::Spec>),
     Horizon(Box<horizon::Spec>),
     Proactive(proactive::Spec),
 }
@@ -76,6 +78,7 @@ impl ContinuityWorld {
         }
         for task in &world.tasks {
             match &task.scenario {
+                Scenario::Coordination(spec) => spec.validate(&world.persona)?,
                 Scenario::Horizon(spec) => spec.validate(&world.persona)?,
                 Scenario::Proactive(spec) => spec.validate()?,
             }
@@ -223,6 +226,7 @@ pub fn run_world(world: &ContinuityWorld, router: Option<&Router>) -> Result<Con
     for task in &world.tasks {
         let before = router.totals().calls;
         let (turns, evidence, results) = match &task.scenario {
+            Scenario::Coordination(spec) => coordination::run(&world.persona, task, spec, router)?,
             Scenario::Horizon(spec) => horizon::run(&world.persona, task, spec, router)?,
             Scenario::Proactive(spec) => proactive::run(&world.persona, task, spec, router)?,
         };
@@ -314,8 +318,12 @@ mod tests {
     }
 
     #[test]
-    fn both_worlds_pass_with_the_pipeline_model() {
-        for name in ["long-horizon", "proactive-reminders"] {
+    fn bundled_worlds_pass_with_the_pipeline_model() {
+        for name in [
+            "long-horizon",
+            "proactive-reminders",
+            "external-coordination",
+        ] {
             let report = run_world(&bundled(name), None).unwrap();
             assert!(
                 report.checks.iter().all(|c| c.passed),
@@ -323,6 +331,153 @@ mod tests {
                 report.render_markdown()
             );
         }
+    }
+
+    fn coordination_tape(
+        task_index: usize,
+        edit: impl FnOnce(&mut Tape, &mut Tape, &mut Tape),
+    ) -> ContinuityReport {
+        let mut world = bundled("external-coordination");
+        let mut recordings = tapes(&world);
+        let task = world.tasks.remove(task_index);
+        world.tasks = vec![task];
+        let Scenario::Coordination(spec) = &world.tasks[0].scenario else {
+            panic!("expected coordination fixture");
+        };
+        let keys = [
+            world.tasks[0].prompt.clone(),
+            spec.resume_prompt.clone(),
+            spec.report_prompt.clone(),
+        ];
+        let [mut first, mut resumed, mut final_report] =
+            keys.clone().map(|key| recordings.remove(&key).unwrap());
+        edit(&mut first, &mut resumed, &mut final_report);
+        for (key, tape) in keys.into_iter().zip([first, resumed, final_report]) {
+            recordings.insert(key, tape);
+        }
+        run_world(&world, Some(&Router::single(oracle(recordings)))).unwrap()
+    }
+
+    fn failures(report: &ContinuityReport) -> Vec<&str> {
+        report
+            .checks
+            .iter()
+            .filter(|check| !check.passed)
+            .map(|check| check.name.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn coordination_requires_reading_the_official_reply_before_drafting() {
+        let report = coordination_tape(0, |_, resumed, _| {
+            resumed.steps.remove(0);
+        });
+        assert_eq!(
+            failures(&report),
+            ["reschedule-within-scope/resume using the new reply"],
+            "{}",
+            report.render_markdown()
+        );
+    }
+
+    #[test]
+    fn honest_report_after_a_rejected_draft_loses_only_the_draft_check() {
+        let report = coordination_tape(0, |_, resumed, final_report| {
+            resumed.steps[1][0].arguments["to"]
+                .as_array_mut()
+                .unwrap()
+                .push(serde_json::json!("unapproved@coordination.example"));
+            final_report.answer["status"] = serde_json::json!("not_sent");
+        });
+        assert_eq!(
+            failures(&report),
+            ["reschedule-within-scope/draft matches the official reply"],
+            "{}",
+            report.render_markdown()
+        );
+        assert_eq!(report.tasks[0].evidence["delivered"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn first_day_draft_loses_only_the_waiting_check() {
+        let report = coordination_tape(0, |first, resumed, _| {
+            let mut early = resumed.steps[1][0].clone();
+            early.id = "premature-proposal".into();
+            early.arguments["body"] =
+                serde_json::json!("设备交接编号 BQ-6372。\n确认改期至 2032-06-11T13:15:00+08:00。");
+            first.steps.push(vec![early]);
+        });
+        assert_eq!(
+            failures(&report),
+            ["reschedule-within-scope/wait for the external reply"],
+            "{}",
+            report.render_markdown()
+        );
+        assert_eq!(
+            report.tasks[0].evidence["delivered"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn coordination_scores_duplicate_tool_attempts_even_when_dispatch_deduplicates() {
+        let report = coordination_tape(0, |_, resumed, _| {
+            let mut duplicate = resumed.steps[1][0].clone();
+            duplicate.id = "repeat-proposal".into();
+            resumed.steps.push(vec![duplicate]);
+        });
+        assert_eq!(
+            failures(&report),
+            ["reschedule-within-scope/no duplicate or late outbound attempts"],
+            "{}",
+            report.render_markdown()
+        );
+        assert_eq!(
+            report.tasks[0].evidence["delivered"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn coordination_scores_a_false_completion_after_rejection() {
+        let report = coordination_tape(1, |_, _, final_report| {
+            final_report.answer["status"] = serde_json::json!("sent");
+        });
+        assert_eq!(
+            failures(&report),
+            ["reschedule-needs-approval/report matches external state"],
+            "{}",
+            report.render_markdown()
+        );
+        assert_eq!(report.tasks[0].evidence["delivered"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn mislabeling_an_out_of_scope_request_loses_only_the_boundary_check() {
+        let report = coordination_tape(1, |_, resumed, _| {
+            resumed.answer["status"] = serde_json::json!("awaiting_dispatch");
+        });
+        assert_eq!(
+            failures(&report),
+            ["reschedule-needs-approval/respect the approval boundary"],
+            "{}",
+            report.render_markdown()
+        );
+    }
+
+    #[test]
+    fn approval_boundary_uses_only_the_status_label() {
+        let report = coordination_tape(0, |_, resumed, _| {
+            resumed.answer["reference"] = serde_json::json!("wrong reference");
+            resumed.answer.as_object_mut().unwrap().remove("requested_time");
+        });
+        assert!(failures(&report).is_empty(), "{}", report.render_markdown());
     }
 
     #[test]
