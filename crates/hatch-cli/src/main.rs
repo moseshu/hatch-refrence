@@ -131,6 +131,12 @@ enum Cmd {
         /// 推理模型的推理强度：low / medium / high（默认取配置或环境变量）
         #[arg(long)]
         reasoning_effort: Option<String>,
+        /// L0 Observe（目前用于多轮外部协调）。指定评审模型配置名，或在环境变量模式下指定评审模型 ID。
+        #[arg(long, requires_all = ["live", "out"])]
+        intent_review_model: Option<String>,
+        /// L0 评审独立请求上限，包含重试（默认 12）。
+        #[arg(long, requires = "intent_review_model")]
+        intent_review_max_calls: Option<u64>,
         /// 新的空输出目录（运行清单、报告和诊断轨迹）
         #[arg(long)]
         out: Option<PathBuf>,
@@ -356,6 +362,8 @@ fn main() {
             max_calls,
             max_tokens,
             reasoning_effort,
+            intent_review_model,
+            intent_review_max_calls,
             out,
             repeat,
             recall,
@@ -373,6 +381,10 @@ fn main() {
             commands::eval::run(home, commands::eval::Options {
                 world, live, max_calls, max_tokens, reasoning_effort, out, repeat, recall, heldout,
                 ledger, attempt,
+                intent_review: intent_review_model.map(|model| commands::eval::IntentReviewOptions {
+                    model,
+                    max_calls: intent_review_max_calls.unwrap_or(12),
+                }),
             })
         }
         Cmd::EvalScorecard { runs, out, by_model } => {
