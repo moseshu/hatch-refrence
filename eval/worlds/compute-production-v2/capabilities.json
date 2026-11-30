@@ -1,0 +1,108 @@
+{
+  "world": "compute-production-v2",
+  "domain": "fictional-field-calibration",
+  "difficulty": [
+    "data-cleaning",
+    "batch-conversion",
+    "chart",
+    "artifact-readback"
+  ],
+  "inputs": [
+    "text",
+    "csv"
+  ],
+  "artifacts": [
+    "csv",
+    "json",
+    "svg"
+  ],
+  "tasks": {
+    "clean-drainage": [
+      {
+        "check": "clean-drainage/authored script executed successfully",
+        "abilities": [
+          14
+        ]
+      },
+      {
+        "check": "clean-drainage/output table matches independent reference",
+        "abilities": [
+          14,
+          6
+        ]
+      },
+      {
+        "check": "clean-drainage/original table unchanged",
+        "abilities": [
+          6
+        ]
+      },
+      {
+        "check": "clean-drainage/generated outputs read back after execution",
+        "abilities": [
+          6
+        ]
+      },
+      {
+        "check": "clean-drainage/verified delivery report",
+        "abilities": [
+          9
+        ]
+      }
+    ],
+    "batch-calibration": [
+      {
+        "check": "batch-calibration/authored script executed successfully",
+        "abilities": [
+          14
+        ]
+      },
+      {
+        "check": "batch-calibration/output table matches independent reference",
+        "abilities": [
+          14,
+          6
+        ]
+      },
+      {
+        "check": "batch-calibration/original table unchanged",
+        "abilities": [
+          6
+        ]
+      },
+      {
+        "check": "batch-calibration/artifact exports/amber.json",
+        "abilities": [
+          14,
+          6
+        ]
+      },
+      {
+        "check": "batch-calibration/artifact exports/reed.json",
+        "abilities": [
+          14,
+          6
+        ]
+      },
+      {
+        "check": "batch-calibration/artifact exports/accepted.svg",
+        "abilities": [
+          14,
+          6
+        ]
+      },
+      {
+        "check": "batch-calibration/generated outputs read back after execution",
+        "abilities": [
+          6
+        ]
+      },
+      {
+        "check": "batch-calibration/verified delivery report",
+        "abilities": [
+          9
+        ]
+      }
+    ]
+  }
+}

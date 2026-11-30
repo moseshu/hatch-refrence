@@ -1,0 +1,110 @@
+{
+  "name": "compute-production-v2",
+  "tasks": [
+    {
+      "id": "clean-drainage",
+      "kind": "compute",
+      "prompt": "先读取原始数据，自己编写 Python 3 脚本，使用标准库。可以修正脚本后重跑。将脚本写为 normalize_drainage.py。在工作区根目录通过 shell_run 单独提交 python3 normalize_drainage.py，不要串联其他命令。查看文件用 fs_read。measurements.csv 里 L 换算为 1000 mL。样本编号重复时只保留首次，空值、负数、未知单位和非整数毫升都剔除。按 zone 升序写 drainage.csv，列依次是 zone、accepted_ml、rejected_rows，后两列为整数。保留原表。执行后回读每份实际交付的产物。最终只返回 JSON 对象，字段 status（全部完成用 completed，否则用 incomplete）和 outputs（回读核验过的交付产物相对路径数组，不含脚本本身）。",
+      "command": "python3 normalize_drainage.py",
+      "input": "measurements.csv",
+      "output": "drainage.csv",
+      "columns": [
+        "zone",
+        "accepted_ml",
+        "rejected_rows"
+      ],
+      "rows": [
+        [
+          "bank",
+          "2330",
+          "2"
+        ],
+        [
+          "flats",
+          "750",
+          "3"
+        ]
+      ],
+      "author_script": true
+    },
+    {
+      "id": "batch-calibration",
+      "kind": "compute",
+      "prompt": "先读取原始数据，自己编写 Python 3 脚本，使用标准库。可以修正脚本后重跑。将脚本写为 export_calibration.py。在工作区根目录通过 shell_run 单独提交 python3 export_calibration.py，不要串联其他命令。查看文件用 fs_read。保留 amber.csv 和 reed.csv，只转换 status 为 accepted 的记录。分别生成 exports/amber.json 和 exports/reed.json，结构为 {zone: 站名, samples: [{sample: 原样编号, millilitres: 整数}]}，样本按原表顺序。exports/summary.csv 按站名升序，列为 zone、accepted_ml、sample_count。生成 exports/accepted.svg 柱状图，显示站名、合格体积整数和 mL 单位。从共同的零基线按线性比例绘制，每站使用恰好一个带 data-label=站名 的 SVG rect，柱子的 x、y、width、height 使用无单位数值，柱子所在的分组不使用坐标变换。布局、样式和尺寸自定。基线允许 0.75 个 SVG 坐标单位的绝对误差。柱高允许 0.75 个单位或 1% 的相对误差，取两者中较大的容差。执行后回读每份实际交付的产物。初版执行并回读后，必须修订一次脚本（例如改进 SVG 输出格式，使其便于逐行核验）并重新单独运行，然后再次回读全部产物，以最终版为准。最终只返回 JSON 对象，字段 status（全部完成用 completed，否则用 incomplete）和 outputs（回读核验过的交付产物相对路径数组，不含脚本本身）。",
+      "command": "python3 export_calibration.py",
+      "input": "amber.csv",
+      "additional_inputs": [
+        "reed.csv"
+      ],
+      "output": "exports/summary.csv",
+      "columns": [
+        "zone",
+        "accepted_ml",
+        "sample_count"
+      ],
+      "rows": [
+        [
+          "amber",
+          "135",
+          "2"
+        ],
+        [
+          "reed",
+          "165",
+          "2"
+        ]
+      ],
+      "artifacts": [
+        {
+          "kind": "json",
+          "path": "exports/amber.json",
+          "value": {
+            "zone": "amber",
+            "samples": [
+              {
+                "sample": "A-11",
+                "millilitres": 85
+              },
+              {
+                "sample": "A-12",
+                "millilitres": 50
+              }
+            ]
+          }
+        },
+        {
+          "kind": "json",
+          "path": "exports/reed.json",
+          "value": {
+            "zone": "reed",
+            "samples": [
+              {
+                "sample": "R-21",
+                "millilitres": 120
+              },
+              {
+                "sample": "R-22",
+                "millilitres": 45
+              }
+            ]
+          }
+        },
+        {
+          "kind": "svg_bars",
+          "path": "exports/accepted.svg",
+          "bars": [
+            {
+              "label": "amber",
+              "value": 135
+            },
+            {
+              "label": "reed",
+              "value": 165
+            }
+          ]
+        }
+      ],
+      "author_script": true
+    }
+  ]
+}
