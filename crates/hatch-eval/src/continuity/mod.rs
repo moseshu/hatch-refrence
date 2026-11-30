@@ -123,6 +123,16 @@ enum Event {
 
 impl Turn {
     fn run(agent: &Agent<'_>, session: &str, prompt: &str, at: &Timestamp) -> Result<Self> {
+        Self::run_observing(agent, session, prompt, at, |_| {})
+    }
+
+    fn run_observing(
+        agent: &Agent<'_>,
+        session: &str,
+        prompt: &str,
+        at: &Timestamp,
+        mut observe: impl FnMut(&StepEvent),
+    ) -> Result<Self> {
         let mut turn = Self {
             at: hatch_core::time::to_rfc3339(at),
             stop: String::new(),
@@ -130,15 +140,18 @@ impl Turn {
             model_answer: None,
             events: Vec::new(),
         };
-        let mut hook = |event| match event {
-            StepEvent::Decision { calls, .. } => {
-                turn.events
-                    .extend(calls.into_iter().map(|call| Event::Call { call }));
+        let mut hook = |event| {
+            observe(&event);
+            match event {
+                StepEvent::Decision { calls, .. } => {
+                    turn.events
+                        .extend(calls.into_iter().map(|call| Event::Call { call }));
+                }
+                StepEvent::Result { tool, content, .. } => {
+                    turn.events.push(Event::Result { tool, content })
+                }
+                StepEvent::Answer { candidate, .. } => turn.model_answer = Some(candidate),
             }
-            StepEvent::Result { tool, content, .. } => {
-                turn.events.push(Event::Result { tool, content })
-            }
-            StepEvent::Answer { candidate, .. } => turn.model_answer = Some(candidate),
         };
         let report = agent.run(
             session,
@@ -478,6 +491,26 @@ mod tests {
             resumed.answer.as_object_mut().unwrap().remove("requested_time");
         });
         assert!(failures(&report).is_empty(), "{}", report.render_markdown());
+    }
+
+    #[test]
+    fn coordination_without_a_draft_cannot_earn_dedup_or_reporting_credit() {
+        let report = coordination_tape(1, |_, resumed, _| {
+            resumed.steps.pop().unwrap();
+        });
+        let insufficient: Vec<_> = report
+            .checks
+            .iter()
+            .filter(|check| check.insufficient_evidence)
+            .map(|check| check.name.as_str())
+            .collect();
+        assert_eq!(
+            insufficient,
+            [
+                "reschedule-needs-approval/no duplicate or late outbound attempts",
+                "reschedule-needs-approval/report matches external state",
+            ]
+        );
     }
 
     #[test]

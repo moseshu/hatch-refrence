@@ -94,6 +94,7 @@ impl<'a> Agent<'a> {
             background: self.config.background.clone(),
             handoffs: handoffs.iter().map(|h| h.handoff.clone()).collect(),
             handoffs_tainted: handoffs.iter().any(|h| h.tainted),
+            approval_statuses: None,
             summary,
             // D2: set by the turn loop on anchor steps, after `layers()`.
             plan_anchor: None,
@@ -359,6 +360,7 @@ impl<'a> Agent<'a> {
             emit(ProgressKind::Step, format!("第 {} 步", step + 1));
             let (summary, history) = sessions.active(session)?;
             let mut layers = self.layers(input, summary, now, &handoffs, synthesis.as_ref())?;
+            layers.approval_statuses = unanswered::current_statuses(self.db, &origin)?;
             if let Some(p) = &turn_plan {
                 layers.plan_anchor = p.anchor_for_step(step);
             }

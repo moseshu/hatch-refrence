@@ -132,6 +132,9 @@ pub(crate) fn system_segments(l: &Layers) -> Vec<(Segment, String)> {
     if !l.now_line.is_empty() {
         segs.push((Segment::Volatile, format!("\n\n## Current time\n{}", l.now_line)));
     }
+    if let Some(states) = &l.approval_statuses {
+        segs.push((Segment::Volatile, format!("\n\n## Current approval states\n{states}")));
+    }
     if !l.background.is_empty() {
         segs.push((
             Segment::Volatile,

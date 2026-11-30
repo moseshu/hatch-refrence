@@ -115,7 +115,7 @@ impl Tool for ApprovalStatusTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "approval_status".into(),
-            description: "Check the status and execution result of a previously submitted approval (e.g. a file write or command).".into(),
+            description: "Call directly with the approval ID to check an action's current state and execution receipt. Pending awaits approval, approved awaits execution, and executed has a recorded result. Use this after an approval or delay before reporting the outcome.".into(),
             parameters: json!({"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]}),
         }
     }

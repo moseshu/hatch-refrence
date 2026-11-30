@@ -35,6 +35,7 @@ pub fn default_registry() -> Registry {
         .with(Arc::new(schedule::ScheduleList))
         .with(Arc::new(schedule::ScheduleDelete))
         .with(Arc::new(ask_user::AskUser))
+        .with(Arc::new(web::ApprovalStatusTool))
 }
 
 /// Options for the general-purpose tools.
@@ -66,7 +67,10 @@ pub fn add_general_tools(mut reg: Registry, opts: &GeneralTools) -> Registry {
     if let Some(name) = &opts.search_backend {
         reg = reg.with(Arc::new(web::WebSearch { backend_name: name.clone() }));
     }
-    reg.with(Arc::new(web::ApprovalStatusTool))
+    if reg.get("approval_status").is_none() {
+        reg = reg.with(Arc::new(web::ApprovalStatusTool));
+    }
+    reg
 }
 
 /// Accept RFC3339 or local `YYYY-MM-DD HH:MM` / `YYYY-MM-DDTHH:MM`.
@@ -96,12 +100,13 @@ mod tests {
         assert_eq!(a, b);
         assert!(parse_user_time("明天", &tz).is_err());
         let names = default_registry().names();
-        assert_eq!(names.len(), 12);
+        assert_eq!(names.len(), 13);
         for expected in [
             "schedule_create",
             "schedule_list",
             "schedule_delete",
             "ask_user",
+            "approval_status",
         ] {
             assert!(names.iter().any(|n| n == expected), "{names:?}");
         }

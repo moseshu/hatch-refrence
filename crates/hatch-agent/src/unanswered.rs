@@ -15,12 +15,46 @@ use hatch_core::time::Timestamp;
 use hatch_core::Trust;
 use hatch_llm::ChatMessage;
 use hatch_policy::{ApprovalQueue, ApprovalStatus};
-use hatch_store::Db;
+use hatch_store::{params, Db, DbResultExt};
 
 /// Most actions named in one note; further ones are counted, not listed.
 const MAX_ACTIONS: usize = 10;
 /// Longest title kept in one entry (titles may hold user data).
 const MAX_ENTRY_CHARS: usize = 120;
+
+/// Bounded live state for this origin. Only runtime identifiers and statuses
+/// enter the system context; supplier receipts stay on the read-only tool path.
+pub(crate) fn current_statuses(db: &Db, origin: &str) -> hatch_core::Result<Option<String>> {
+    let conn = db.conn();
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, kind, status FROM approvals WHERE origin = ?1 AND kind != 'ask_user'
+         ORDER BY COALESCE(decided_at, created_at) DESC, rowid DESC LIMIT ?2",
+        )
+        .db()?;
+    let rows = stmt
+        .query_map(params![origin, MAX_ACTIONS as i64], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })
+        .db()?
+        .collect::<hatch_store::rusqlite::Result<Vec<_>>>()
+        .db()?;
+    if rows.is_empty() {
+        return Ok(None);
+    }
+    let states = rows
+        .into_iter()
+        .map(|(id, kind, status)| format!("- {id} ({kind}): {status}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    Ok(Some(format!(
+        "{states}\nThese current ledger states supersede past tool results and notes about approvals. Pending awaits approval; approved awaits execution. Call approval_status directly with the ID for the execution receipt or decision details. Verify the outcome before claiming an external effect."
+    )))
+}
 
 /// One approval raised this turn and still unanswered at turn end.
 #[derive(Clone, Debug, PartialEq)]
@@ -67,16 +101,16 @@ pub fn render_note(actions: &[UnansweredAction]) -> Option<String> {
     for a in actions.iter().take(MAX_ACTIONS) {
         let title: String = a.title.chars().take(MAX_ENTRY_CHARS).collect();
         if title.trim().is_empty() {
-            lines.push(format!("- {}", a.kind));
+            lines.push(format!("- {} ({})", a.kind, a.id));
         } else {
-            lines.push(format!("- {} ({})", a.kind, title.trim()));
+            lines.push(format!("- {} ({}, {})", a.kind, a.id, title.trim()));
         }
     }
     if actions.len() > MAX_ACTIONS {
         lines.push(format!("- and {} more.", actions.len() - MAX_ACTIONS));
     }
     lines.push(
-        "Do not report these to the user as done; they are still awaiting approval. If the user asks, say plainly they are still waiting for approval.".to_string(),
+        "Do not report these to the user as done without checking the current state. On a later turn, use the current approval state or call approval_status directly with the ID.".to_string(),
     );
     Some(lines.join("\n"))
 }
@@ -152,6 +186,35 @@ mod tests {
     }
 
     #[test]
+    fn current_statuses_are_origin_scoped_and_follow_the_ledger() {
+        let db = Db::open_in_memory().unwrap();
+        let now = hatch_core::time::now();
+        let q = ApprovalQueue::new(&db);
+        let id = submit(&db, "here", "local draft");
+        let mut elsewhere = approval("other", "foreign draft");
+        elsewhere.origin = "chat:s2".into();
+        let foreign_id = q.submit(&elsewhere, &now).unwrap().id().to_string();
+        for status in ["pending", "approved", "executed"] {
+            match status {
+                "approved" => {
+                    q.decide(&id, true, "grant", &now).unwrap();
+                }
+                "executed" => q.mark_executed(&id, "private result", &now).unwrap(),
+                _ => {}
+            }
+            let note = current_statuses(&db, "chat:s1").unwrap().unwrap();
+            assert!(
+                note.contains(&format!("{id} (send_email): {status}")),
+                "{note}"
+            );
+            assert!(
+                !note.contains(&foreign_id) && !note.contains("private result"),
+                "{note}"
+            );
+        }
+    }
+
+    #[test]
     fn render_note_names_actions_and_caps_the_list() {
         assert_eq!(render_note(&[]), None);
         let one = vec![UnansweredAction {
@@ -162,7 +225,10 @@ mod tests {
         let note = render_note(&one).unwrap();
         assert!(note.contains("send_email"), "{note}");
         assert!(note.contains("发邮件给老板"), "{note}");
-        assert!(note.contains("Do not report these to the user as done"), "{note}");
+        assert!(
+            note.contains("Do not report these to the user as done"),
+            "{note}"
+        );
         let many: Vec<UnansweredAction> = (0..12)
             .map(|i| UnansweredAction {
                 id: format!("a{i}"),

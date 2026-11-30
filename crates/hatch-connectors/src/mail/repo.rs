@@ -20,6 +20,13 @@ pub struct StoredMail {
     pub body: String,
 }
 
+pub struct MailSearchResults {
+    pub mails: Vec<StoredMail>,
+    /// Only some of the search terms matched. The caller should expose
+    /// that distinction before treating these as responsive evidence.
+    pub partial: bool,
+}
+
 pub fn mail_id(account: &str, message_id: &str) -> String {
     ids::stable_id("mail", &[account, message_id])
 }
@@ -107,6 +114,85 @@ impl<'a> MailRepo<'a> {
             .db()?;
         let rows = st.query_map(params![like, limit as i64], row_to_mail).db()?;
         rows.collect::<rusqlite::Result<Vec<_>>>().db()
+    }
+
+    /// Match keywords across sender, subject and body. Prefer the whole
+    /// phrase, then all keywords. Return partial matches only if there is
+    /// no full match. A sender filter applies to every match.
+    pub fn search_keywords(
+        &self,
+        query: &str,
+        from: Option<&str>,
+        limit: usize,
+    ) -> Result<MailSearchResults> {
+        const MAX_TERMS: usize = 12;
+        let query = query.trim();
+        let mut terms = Vec::new();
+        for term in query
+            .split(|c: char| c.is_whitespace() || matches!(c, ',' | '，' | '、' | ';' | '；'))
+            .filter(|term| !term.is_empty())
+        {
+            let term = term.to_ascii_lowercase();
+            if !terms.contains(&term) {
+                terms.push(term);
+            }
+            if terms.len() > MAX_TERMS {
+                return Err(Error::Invalid(format!(
+                    "mail search accepts up to {MAX_TERMS} distinct keywords"
+                )));
+            }
+        }
+        let from = from.map(str::trim).filter(|s| !s.is_empty());
+        let contains = "(instr(lower(subject), VALUE) > 0 OR instr(lower(body), VALUE) > 0
+            OR instr(lower(from_addr), VALUE) > 0 OR instr(lower(from_name), VALUE) > 0)";
+        let scores = (0..terms.len())
+            .map(|i| contains.replace("VALUE", &format!("?{}", i + 4)))
+            .collect::<Vec<_>>();
+        let score = if scores.is_empty() {
+            "0".into()
+        } else {
+            scores.join(" + ")
+        };
+        let phrase = contains.replace("VALUE", "?3");
+        let conn = self.db.conn();
+        let mut stmt = conn
+            .prepare(&format!(
+                "WITH ranked AS (
+                SELECT {COLS}, {phrase} AS phrase, {score} AS hits
+                FROM mail_messages WHERE (?1 IS NULL OR lower(from_addr) = lower(?1))
+            )
+            SELECT {COLS}, phrase, hits FROM ranked WHERE ?3 = '' OR phrase OR hits > 0
+            ORDER BY phrase DESC, hits DESC, sent_at DESC, id DESC LIMIT ?2"
+            ))
+            .db()?;
+        let values = [
+            from.map(str::to_owned).into(),
+            rusqlite::types::Value::Integer(limit as i64),
+            query.to_ascii_lowercase().into(),
+        ]
+        .into_iter()
+        .chain(terms.iter().cloned().map(rusqlite::types::Value::Text));
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(values), |r| {
+                Ok((
+                    row_to_mail(r)?,
+                    r.get::<_, bool>(10)?,
+                    r.get::<_, usize>(11)?,
+                ))
+            })
+            .db()?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .db()?;
+        let full = |phrase: bool, hits| phrase || hits == terms.len();
+        let partial = rows
+            .first()
+            .is_some_and(|(_, phrase, hits)| !full(*phrase, *hits));
+        let mails = rows
+            .into_iter()
+            .filter(|(_, phrase, hits)| partial || full(*phrase, *hits))
+            .map(|(mail, _, _)| mail)
+            .collect();
+        Ok(MailSearchResults { mails, partial })
     }
 
     /// Distinct `(address, name)` pairs occurring in the stored

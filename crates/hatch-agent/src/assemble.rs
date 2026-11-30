@@ -48,6 +48,8 @@ pub struct Layers {
     pub handoffs: Vec<String>,
     /// One of the handoffs relayed untrusted content.
     pub handoffs_tainted: bool,
+    /// Current runtime approval states for this origin, refreshed per step.
+    pub approval_statuses: Option<String>,
     pub summary: Option<String>,
     /// D2: the bound plan, rendered for the stable prefix — present only
     /// on anchor steps (every N steps while a plan is bound), so the
@@ -181,6 +183,7 @@ mod tests {
             background: vec!["每日简报：王经理要预算".into()],
             handoffs: vec!["[子代理 sa_1 · 类型 explore · 状态 completed]\n结论：\n没有预算信息。".into()],
             handoffs_tainted: false,
+            approval_statuses: None,
             summary: Some("早先聊过周报".into()),
             plan_anchor: Some("## 进行中的计划 plan_1\n目标：做完它".into()),
             step_note: None,
@@ -220,6 +223,7 @@ mod tests {
             background: vec![],
             handoffs: vec!["[子代理 sa_1 · 状态 completed]\n结论：x".into()],
             handoffs_tainted: true,
+            approval_statuses: None,
             summary: None,
             plan_anchor: None,
             step_note: None,
@@ -238,6 +242,7 @@ mod tests {
             background: vec![],
             handoffs: vec![],
             handoffs_tainted: false,
+            approval_statuses: Some("- apr_example (send_email): executed".into()),
             summary: None,
             plan_anchor: None,
             step_note: None,
@@ -259,6 +264,7 @@ mod tests {
             background: vec!["每日简报：王经理要预算".into()],
             handoffs: vec!["[子代理 sa_1 · 状态 completed]\n结论：x".into()],
             handoffs_tainted: false,
+            approval_statuses: None,
             summary: Some("早先聊过周报".into()),
             plan_anchor: None,
             step_note: None,
@@ -299,6 +305,7 @@ mod tests {
             background: vec![],
             handoffs: vec![],
             handoffs_tainted: false,
+            approval_statuses: None,
             summary: Some("SUM".into()),
             plan_anchor: None,
             step_note: None,
