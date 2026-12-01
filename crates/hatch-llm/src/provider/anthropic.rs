@@ -1,7 +1,7 @@
 //! Messages API provider (`POST {base_url}/v1/messages`).
 
 use super::anthropic_stream::AnthropicStreamState;
-use super::common::sse_json;
+use super::common::{sse_json, truncation_error};
 use super::http::{post_json, post_sse};
 use super::wire_content;
 use crate::stream::{emit_response, StreamSink};
@@ -163,6 +163,16 @@ impl AnthropicMessages {
     }
 
     pub fn parse_response(v: &Value) -> Result<ChatResponse, LlmError> {
+        let n = |k: &str| v.pointer(&format!("/usage/{k}")).and_then(Value::as_u64).unwrap_or(0);
+        let usage = Usage {
+            prompt_tokens: n("input_tokens") + n("cache_read_input_tokens"),
+            completion_tokens: n("output_tokens"),
+            cached_tokens: n("cache_read_input_tokens"),
+            ..Default::default()
+        };
+        if v.get("stop_reason").and_then(Value::as_str) == Some("max_tokens") {
+            return Err(truncation_error("stop_reason=max_tokens", Some(usage)));
+        }
         let blocks = v
             .get("content")
             .and_then(Value::as_array)
@@ -180,16 +190,10 @@ impl AnthropicMessages {
                 _ => {}
             }
         }
-        let n = |k: &str| v.pointer(&format!("/usage/{k}")).and_then(Value::as_u64).unwrap_or(0);
         Ok(ChatResponse {
             content: if text.is_empty() { None } else { Some(text) },
             tool_calls,
-            usage: Usage {
-                prompt_tokens: n("input_tokens") + n("cache_read_input_tokens"),
-                completion_tokens: n("output_tokens"),
-                cached_tokens: n("cache_read_input_tokens"),
-                ..Default::default()
-            },
+            usage,
             model: v.get("model").and_then(Value::as_str).unwrap_or("").to_string(),
         })
     }

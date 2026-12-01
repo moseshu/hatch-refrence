@@ -22,7 +22,7 @@ fn current_text(ws: &Workspace, rel: &str) -> Result<Option<String>> {
     }
 }
 
-fn normalised_rel(ws: &Workspace, rel: &str) -> Result<String> {
+pub(super) fn normalised_rel(ws: &Workspace, rel: &str) -> Result<String> {
     let abs = ws.resolve(rel)?;
     if abs == ws.root() {
         return Err(Error::Invalid("a file path is required, not the workspace root".into()));

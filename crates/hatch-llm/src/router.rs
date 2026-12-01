@@ -498,7 +498,7 @@ impl Router {
                         return Err(LlmError::backend(format!("{} returned an empty answer", model.name())));
                     }
                     Ok(r) => return Ok(self.record(w, model, r)),
-                    Err(e) if e.is_cancelled() => return Err(e),
+                    Err(e) if e.is_cancelled() || e.is_truncated() => return Err(e),
                     Err(e) => {
                         let trigger = classify_trigger(&e);
                         let action = self.fallback.action_for(w, trigger);
@@ -607,7 +607,7 @@ impl Router {
                         return Err(LlmError::backend(format!("{} returned an empty answer", model.name())));
                     }
                     Ok(r) => return Ok(self.record(w, model, r)),
-                    Err(e) if e.is_cancelled() => return Err(e),
+                    Err(e) if e.is_cancelled() || e.is_truncated() => return Err(e),
                     Err(e) => e,
                 };
                 if emitted {
@@ -634,7 +634,7 @@ impl Router {
                             emit_response(&r, sink);
                             return Ok(self.record(w, model, r));
                         }
-                        Err(e) if e.is_cancelled() => return Err(e),
+                        Err(e) if e.is_cancelled() || e.is_truncated() => return Err(e),
                         Err(e) => {
                             self.event(format!("{}: buffered retry failed: {}", model.name(), e.message));
                             last = e;

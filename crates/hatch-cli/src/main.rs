@@ -87,6 +87,12 @@ enum Cmd {
     /// 单次提问
     Ask {
         text: String,
+        /// 本次命令的模型调用上限（含重试）
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        max_calls: Option<u64>,
+        /// 本次命令的每次模型输出 token 上限
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+        max_tokens: Option<u32>,
         #[arg(long, alias = "resume")]
         session: Option<String>,
         /// 允许文件与命令工具访问的目录（覆盖配置 [workspace] root）
@@ -347,13 +353,15 @@ fn main() {
         } => commands::chat::repl(home, session, new, stream, workspace.as_deref(), plan, plan_id),
         Cmd::Ask {
             text,
+            max_calls,
+            max_tokens,
             session,
             workspace,
             stream,
             plan,
             plan_id,
             images,
-        } => commands::chat::ask(home, &text, session, stream, workspace.as_deref(), plan, plan_id, &images),
+        } => commands::chat::ask(home, &text, session, stream, workspace.as_deref(), plan, plan_id, &images, max_calls, max_tokens),
         Cmd::Checkpoint { cmd } => commands::checkpoint::run(home, cmd),
         Cmd::Digest { all, mark_read } => commands::digest::run(home, all, mark_read),
         Cmd::Eval {

@@ -3,9 +3,9 @@
 //! Text arrives as `response.output_text.delta`; a tool call is announced by
 //! `response.output_item.added` (type `function_call`) and finished by
 //! `response.output_item.done`. The terminal `response.completed` /
-//! `response.incomplete` event carries the full response object, which is
-//! parsed with the buffered parser so both paths agree exactly; deltas are
-//! only used if a gateway omits it.
+//! `response.incomplete` event carries the full response object. Completed
+//! responses use the buffered parser. Explicit incomplete events reject all
+//! partial output.
 
 use super::common::truncation_error;
 use super::openai_responses::{function_call, parse_usage, OpenAiResponses};
@@ -49,7 +49,14 @@ impl ResponsesStreamState {
                     self.model = m.to_string();
                 }
             }
-            "response.completed" | "response.incomplete" => {
+            "response.incomplete" => {
+                let reason = v.pointer("/response/incomplete_details/reason").and_then(Value::as_str).unwrap_or("unknown");
+                return Err(truncation_error(
+                    &format!("status=incomplete, reason={reason}"),
+                    parse_usage(v.pointer("/response/usage")),
+                ));
+            }
+            "response.completed" => {
                 if let Some(r) = v.get("response") {
                     self.final_response = Some(r.clone());
                 }
@@ -141,5 +148,19 @@ mod tests {
         let mut st = ResponsesStreamState::default();
         let mut sink = |_e: StreamEvent| {};
         assert!(st.on_event(&json!({"type": "response.failed", "response": {"error": {"message": "x"}}}), &mut sink).is_err());
+    }
+
+    #[test]
+    fn explicit_incomplete_event_cannot_release_an_accumulated_call() {
+        let mut state = ResponsesStreamState::default();
+        let mut sink = |_event| {};
+        state.on_event(&json!({"type": "response.output_item.done", "item": {
+            "type": "function_call", "name": "fs_write", "arguments": "{}"
+        }}), &mut sink).unwrap();
+        let error = state.on_event(&json!({"type": "response.incomplete", "response": {
+            "incomplete_details": {"reason": "max_output_tokens"}, "usage": {"output_tokens": 4000}
+        }}), &mut sink).unwrap_err();
+        assert!(error.is_truncated());
+        assert_eq!(error.usage.unwrap().completion_tokens, 4000);
     }
 }

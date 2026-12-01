@@ -5,7 +5,7 @@
 //! `text_delta` or `input_json_delta` fragments; `message_delta` carries the
 //! final output-token count; `message_stop` ends the stream.
 
-use super::common::{parse_arguments, u64_at};
+use super::common::{parse_arguments, truncation_error, u64_at};
 use crate::stream::{StreamEvent, StreamSink};
 use crate::types::{ChatResponse, ToolCall, Usage};
 use crate::LlmError;
@@ -26,6 +26,7 @@ pub(crate) struct AnthropicStreamState {
     input_tokens: u64,
     cache_read: u64,
     output_tokens: u64,
+    truncated: bool,
     model: String,
 }
 
@@ -79,6 +80,7 @@ impl AnthropicStreamState {
                 if out > 0 {
                     self.output_tokens = out;
                 }
+                self.truncated |= v.pointer("/delta/stop_reason").and_then(Value::as_str) == Some("max_tokens");
             }
             "message_stop" => return Ok(false),
             "error" => {
@@ -90,6 +92,15 @@ impl AnthropicStreamState {
     }
 
     pub(crate) fn finish(self, sink: &mut StreamSink<'_>) -> Result<ChatResponse, LlmError> {
+        let usage = Usage {
+            prompt_tokens: self.input_tokens + self.cache_read,
+            completion_tokens: self.output_tokens,
+            cached_tokens: self.cache_read,
+            ..Default::default()
+        };
+        if self.truncated {
+            return Err(truncation_error("stop_reason=max_tokens", Some(usage)));
+        }
         let tool_calls = self
             .blocks
             .into_values()
@@ -102,12 +113,7 @@ impl AnthropicStreamState {
         Ok(ChatResponse {
             content: if self.text.is_empty() { None } else { Some(self.text) },
             tool_calls,
-            usage: Usage {
-                prompt_tokens: self.input_tokens + self.cache_read,
-                completion_tokens: self.output_tokens,
-                cached_tokens: self.cache_read,
-                ..Default::default()
-            },
+            usage,
             model: self.model,
         })
     }

@@ -139,7 +139,10 @@ impl ActionExecutor for WriteFileExecutor {
         }
         let cp = CheckpointStore::new(ctx.db).snapshot(&ws, &p.path, ctx.origin, ctx.approval_id, &ctx.now)?;
         ws.write_atomic(&p.path, p.content.as_bytes())?;
-        Ok(format!("已写入 {}（{} 字节）。检查点 {cp}，可用 `hatch checkpoint rewind {cp}` 撤销。", p.path, p.content.len()))
+        if !matches!(ws.read_bytes(&p.path, p.content.len() as u64), Ok(Some(bytes)) if bytes == p.content.as_bytes()) {
+            return Err(Error::UnknownOutcome(format!("{} 写入后无法确认内容一致，请回读核对。检查点 {cp}", p.path)));
+        }
+        Ok(format!("已写入 {}（{} 字节，回读一致）。检查点 {cp}，可用 `hatch checkpoint rewind {cp}` 撤销。", p.path, p.content.len()))
     }
 }
 

@@ -126,6 +126,9 @@ impl OpenAiCompatible {
     /// Parse a Chat Completions response.
     pub fn parse_response(v: &Value) -> Result<ChatResponse, LlmError> {
         let usage = parse_usage(v.get("usage"));
+        if v.pointer("/choices/0/finish_reason").and_then(Value::as_str) == Some("length") {
+            return Err(truncation_error("finish_reason=length", usage));
+        }
         let msg = v
             .pointer("/choices/0/message")
             .ok_or_else(|| LlmError::permanent("response has no choices[0].message").with_usage(usage))?;
@@ -144,11 +147,6 @@ impl OpenAiCompatible {
                     .collect()
             })
             .unwrap_or_default();
-        let finish = v.pointer("/choices/0/finish_reason").and_then(Value::as_str).unwrap_or("");
-        let empty = content.as_deref().map(str::trim).unwrap_or("").is_empty();
-        if finish == "length" && empty && tool_calls.is_empty() {
-            return Err(truncation_error("finish_reason=length", usage));
-        }
         let model = v.get("model").and_then(Value::as_str).unwrap_or("").to_string();
         Ok(ChatResponse { content, tool_calls, usage: usage.unwrap_or_default(), model })
     }
@@ -281,8 +279,7 @@ mod tests {
             reasoning_tokens: 30,
             ..Default::default()
         }));
-        // A truncated but non-empty answer is still returned.
-        let ok = json!({"choices": [{"finish_reason": "length", "message": {"content": "部分"}}]});
-        assert_eq!(OpenAiCompatible::parse_response(&ok).unwrap().content.as_deref(), Some("部分"));
+        let partial = json!({"choices": [{"finish_reason": "length", "message": {"content": "部分"}}]});
+        assert!(OpenAiCompatible::parse_response(&partial).unwrap_err().is_truncated());
     }
 }

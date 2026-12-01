@@ -26,6 +26,7 @@ pub const TABLES: &[&str] = &[
     "session_messages",
     "usage_log",
     "checkpoints",
+    "html_draft_parts",
     "subagent_runs",
     "subagent_events",
     "subagent_handoffs",
@@ -49,6 +50,14 @@ pub const TABLES: &[&str] = &[
 ];
 
 pub const SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS html_draft_parts (
+    draft_key TEXT NOT NULL,
+    part INTEGER NOT NULL,
+    total INTEGER NOT NULL,
+    content TEXT NOT NULL,
+    PRIMARY KEY(draft_key, part)
+);
+
 -- Execution receipt is durable before verification; retries only re-read state.
 CREATE TABLE IF NOT EXISTS verification_runs (
     owner TEXT NOT NULL,

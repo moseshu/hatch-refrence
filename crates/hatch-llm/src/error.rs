@@ -18,6 +18,8 @@ pub enum LlmErrorKind {
     /// no tool calls). The router retries once, then stops — it does not
     /// fall through to the next model on a backend that produced nothing.
     Backend,
+    /// Provider stopped before completing its output. Partial tool calls are unusable.
+    Truncated,
     /// Stopped on request (Ctrl-C, parent cancelled) — never retried.
     Cancelled,
 }
@@ -46,6 +48,9 @@ impl LlmError {
     pub fn backend(m: impl Into<String>) -> Self {
         LlmError { kind: LlmErrorKind::Backend, message: m.into(), usage: None }
     }
+    pub fn truncated(m: impl Into<String>) -> Self {
+        LlmError { kind: LlmErrorKind::Truncated, message: m.into(), usage: None }
+    }
     pub fn cancelled(m: impl Into<String>) -> Self {
         LlmError { kind: LlmErrorKind::Cancelled, message: m.into(), usage: None }
     }
@@ -58,6 +63,9 @@ impl LlmError {
     }
     pub fn is_budget(&self) -> bool {
         self.kind == LlmErrorKind::Budget
+    }
+    pub fn is_truncated(&self) -> bool {
+        self.kind == LlmErrorKind::Truncated
     }
     /// Empty answer: the backend produced no text and no tool calls.
     pub fn is_backend(&self) -> bool {

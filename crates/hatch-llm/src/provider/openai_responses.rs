@@ -137,6 +137,14 @@ impl OpenAiResponses {
     /// Parse a full Responses object (also the payload of `response.completed`).
     pub fn parse_response(v: &Value) -> Result<ChatResponse, LlmError> {
         let usage = parse_usage(v.get("usage"));
+        let status = v.get("status").and_then(Value::as_str).unwrap_or("");
+        if status == "incomplete" {
+            let reason = v.pointer("/incomplete_details/reason").and_then(Value::as_str).unwrap_or("unknown");
+            return Err(truncation_error(&format!("status=incomplete, reason={reason}"), usage));
+        }
+        if status == "failed" {
+            return Err(LlmError::permanent(format!("response failed: {}", v.get("error").cloned().unwrap_or(Value::Null))).with_usage(usage));
+        }
         if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
             return Err(LlmError::permanent(format!("response error: {err}")).with_usage(usage));
         }
@@ -160,14 +168,6 @@ impl OpenAiResponses {
                 Some("function_call") => tool_calls.push(function_call(item, tool_calls.len())),
                 _ => {} // reasoning summaries and other item kinds are not part of the answer
             }
-        }
-        let status = v.get("status").and_then(Value::as_str).unwrap_or("");
-        if status == "incomplete" && text.trim().is_empty() && tool_calls.is_empty() {
-            let reason = v.pointer("/incomplete_details/reason").and_then(Value::as_str).unwrap_or("unknown");
-            return Err(truncation_error(&format!("status=incomplete, reason={reason}"), usage));
-        }
-        if status == "failed" {
-            return Err(LlmError::permanent(format!("response failed: {}", v.get("error").cloned().unwrap_or(Value::Null))).with_usage(usage));
         }
         Ok(ChatResponse {
             content: if text.is_empty() { None } else { Some(text) },
@@ -369,6 +369,21 @@ mod tests {
                        "usage": {"output_tokens": 64, "output_tokens_details": {"reasoning_tokens": 64}}});
         let e = OpenAiResponses::parse_response(&v).unwrap_err();
         assert!(e.message.contains("max_output_tokens") && e.message.contains("reasoning_tokens=64"), "{}", e.message);
+    }
+
+    #[test]
+    fn incomplete_response_discards_partial_text_and_every_tool_call() {
+        let v = json!({"status": "incomplete", "incomplete_details": {"reason": "max_output_tokens"},
+            "output": [
+                {"type": "message", "content": [{"type": "output_text", "text": "partial"}]},
+                {"type": "function_call", "name": "fs_write", "arguments": "{\"path\":\"out.html\",\"content\":\"<html"},
+                {"type": "function_call", "name": "fs_write", "arguments": {"path": "other.html", "content": "complete"}}
+            ],
+            "usage": {"output_tokens": 4000}
+        });
+        let error = OpenAiResponses::parse_response(&v).unwrap_err();
+        assert!(error.is_truncated());
+        assert_eq!(error.usage.unwrap().completion_tokens, 4000);
     }
 
     #[test]

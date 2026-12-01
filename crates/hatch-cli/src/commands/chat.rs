@@ -1,6 +1,6 @@
 //! `hatch chat` / `hatch ask`
 
-use crate::app::App;
+use crate::app::{App, Limits};
 use crate::interrupt;
 use anyhow::Result;
 use hatch_agent::{
@@ -182,8 +182,10 @@ fn turn(
     bg: &[String],
     plan: PlanOpt,
     images: Vec<(String, String)>,
+    limits: Limits,
 ) -> Result<()> {
-    let router = app.router(app.default_limits())?;
+    let max_tokens = limits.max_tokens;
+    let router = app.router(limits)?;
     let setup = setup_turn(app, workspace)?;
     // D2: `--plan` (make a new plan) and `--plan-id` (bind an existing
     // one) contradict each other; a bound plan must exist and be
@@ -238,7 +240,7 @@ fn turn(
             user_name: app.config.user.name.clone(),
             user_email: app.user_email(),
             tz: app.tz,
-            max_tokens: app.config.limits.max_tokens,
+            max_tokens,
             max_steps: app.config.agent.max_steps,
             salience_half_life_days: app.config.agent.salience_half_life_days,
             total_budget: app.config.agent.total_budget,
@@ -329,8 +331,7 @@ fn turn(
         | StopReason::VerificationBlocked(_) => {
             println!("{}", r.receipt())
         }
-        StopReason::Budget(m) => println!("（模型调用预算已用尽：{m}）"),
-        StopReason::ModelError(m) => println!("（模型调用失败：{m}）"),
+        StopReason::Budget(_) | StopReason::ModelError(_) => {}
     }
     if !r.approvals.is_empty() {
         println!(
@@ -343,6 +344,9 @@ fn turn(
             "（本轮用了 {} 个子代理：`hatch agents runs --session {session}`）",
             r.subagents.len()
         );
+    }
+    if matches!(r.stop, StopReason::Budget(_) | StopReason::ModelError(_)) {
+        anyhow::bail!("{}", r.receipt().trim_end());
     }
     Ok(())
 }
@@ -357,6 +361,8 @@ pub fn ask(
     plan: bool,
     plan_id: Option<String>,
     image_paths: &[PathBuf],
+    max_calls: Option<u64>,
+    max_tokens: Option<u32>,
 ) -> Result<()> {
     let app = App::open(home)?;
     let id = session_id(&app, session, false)?;
@@ -370,7 +376,10 @@ pub fn ask(
             .map_err(|e| anyhow::anyhow!("图片 {}：{e}", path.display()))?;
         images.push((data, media_type.to_string()));
     }
-    turn(&app, &id, text, stream, workspace, &bg, PlanOpt { make: plan, bind: plan_id }, images)
+    let mut limits = app.default_limits();
+    limits.max_calls = max_calls.or(limits.max_calls);
+    limits.max_tokens = max_tokens.or(limits.max_tokens);
+    turn(&app, &id, text, stream, workspace, &bg, PlanOpt { make: plan, bind: plan_id }, images, limits)
 }
 
 pub fn repl(
@@ -467,7 +476,7 @@ pub fn repl(
             }
             text => {
                 let images = std::mem::take(&mut pending_images);
-                if let Err(e) = turn(&app, &id, text, stream, workspace, &bg, PlanOpt { make: plan, bind: plan_id.clone() }, images) {
+                if let Err(e) = turn(&app, &id, text, stream, workspace, &bg, PlanOpt { make: plan, bind: plan_id.clone() }, images, app.default_limits()) {
                     eprintln!("错误：{e:#}");
                 }
             }

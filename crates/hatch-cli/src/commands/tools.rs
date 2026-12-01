@@ -66,7 +66,10 @@ pub(crate) fn tool_registry(app: &App, workspace: Option<&Path>) -> Result<ToolS
     }
     // Artifact/widget tools: show_options / create_artifact /
     // share_artifact.
-    for t in app.artifact_tools() {
+    for t in hatch_artifacts::tools::artifact_tools_in_workspace(
+        &app.artifacts_dir(),
+        general.workspace.clone(),
+    ) {
         tools = tools.with(t);
     }
     // P1 generic orchestration: the chat agent files durable goals

@@ -33,9 +33,9 @@ use hatch_artifacts::executor::share_approval_payload;
 use hatch_artifacts::quota::{human_bytes, usage};
 use hatch_artifacts::share::{delete_artifact, revoke_artifact_shares, ShareRegistry};
 use hatch_artifacts::store::{ArtifactKind, ArtifactStore};
+use hatch_artifacts::tools::read_workspace_text;
 use hatch_core::ids;
 use hatch_policy::{ActionClass, ApprovalQueue, NewApproval};
-use hatch_tools::Workspace;
 use std::path::{Path, PathBuf};
 
 #[derive(Subcommand)]
@@ -330,15 +330,4 @@ pub fn run(home: Option<&Path>, cmd: ArtifactCmd) -> Result<()> {
         }
     }
     Ok(())
-}
-
-/// Read a workspace file as UTF-8 text (size-capped, no binaries).
-fn read_workspace_text(ws: &Workspace, rel: &str) -> Result<String> {
-    let bytes = ws
-        .read_bytes(rel, 1024 * 1024)?
-        .ok_or_else(|| anyhow!("工作区内没有文件 {rel}"))?;
-    if bytes.iter().take(8192).any(|x| *x == 0) {
-        bail!("{rel} 是二进制文件，不能作为 artifact 内容");
-    }
-    String::from_utf8(bytes).map_err(|_| anyhow!("{rel} 不是 UTF-8 文本"))
 }
