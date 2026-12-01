@@ -82,7 +82,7 @@ impl ActionExecutor for CreateArtifactExecutor {
                 format!("资源存在，但独立回读与批准内容不符；{}", failures.join("；")),
             )
         } else {
-            // Item 2 agreed, item 3 did not: digest the text sequences
+            // Item 2 agreed, item 3 did not: digest the retained text
             // so the two sides of the failed comparison stay visible.
             (
                 hatch_tools::checkpoint::content_hash(approved_text.as_bytes()),
@@ -127,9 +127,10 @@ impl ActionExecutor for CreateArtifactExecutor {
 /// the same text as the approved content. The extractor runs on both
 /// sides with the same rules and never calls the sanitiser, so a
 /// sanitiser that loses body text (e.g. the r3 3-byte case) fails here
-/// even when item 2 agrees with it. It compares the flat text, not the
-/// node sequence: dropping a non-allowlisted inline tag merges runs
-/// without losing any text. Returns (retained, approved, stored).
+/// even when item 2 agrees with it. This joins inline runs and retains
+/// block boundaries. Direct regression tests cover rules shared by
+/// the sanitizer and extractor (see the `text_extract` module docs).
+/// Returns (retained, approved, stored).
 fn text_retained(approved: &str, stored: &str) -> (bool, String, String) {
     let a = crate::text_extract::extract_flat_text(approved.as_bytes());
     let s = crate::text_extract::extract_flat_text(stored.as_bytes());
@@ -468,10 +469,14 @@ mod tests {
         // the text-retention check, as the failure.
         let (_db, _dir, root, _reg) = setup();
         let db = Db::open_in_memory().unwrap();
-        let html = "<p>第一段正文</p><p>第二段正文 123</p>";
+        let html = r#"<style>.tag::after { content: "<style </stylex>"; }</StYlE><p>第一段正文</p><p>第二段正文 123</p>"#;
         let payload = create_payload(Some("art-r3"), "html", html);
         let exec = CreateArtifactExecutor::new(root.clone());
         let receipt = exec.execute(&payload, &exec_ctx(&db)).unwrap();
+        let (_, stored) = ArtifactStore::new(&root).read_version("art-r3", Some(1)).unwrap();
+        assert_eq!(stored, "<p>第一段正文</p><p>第二段正文 123</p>");
+        let check = exec.verify(&payload, &receipt, &exec_ctx(&db)).unwrap();
+        assert_eq!(check.verdict, Verdict::Pass, "{}", check.reason);
         // Overwrite the stored version with the 3-byte husk.
         let dir = root.join("art-r3").join("v1");
         std::fs::write(dir.join("content.html"), "\n\n\n").unwrap();
@@ -484,6 +489,54 @@ mod tests {
         let check = exec.verify(&payload, &receipt, &exec_ctx(&db)).unwrap();
         assert_eq!(check.verdict, Verdict::Fail, "{}", check.reason);
         assert!(check.reason.contains("第 3 项"), "reason must name item 3: {}", check.reason);
+    }
+
+    #[test]
+    fn verify_preserves_blocks_and_legacy_references() {
+        let (db, _dir, root, _reg) = setup();
+        let html = "<section>10</section><section>20 &amp &#65</section>";
+        let payload = create_payload(Some("art-blocks"), "html", html);
+        let (_, check) = execute_and_verify(&root, &db, &payload);
+        assert_eq!(check.verdict, Verdict::Pass, "{}", check.reason);
+        let (_, stored) = ArtifactStore::new(&root).read_version("art-blocks", Some(1)).unwrap();
+        assert_eq!(stored, "<div>10</div><div>20 &amp; &#65;</div>");
+        assert!(!text_retained(html, "<p>1020 &amp; A</p>").0);
+        assert!(!text_retained(html, "<p>10 20 &amp; A</p>").0);
+        assert!(!text_retained(html, "<div>10</div><div>20 &amp;amp &amp;#65</div>").0);
+    }
+
+    #[test]
+    fn verify_keeps_body_after_dropped_elements() {
+        let (db, _dir, root, _reg) = setup();
+        let store = ArtifactStore::new(&root);
+        for (index, dropped) in [
+            r#"<SVG width="1" height="1"/>"#,
+            "<math display/>",
+            "<svg data-value=/>discarded</svg>",
+            r#"<svg><svg width="1"/></svg>"#,
+            "<svg:marker></svg:marker>",
+            "<svg><![CDATA[</svg>]]><text>discarded</text></svg>",
+            "<template><!-- <template> --></template>",
+            "<template><template-example></template-example><template>discarded</template></template>",
+            r#"<template><span title="</template>">discarded</span></template>"#,
+            r#"<template><script>const t = "</template>";</script>discarded</template>"#,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = format!("art-dropped-{index}");
+            let html = format!("{dropped}<p>正文 123</p>");
+            let payload = create_payload(Some(&id), "html", &html);
+            let (_, check) = execute_and_verify(&root, &db, &payload);
+            assert_eq!(check.verdict, Verdict::Pass, "{dropped}: {}", check.reason);
+            let (_, stored) = store.read_version(&id, Some(1)).unwrap();
+            assert_eq!(stored, "<p>正文 123</p>", "{dropped}");
+            assert_eq!(
+                crate::text_extract::extract_flat_text(html.as_bytes()),
+                "正文 123",
+                "{dropped}",
+            );
+        }
     }
 
     #[test]
