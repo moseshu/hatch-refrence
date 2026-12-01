@@ -7,25 +7,27 @@
 // HTML sanitiser
 // ---------------------------------------------------------------------------
 
-use crate::text_extract::DROP_CONTENT_TAGS;
+use crate::html_skip::{dropped_element_len, tag_name_end};
+use crate::text_extract::{text_reference, BLOCK_WRAPPERS, DROP_CONTENT_TAGS};
 
 /// Tags kept (content kept for tags not in either list, tag itself dropped).
 const ALLOWED_TAGS: &[&str] = &[
     "p", "h1", "h2", "h3", "h4", "h5", "h6", "ul", "ol", "li", "strong", "b", "em", "i", "a", "code", "pre", "blockquote",
-    "table", "thead", "tbody", "tr", "th", "td", "br", "hr", "div", "span", "img",
+    "table", "caption", "thead", "tbody", "tfoot", "tr", "th", "td", "br", "hr", "div", "span", "img",
 ];
 
 /// Sanitise HTML with an allowlist.
 ///
 /// Rules:
-/// * Only the tags in `ALLOWED_TAGS` survive; anything else loses its
-///   tag (content kept) except `DROP_CONTENT_TAGS`, whose content is
+/// * Only the tags in `ALLOWED_TAGS` survive. Unsupported block wrappers
+///   become plain `div` elements. Other tags are removed with their text
+///   kept, except `DROP_CONTENT_TAGS`, whose content is
 ///   dropped too (`script`, `style`, `iframe`, `object`,
 ///   `form`, `svg`, `video`, `audio`, …).
 /// * Comments, `<!…>` declarations and `<?…?>` processing instructions
 ///   are dropped. Text nodes are HTML-escaped, so a stray `<` can never
-///   start a tag the scanner missed; well-formed character references
-///   (`&amp;`, `&nbsp;`, `&#20013;`) pass through once, never re-escaped.
+///   start a tag the scanner missed. Character references are preserved
+///   with a terminating semicolon, including legacy references without one.
 /// * Attributes: only `href` on `<a>`, `src`/`alt` on `<img>`, and
 ///   `title` anywhere survive. Every `on*` handler, `style`, `class`,
 ///   `id` and any other attribute is stripped.
@@ -95,14 +97,19 @@ pub fn sanitize_html(input: &str) -> String {
             i += 1;
             continue;
         }
-        let tag_inner = &input[i + 1..j];
+        let tag_start = i;
+        let tag_inner = &input[tag_start + 1..j];
         i = j + 1;
         let (closing, name, attrs) = parse_tag(tag_inner);
         let name_lc = name.to_ascii_lowercase();
         if DROP_CONTENT_TAGS.contains(&name_lc.as_str()) {
             if !closing {
-                skip_element_content(input, &mut i, &name_lc);
+                i = tag_start + dropped_element_len(&input[tag_start..], i - tag_start, &name_lc);
             }
+            continue;
+        }
+        if BLOCK_WRAPPERS.contains(&name_lc.as_str()) {
+            out.push_str(if closing { "</div>" } else { "<div>" });
             continue;
         }
         if !ALLOWED_TAGS.contains(&name_lc.as_str()) {
@@ -138,21 +145,20 @@ pub fn sanitize_html(input: &str) -> String {
     out
 }
 
-/// Escape a text node. A well-formed character reference (`&name;`,
-/// `&#123;`, `&#x1F;`) is copied verbatim so the browser decodes it once,
-/// exactly as it would in the approved page; escaping its `&` would turn
-/// `&amp;` into `&amp;amp;` and show readers a literal "&amp;". Any other
-/// `&` is escaped. In a text node a character reference only ever yields
-/// text, so this cannot open a tag. (Attribute values keep full escaping:
-/// there an encoded `&#58;` could hide a URL scheme from `safe_url`.)
+/// Escape character data. Complete references are copied, and legacy
+/// references get a semicolon so dropping a following tag cannot change
+/// the reference's meaning. Attribute escaping is handled separately.
 fn escape_text_into(s: &str, out: &mut String) {
     let mut rest = s;
     while let Some(c) = rest.chars().next() {
         match c {
             '&' => {
-                let len = char_ref_len(rest);
-                if len > 0 {
-                    out.push_str(&rest[..len]);
+                if let Some((len, _, _)) = text_reference(rest) {
+                    let reference = &rest[..len];
+                    out.push_str(reference);
+                    if !reference.ends_with(';') {
+                        out.push(';');
+                    }
                     rest = &rest[len..];
                     continue;
                 }
@@ -163,46 +169,6 @@ fn escape_text_into(s: &str, out: &mut String) {
             _ => out.push(c),
         }
         rest = &rest[c.len_utf8()..];
-    }
-}
-
-/// Byte length of the well-formed character reference at the start of
-/// `s` (which begins with `&`), or 0 if there is none. Accepts
-/// `&[A-Za-z][A-Za-z0-9]{0,31};`, `&#[0-9]{1,8};` and
-/// `&#[xX][0-9A-Fa-f]{1,8};`. Only the shape is checked: an unknown name
-/// renders as literal text in the browser either way.
-fn char_ref_len(s: &str) -> usize {
-    let b = s.as_bytes();
-    debug_assert_eq!(b.first(), Some(&b'&'));
-    #[derive(Clone, Copy)]
-    enum Form {
-        Hex,
-        Dec,
-        Named,
-    }
-    let (start, form) = match (b.get(1), b.get(2)) {
-        (Some(b'#'), Some(b'x' | b'X')) => (3, Form::Hex),
-        (Some(b'#'), _) => (2, Form::Dec),
-        (Some(c), _) if c.is_ascii_alphabetic() => (1, Form::Named),
-        _ => return 0,
-    };
-    let max = match form {
-        Form::Hex | Form::Dec => 8,
-        Form::Named => 32,
-    };
-    let ok = |c: u8| match form {
-        Form::Hex => c.is_ascii_hexdigit(),
-        Form::Dec => c.is_ascii_digit(),
-        Form::Named => c.is_ascii_alphanumeric(),
-    };
-    let mut k = start;
-    while k < b.len() && k - start < max && ok(b[k]) {
-        k += 1;
-    }
-    if k > start && b.get(k) == Some(&b';') {
-        k + 1
-    } else {
-        0
     }
 }
 
@@ -219,24 +185,14 @@ fn escape_attr_into(s: &str, out: &mut String) {
 }
 
 /// Split a tag's inner text into (is_closing, name, attributes).
-fn parse_tag(inner: &str) -> (bool, String, Vec<(String, String)>) {
+fn parse_tag(inner: &str) -> (bool, &str, Vec<(String, String)>) {
     let inner = inner.trim();
     let (closing, rest) = match inner.strip_prefix('/') {
         Some(r) => (true, r),
         None => (false, inner),
     };
-    let mut chars = rest.char_indices().peekable();
-    let mut name = String::new();
-    while let Some((_, c)) = chars.peek() {
-        if c.is_ascii_alphanumeric() || *c == '-' {
-            name.push(*c);
-            chars.next();
-        } else {
-            break;
-        }
-    }
+    let (name, rest) = rest.split_at(tag_name_end(rest));
     let mut attrs = Vec::new();
-    let rest: String = chars.map(|(_, c)| c).collect();
     let rb = rest.as_bytes();
     let mut k = 0;
     while k < rb.len() {
@@ -287,38 +243,6 @@ fn parse_tag(inner: &str) -> (bool, String, Vec<(String, String)>) {
     (closing, name, attrs)
 }
 
-/// Skip element content up to (and including) the matching close tag,
-/// counting nesting of the same tag name.
-fn skip_element_content(input: &str, i: &mut usize, name: &str) {
-    let lower = input.to_ascii_lowercase();
-    let open = format!("<{name}");
-    let close = format!("</{name}");
-    let mut depth = 1usize;
-    let mut pos = *i;
-    while depth > 0 {
-        let next_open = lower[pos..].find(&open).map(|p| pos + p);
-        let next_close = lower[pos..].find(&close).map(|p| pos + p);
-        match (next_open, next_close) {
-            (Some(o), Some(c)) if o < c => {
-                depth += 1;
-                pos = o + open.len();
-            }
-            (_, Some(c)) => {
-                depth -= 1;
-                pos = c + close.len();
-                if let Some(end) = input[pos..].find('>') {
-                    pos += end + 1;
-                }
-            }
-            _ => {
-                pos = input.len();
-                break;
-            }
-        }
-    }
-    *i = pos;
-}
-
 /// True when a URL may survive sanitisation: relative or `#fragment`
 /// only — no scheme, no protocol-relative URL.
 fn safe_url(u: &str) -> bool {
@@ -345,6 +269,7 @@ fn safe_url(u: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::html_skip::RAW_TEXT_TAGS;
 
     #[test]
     fn sanitiser_strips_script_event_handlers_and_external_fetches() {
@@ -367,8 +292,9 @@ mod tests {
         assert!(clean.contains("<h1>标题</h1>"), "{clean}");
         assert!(clean.contains("1 &lt; 2"), "{clean}");
         assert!(clean.contains("<li>一项</li>"), "{clean}");
-        // Unknown tag dropped, content kept.
-        assert_eq!(sanitize_html("<section>内容</section>"), "内容");
+        // Inline tags are dropped, while block wrappers retain boundaries.
+        assert_eq!(sanitize_html("<mark>内容</mark>"), "内容");
+        assert_eq!(sanitize_html("<section>内容</section>"), "<div>内容</div>");
         // Unclosed tag degrades to escaped text, never a live tag.
         assert!(!sanitize_html("<p 未闭合").contains("<p "));
     }
@@ -377,12 +303,12 @@ mod tests {
     fn character_references_in_text_are_not_double_escaped() {
         assert_eq!(
             sanitize_html("<p>R&amp;D &lt;5% &nbsp;&mdash;&copy; &#20013;&#x4E2D;&#X4e2d; &nosuch;</p>"),
-            "<p>R&amp;D &lt;5% &nbsp;&mdash;&copy; &#20013;&#x4E2D;&#X4e2d; &nosuch;</p>"
+            "<p>R&amp;D &lt;5% &nbsp;&mdash;&copy; &#20013;&#x4E2D;&#X4e2d; &amp;nosuch;</p>"
         );
         // A bare or malformed '&' is still escaped.
         assert_eq!(
-            sanitize_html("<p>R&D & co &amp &#; &#x; &#xZZ; &1a; &;</p>"),
-            "<p>R&amp;D &amp; co &amp;amp &amp;#; &amp;#x; &amp;#xZZ; &amp;1a; &amp;;</p>"
+            sanitize_html("<p>R&D & co &#; &#x; &#xZZ; &1a; &;</p>"),
+            "<p>R&amp;D &amp; co &amp;#; &amp;#x; &amp;#xZZ; &amp;1a; &amp;;</p>"
         );
         // An encoded tag stays text: the reference is kept, never decoded
         // into markup.
@@ -398,6 +324,14 @@ mod tests {
         assert_eq!(
             crate::text_extract::extract_flat_text(raw.as_bytes()),
             crate::text_extract::extract_flat_text(sanitize_html(raw).as_bytes())
+        );
+    }
+
+    #[test]
+    fn terminates_references_before_removing_inline_tags() {
+        assert_eq!(
+            sanitize_html("<p>R&amp D &#65 &#x42 &not<mark>in;</mark> &#6<mark>5</mark></p>"),
+            "<p>R&amp; D &#65; &#x42; &not;in; &#6;5</p>"
         );
     }
 
@@ -418,6 +352,42 @@ mod tests {
     }
 
     #[test]
+    fn block_boundaries_survive_sanitising() {
+        // Item 3 separates blocks at BLOCK_BOUNDARIES tags. Each must
+        // survive sanitising, or the approved page has a boundary the
+        // stored page lacks and a page that lost nothing fails item 3.
+        for tag in crate::text_extract::BLOCK_BOUNDARIES {
+            assert!(ALLOWED_TAGS.contains(tag), "{tag} is a block boundary but not allowlisted");
+        }
+        // Wrappers become div (itself a boundary) and must not collide
+        // with the allowlist or the drop list.
+        assert!(crate::text_extract::BLOCK_BOUNDARIES.contains(&"div"));
+        for tag in BLOCK_WRAPPERS {
+            assert!(!ALLOWED_TAGS.contains(tag), "{tag}");
+            assert!(!DROP_CONTENT_TAGS.contains(tag), "{tag}");
+        }
+        // Raw-text tags are a subset of the drop list.
+        for tag in RAW_TEXT_TAGS {
+            assert!(DROP_CONTENT_TAGS.contains(tag), "{tag}");
+        }
+        // End to end: two blocks per kind stay two blocks after sanitising.
+        for tag in crate::text_extract::BLOCK_BOUNDARIES.iter().chain(BLOCK_WRAPPERS) {
+            let html = format!("<{tag}>甲</{tag}><{tag}>乙</{tag}>");
+            let flat = |h: &str| crate::text_extract::extract_flat_text(h.as_bytes());
+            assert_eq!(flat(&html), flat(&sanitize_html(&html)), "{tag}");
+        }
+    }
+
+    #[test]
+    fn raw_text_elements_end_only_at_their_own_end_tag() {
+        for tag in RAW_TEXT_TAGS {
+            let html = format!("<{tag}>a <{tag}> b </{tag}x> c</{tag}><p>kept</p>");
+            assert_eq!(sanitize_html(&html), "<p>kept</p>", "{tag}");
+            assert_eq!(crate::text_extract::extract_flat_text(html.as_bytes()), "kept", "{tag}");
+        }
+    }
+
+    #[test]
     fn drop_list_is_shared_with_the_text_extractor() {
         // The drop list has one definition (text_extract.rs); both the
         // sanitiser and the extractor reference it. If the list ever
@@ -433,7 +403,7 @@ mod tests {
             assert_eq!(seq, vec!["kept"], "{tag}");
         }
         // And a tag outside the list keeps its content on both sides.
-        assert_eq!(sanitize_html("<section>内容</section>"), "内容");
+        assert_eq!(sanitize_html("<section>内容</section>"), "<div>内容</div>");
         assert_eq!(
             crate::text_extract::extract_text_sequence("<section>内容</section>".as_bytes()),
             vec!["内容"]

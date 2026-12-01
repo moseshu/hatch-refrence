@@ -1,8 +1,13 @@
 //! Shared HTML text extractor (builder spec v5.1 §3.2, shared with §5.1).
 //!
-//! Parses HTML with a small independent scanner; it never calls the
-//! sanitiser, so the text-retention check (§5.1 item 3) is not circular
-//! with the sanitisation it audits.
+//! Parses HTML with its own scanner and never calls the sanitiser, so
+//! the text-retention check (§5.1 item 3) does not reuse the code path it
+//! audits.
+//!
+//! The sanitizer and extractor share `DROP_CONTENT_TAGS`,
+//! `BLOCK_WRAPPERS`, character-reference parsing and the scanner for
+//! dropped element boundaries. Regression tests assert the retained text
+//! directly to cover errors that could affect both sides of item 3.
 //!
 //! Rules (spec §3.2):
 //! * Skip: elements whose content the sanitiser drops
@@ -10,6 +15,8 @@
 //!   `sanitize.rs`), comments, `<!…>` declarations and `<?…?>`
 //!   processing instructions.
 //! * Decode character entities, apply Unicode NFC, fold whitespace.
+//! * Retention view ([`extract_flat_text`], §5.1 item 3): inline runs
+//!   joined, non-empty blocks separated by a newline.
 //! * Output: text nodes in document order, each with its element path.
 //!   A node is one maximal run of character data inside one element, so
 //!   block boundaries segment nodes. CSS visibility is NOT judged: text
@@ -20,14 +27,16 @@
 //!   paragraph in the §3.2 checker — the machine-level enforcement of
 //!   the §4 rule "body text stays out of those elements".
 //!
-//! NFC scope: this crate vendors no Unicode tables (no new
-//! dependencies). Hangul composition is algorithmic and complete;
+//! NFC scope: no Unicode normalisation tables are vendored (the only
+//! data dependency is `web_atoms`, for the entity table). Hangul composition is algorithmic and complete;
 //! canonical reordering covers the common combining-mark blocks
 //! (Latin/Greek/Cyrillic/Hebrew/Arabic/Syriac and the general
 //! diacritical ranges); composition covers the common Latin-1 / Latin
 //! Extended-A / Greek / Cyrillic single-mark pairs. Characters outside
 //! that stay decomposed but are treated identically on both sides of a
 //! comparison, so equality checks remain sound.
+
+use crate::html_skip::{dropped_element_len, tag_name_end};
 
 /// Non-void tags whose whole element, including its content, is
 /// dropped — by the sanitiser and by this extractor alike. This is the
@@ -37,6 +46,24 @@
 pub const DROP_CONTENT_TAGS: &[&str] = &[
     "script", "style", "iframe", "object", "form", "noscript", "template", "textarea", "select", "button",
     "frameset", "title", "svg", "math", "video", "audio", "canvas",
+];
+
+/// Block elements without a retained equivalent. The sanitizer emits a div
+/// for these so dropping their original tags does not concatenate their text.
+pub(crate) const BLOCK_WRAPPERS: &[&str] = &[
+    "address", "article", "aside", "center", "dd", "details", "dialog", "dir", "dl", "dt",
+    "fieldset", "figcaption", "figure", "footer", "header", "hgroup", "legend", "main",
+    "menu", "nav", "section", "summary",
+];
+
+/// Tags that end one block of retained text and start the next. Every
+/// entry must survive sanitising (be in the sanitiser's allowlist);
+/// otherwise the approved page has a boundary the stored page lacks and
+/// a page that lost nothing fails item 3. A regression test in
+/// `sanitize.rs` enforces this.
+pub(crate) const BLOCK_BOUNDARIES: &[&str] = &[
+    "blockquote", "br", "caption", "div", "h1", "h2", "h3", "h4", "h5", "h6", "hr",
+    "li", "ol", "p", "pre", "table", "tbody", "td", "tfoot", "th", "thead", "tr", "ul",
 ];
 
 /// Void elements: no content, never pushed onto the element stack.
@@ -59,15 +86,29 @@ pub struct TextNode {
 /// Extract the text nodes of an HTML document (see the module docs).
 /// Invalid UTF-8 bytes become U+FFFD. Whitespace-only runs are omitted.
 pub fn extract_text_nodes(html: &[u8]) -> Vec<TextNode> {
-    extract_runs(html).into_iter().filter(|n| !n.text.trim().is_empty()).collect()
+    extract_runs(html)
+        .into_iter()
+        .filter_map(|run| {
+            let TextRun::Text { path, text } = run else {
+                return None;
+            };
+            let text = fold_whitespace(&normalize_nfc(&text));
+            (!text.trim().is_empty()).then_some(TextNode { path, text })
+        })
+        .collect()
+}
+
+enum TextRun {
+    Text { path: Vec<String>, text: String },
+    BlockBoundary,
 }
 
 /// Every run of character data, whitespace-only runs included. The
-/// public views filter or join these.
-fn extract_runs(html: &[u8]) -> Vec<TextNode> {
+/// retention view also uses the block boundaries between runs.
+fn extract_runs(html: &[u8]) -> Vec<TextRun> {
     let input = String::from_utf8_lossy(html);
     let bytes = input.as_bytes();
-    let mut out: Vec<TextNode> = Vec::new();
+    let mut out = Vec::new();
     let mut stack: Vec<String> = Vec::new();
     let mut buf = String::new();
     let mut i = 0;
@@ -124,7 +165,8 @@ fn extract_runs(html: &[u8]) -> Vec<TextNode> {
             i += 1;
             continue;
         }
-        let tag_inner = &input[i + 1..j];
+        let tag_start = i;
+        let tag_inner = &input[tag_start + 1..j];
         i = j + 1;
         let (closing, name, self_closing) = parse_tag_name(tag_inner);
         let name_lc = name.to_ascii_lowercase();
@@ -134,11 +176,14 @@ fn extract_runs(html: &[u8]) -> Vec<TextNode> {
         if DROP_CONTENT_TAGS.contains(&name_lc.as_str()) {
             if !closing {
                 flush(&mut buf, &stack, &mut out);
-                skip_element_content(&input, &mut i, &name_lc);
+                i = tag_start + dropped_element_len(&input[tag_start..], i - tag_start, &name_lc);
             }
             continue;
         }
         flush(&mut buf, &stack, &mut out);
+        if BLOCK_BOUNDARIES.contains(&name_lc.as_str()) || BLOCK_WRAPPERS.contains(&name_lc.as_str()) {
+            out.push(TextRun::BlockBoundary);
+        }
         if closing {
             // Pop to the matching open tag (tolerates mis-nesting).
             if let Some(pos) = stack.iter().rposition(|t| t == &name_lc) {
@@ -160,50 +205,47 @@ pub fn extract_text_sequence(html: &[u8]) -> Vec<String> {
     extract_text_nodes(html).into_iter().map(|n| n.text).collect()
 }
 
-/// All text of the document as one string: every run (whitespace-only
-/// runs included) joined in document order, whitespace folded, ends
-/// trimmed. This is what the §5.1 item 3 retention check compares.
-///
-/// Node boundaries are deliberately invisible here. The sanitiser drops
-/// tags outside its allowlist but keeps their text, so a run split by
-/// `<mark>`, `<sup>`, `<small>`, `<time>`… in the approved page becomes
-/// one run in the stored page; comparing node sequences would fail a
-/// page that lost nothing. Missing, altered or reordered text still
-/// changes this string.
+/// The text retention view for §5.1 item 3. Inline runs are joined before
+/// normalization. Nonempty blocks are separated by a newline so that
+/// separate paragraphs or cells cannot silently become a single value.
 pub fn extract_flat_text(html: &[u8]) -> String {
-    let joined: String = extract_runs(html).into_iter().map(|n| n.text).collect();
-    fold_whitespace(&joined).trim().to_string()
+    let runs = extract_runs(html);
+    let mut block = String::new();
+    let mut blocks = Vec::new();
+    for run in runs.into_iter().chain(std::iter::once(TextRun::BlockBoundary)) {
+        match run {
+            TextRun::Text { text, .. } => block.push_str(&text),
+            TextRun::BlockBoundary => {
+                if !block.trim().is_empty() {
+                    blocks.push(fold_whitespace(&normalize_nfc(block.trim())));
+                }
+                block.clear();
+            }
+        }
+    }
+    blocks.join("\n")
 }
 
-fn flush(buf: &mut String, stack: &[String], out: &mut Vec<TextNode>) {
+fn flush(buf: &mut String, stack: &[String], out: &mut Vec<TextRun>) {
     if buf.is_empty() {
         return;
     }
-    let decoded = decode_entities(buf);
-    let normalised = normalize_nfc(&decoded);
-    out.push(TextNode {
+    out.push(TextRun::Text {
         path: stack.to_vec(),
-        text: fold_whitespace(&normalised),
+        text: decode_entities(buf),
     });
     buf.clear();
 }
 
 /// Split a tag's inner text into (is_closing, name, is_self_closing).
 /// Attributes are not needed here.
-fn parse_tag_name(inner: &str) -> (bool, String, bool) {
+fn parse_tag_name(inner: &str) -> (bool, &str, bool) {
     let inner = inner.trim();
     let (closing, rest) = match inner.strip_prefix('/') {
         Some(r) => (true, r),
         None => (false, inner),
     };
-    let mut name = String::new();
-    for c in rest.chars() {
-        if c.is_ascii_alphanumeric() || c == '-' {
-            name.push(c);
-        } else {
-            break;
-        }
-    }
+    let name = &rest[..tag_name_end(rest)];
     // Self-closing when the trailing '/' follows the tag name, a quote
     // or whitespace — not when it is part of an unquoted attribute
     // value (e.g. `<a href=/>` is an open tag with href="/").
@@ -216,39 +258,6 @@ fn parse_tag_name(inner: &str) -> (bool, String, bool) {
                 b'"' | b'\'' | b' ' | b'\t' | b'\n' | b'\r'
             ));
     (closing, name, self_closing)
-}
-
-/// Skip element content up to (and including) the matching close tag,
-/// counting nesting of the same tag name. Mirrors the sanitiser's
-/// helper; kept local so this module never depends on the sanitiser.
-fn skip_element_content(input: &str, i: &mut usize, name: &str) {
-    let lower = input.to_ascii_lowercase();
-    let open = format!("<{name}");
-    let close = format!("</{name}");
-    let mut depth = 1usize;
-    let mut pos = *i;
-    while depth > 0 {
-        let next_open = lower[pos..].find(&open).map(|p| pos + p);
-        let next_close = lower[pos..].find(&close).map(|p| pos + p);
-        match (next_open, next_close) {
-            (Some(o), Some(c)) if o < c => {
-                depth += 1;
-                pos = o + open.len();
-            }
-            (_, Some(c)) => {
-                depth -= 1;
-                pos = c + close.len();
-                if let Some(end) = input[pos..].find('>') {
-                    pos += end + 1;
-                }
-            }
-            _ => {
-                pos = input.len();
-                break;
-            }
-        }
-    }
-    *i = pos;
 }
 
 /// Fold every run of whitespace to a single space. Leading/trailing
@@ -274,237 +283,72 @@ fn fold_whitespace(s: &str) -> String {
 // Character entities
 // ---------------------------------------------------------------------------
 
-/// Common named entities. Unknown entities are left literal (`&foo;`),
-/// which is safe for comparisons: both sides go through the same
-/// extractor.
-const NAMED_ENTITIES: &[(&str, char)] = &[
-    ("AElig", '\u{00C6}'),
-    ("AMP", '&'),
-    ("Aacute", '\u{00C1}'),
-    ("Acirc", '\u{00C2}'),
-    ("Agrave", '\u{00C0}'),
-    ("Alpha", '\u{0391}'),
-    ("Aring", '\u{00C5}'),
-    ("Atilde", '\u{00C3}'),
-    ("Auml", '\u{00C4}'),
-    ("Beta", '\u{0392}'),
-    ("Ccedil", '\u{00C7}'),
-    ("Chi", '\u{03A7}'),
-    ("Dagger", '\u{2021}'),
-    ("Delta", '\u{0394}'),
-    ("Eacute", '\u{00C9}'),
-    ("Ecirc", '\u{00CA}'),
-    ("Egrave", '\u{00C8}'),
-    ("Epsilon", '\u{0395}'),
-    ("Eta", '\u{0397}'),
-    ("Euml", '\u{00CB}'),
-    ("Gamma", '\u{0393}'),
-    ("Iacute", '\u{00CD}'),
-    ("Icirc", '\u{00CE}'),
-    ("Igrave", '\u{00CC}'),
-    ("Iota", '\u{0399}'),
-    ("Iuml", '\u{00CF}'),
-    ("Kappa", '\u{039A}'),
-    ("Lambda", '\u{039B}'),
-    ("Mu", '\u{039C}'),
-    ("Ntilde", '\u{00D1}'),
-    ("Nu", '\u{039D}'),
-    ("Oacute", '\u{00D3}'),
-    ("Ocirc", '\u{00D4}'),
-    ("Ograve", '\u{00D2}'),
-    ("Omega", '\u{03A9}'),
-    ("Omicron", '\u{039F}'),
-    ("Oslash", '\u{00D8}'),
-    ("Otilde", '\u{00D5}'),
-    ("Ouml", '\u{00D6}'),
-    ("Phi", '\u{03A6}'),
-    ("Pi", '\u{03A0}'),
-    ("Prime", '\u{2033}'),
-    ("Psi", '\u{03A8}'),
-    ("Rho", '\u{03A1}'),
-    ("Sigma", '\u{03A3}'),
-    ("THORN", '\u{00DE}'),
-    ("Tau", '\u{03A4}'),
-    ("Theta", '\u{0398}'),
-    ("Uacute", '\u{00DA}'),
-    ("Ucirc", '\u{00DB}'),
-    ("Ugrave", '\u{00D9}'),
-    ("Upsilon", '\u{03A5}'),
-    ("Uuml", '\u{00DC}'),
-    ("Xi", '\u{039E}'),
-    ("Yacute", '\u{00DD}'),
-    ("Yuml", '\u{0178}'),
-    ("Zeta", '\u{0396}'),
-    ("aacute", '\u{00E1}'),
-    ("acirc", '\u{00E2}'),
-    ("acute", '\u{00B4}'),
-    ("aelig", '\u{00E6}'),
-    ("agrave", '\u{00E0}'),
-    ("alpha", '\u{03B1}'),
-    ("amp", '&'),
-    ("apos", '\''),
-    ("aring", '\u{00E5}'),
-    ("atilde", '\u{00E3}'),
-    ("auml", '\u{00E4}'),
-    ("beta", '\u{03B2}'),
-    ("brvbar", '\u{00A6}'),
-    ("bull", '\u{2022}'),
-    ("ccedil", '\u{00E7}'),
-    ("cedil", '\u{00B8}'),
-    ("cent", '\u{00A2}'),
-    ("chi", '\u{03C7}'),
-    ("circ", '\u{02C6}'),
-    ("copy", '\u{00A9}'),
-    ("curren", '\u{00A4}'),
-    ("dagger", '\u{2020}'),
-    ("deg", '\u{00B0}'),
-    ("delta", '\u{03B4}'),
-    ("divide", '\u{00F7}'),
-    ("eacute", '\u{00E9}'),
-    ("ecirc", '\u{00EA}'),
-    ("egrave", '\u{00E8}'),
-    ("epsilon", '\u{03B5}'),
-    ("eta", '\u{03B7}'),
-    ("eth", '\u{00F0}'),
-    ("euml", '\u{00EB}'),
-    ("euro", '\u{20AC}'),
-    ("fnof", '\u{0192}'),
-    ("frasl", '\u{2044}'),
-    ("gamma", '\u{03B3}'),
-    ("ge", '\u{2265}'),
-    ("gt", '>'),
-    ("hellip", '\u{2026}'),
-    ("iacute", '\u{00ED}'),
-    ("icirc", '\u{00EE}'),
-    ("iexcl", '\u{00A1}'),
-    ("igrave", '\u{00EC}'),
-    ("iota", '\u{03B9}'),
-    ("iquest", '\u{00BF}'),
-    ("iuml", '\u{00EF}'),
-    ("kappa", '\u{03BA}'),
-    ("lambda", '\u{03BB}'),
-    ("laquo", '\u{00AB}'),
-    ("ldquo", '\u{201C}'),
-    ("le", '\u{2264}'),
-    ("lsquo", '\u{2018}'),
-    ("lt", '<'),
-    ("macr", '\u{00AF}'),
-    ("mdash", '\u{2014}'),
-    ("micro", '\u{00B5}'),
-    ("middot", '\u{00B7}'),
-    ("mu", '\u{03BC}'),
-    ("nbsp", '\u{00A0}'),
-    ("ndash", '\u{2013}'),
-    ("ne", '\u{2260}'),
-    ("not", '\u{00AC}'),
-    ("ntilde", '\u{00F1}'),
-    ("nu", '\u{03BD}'),
-    ("oacute", '\u{00F3}'),
-    ("ocirc", '\u{00F4}'),
-    ("ograve", '\u{00F2}'),
-    ("oline", '\u{203E}'),
-    ("omega", '\u{03C9}'),
-    ("omicron", '\u{03BF}'),
-    ("ordf", '\u{00AA}'),
-    ("ordm", '\u{00BA}'),
-    ("oslash", '\u{00F8}'),
-    ("otilde", '\u{00F5}'),
-    ("ouml", '\u{00F6}'),
-    ("para", '\u{00B6}'),
-    ("permil", '\u{2030}'),
-    ("phi", '\u{03C6}'),
-    ("pi", '\u{03C0}'),
-    ("piv", '\u{03D6}'),
-    ("plusmn", '\u{00B1}'),
-    ("pound", '\u{00A3}'),
-    ("prime", '\u{2032}'),
-    ("psi", '\u{03C8}'),
-    ("quot", '"'),
-    ("raquo", '\u{00BB}'),
-    ("rdquo", '\u{201D}'),
-    ("reg", '\u{00AE}'),
-    ("rho", '\u{03C1}'),
-    ("rsquo", '\u{2019}'),
-    ("sbquo", '\u{201A}'),
-    ("sect", '\u{00A7}'),
-    ("shy", '\u{00AD}'),
-    ("sigma", '\u{03C3}'),
-    ("sigmaf", '\u{03C2}'),
-    ("sup1", '\u{00B9}'),
-    ("sup2", '\u{00B2}'),
-    ("sup3", '\u{00B3}'),
-    ("szlig", '\u{00DF}'),
-    ("tau", '\u{03C4}'),
-    ("theta", '\u{03B8}'),
-    ("thetasym", '\u{03D1}'),
-    ("thorn", '\u{00FE}'),
-    ("tilde", '\u{02DC}'),
-    ("times", '\u{00D7}'),
-    ("trade", '\u{2122}'),
-    ("uacute", '\u{00FA}'),
-    ("ucirc", '\u{00FB}'),
-    ("ugrave", '\u{00F9}'),
-    ("uml", '\u{00A8}'),
-    ("upsih", '\u{03D2}'),
-    ("upsilon", '\u{03C5}'),
-    ("uuml", '\u{00FC}'),
-    ("xi", '\u{03BE}'),
-    ("yacute", '\u{00FD}'),
-    ("yen", '\u{00A5}'),
-    ("yuml", '\u{00FF}'),
-    ("zeta", '\u{03B6}'),
-];
+/// Parse a reference starting at `&` in HTML text. Named references use the
+/// longest match, which may be one of the legacy spellings without `;`.
+/// This helper is only for character data, never for a URL or attribute.
+pub(crate) fn text_reference(input: &str) -> Option<(usize, char, Option<char>)> {
+    let after_amp = input.strip_prefix('&')?;
+    if let Some(number) = after_amp.strip_prefix('#') {
+        let (radix, digits) = match number.strip_prefix(['x', 'X']) {
+            Some(hex) => (16, hex),
+            None => (10, number),
+        };
+        let mut codepoint = 0u32;
+        let mut count = 0;
+        for digit in digits.chars().map_while(|c| c.to_digit(radix)) {
+            codepoint = codepoint.saturating_mul(radix).saturating_add(digit);
+            count += 1;
+        }
+        if count == 0 {
+            return None;
+        }
+        let semicolon = usize::from(digits.as_bytes().get(count) == Some(&b';'));
+        let consumed = input.len() - digits.len() + count + semicolon;
+        let character = match codepoint {
+            0 => '\u{FFFD}',
+            0x80..=0x9f => web_atoms::C1_REPLACEMENTS[(codepoint - 0x80) as usize]
+                .unwrap_or_else(|| char::from_u32(codepoint).unwrap()),
+            _ => char::from_u32(codepoint).unwrap_or('\u{FFFD}'),
+        };
+        return Some((consumed, character, None));
+    }
+
+    let mut matched = None;
+    for (index, byte) in after_amp.bytes().enumerate() {
+        if !byte.is_ascii_alphanumeric() && byte != b';' {
+            break;
+        }
+        let end = index + 1;
+        let Some(&(first, second)) = web_atoms::NAMED_ENTITIES.get(&after_amp[..end]) else {
+            break;
+        };
+        if let Some(first) = char::from_u32(first).filter(|c| *c != '\0') {
+            let second = char::from_u32(second).filter(|c| *c != '\0');
+            matched = Some((end + 1, first, second));
+        }
+    }
+    matched
+}
 
 fn decode_entities(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut rest = s;
     while let Some(amp) = rest.find('&') {
         out.push_str(&rest[..amp]);
-        let after = &rest[amp + 1..];
-        // An entity reference ends at the first ';' within a short span.
-        let semi = after.find(';');
-        let decoded = match semi {
-            Some(end) if end > 0 && end <= 32 => {
-                let name = &after[..end];
-                decode_entity_ref(name).map(|c| (c, end))
+        rest = &rest[amp..];
+        if let Some((length, first, second)) = text_reference(rest) {
+            out.push(first);
+            if let Some(second) = second {
+                out.push(second);
             }
-            _ => None,
-        };
-        match decoded {
-            Some((c, end)) => {
-                out.push(c);
-                rest = &after[end + 1..];
-            }
-            None => {
-                out.push('&');
-                rest = after;
-            }
+            rest = &rest[length..];
+        } else {
+            out.push('&');
+            rest = &rest[1..];
         }
     }
     out.push_str(rest);
     out
-}
-
-fn decode_entity_ref(name: &str) -> Option<char> {
-    if let Some(num) = name.strip_prefix('#') {
-        let code = if let Some(hex) = num.strip_prefix('x').or_else(|| num.strip_prefix('X')) {
-            u32::from_str_radix(hex, 16).ok()
-        } else {
-            num.parse::<u32>().ok()
-        }?;
-        // 0, surrogates and out-of-range code points become U+FFFD.
-        if code == 0 {
-            return Some('\u{FFFD}');
-        }
-        return Some(char::from_u32(code).unwrap_or('\u{FFFD}'));
-    }
-    if !name.chars().all(|c| c.is_ascii_alphanumeric()) {
-        return None;
-    }
-    NAMED_ENTITIES
-        .iter()
-        .find(|(n, _)| *n == name)
-        .map(|(_, c)| *c)
 }
 
 // ---------------------------------------------------------------------------
@@ -918,8 +762,12 @@ mod tests {
         assert_eq!(texts("<p>&#65;&#x42;&#x4e2d;</p>"), vec!["AB中"]);
         assert_eq!(texts("<p>&nbsp;sp&nbsp;&copy; &mdash; &hellip;</p>"), vec![" sp © — …"]);
         // Unknown entities stay literal; invalid code points become U+FFFD.
-        assert_eq!(texts("<p>&nosuchentity; &amp</p>"), vec!["&nosuchentity; &amp"]);
+        assert_eq!(texts("<p>&nosuchentity; &amp</p>"), vec!["&nosuchentity; &"]);
         assert_eq!(texts("<p>&#0;&#xD800;</p>"), vec!["\u{FFFD}\u{FFFD}"]);
+        assert_eq!(
+            texts("<p>R&amp D &#65 &#x42 &#128 &notin; &notit; &NotEqualTilde;</p>"),
+            vec!["R& D A B € ∉ ¬it; ≂\u{338}"]
+        );
         // Entities decode before NFC: e + combining acute becomes é.
         assert_eq!(texts("<p>cafe&#769;</p>"), vec!["café"]);
     }
@@ -978,15 +826,19 @@ mod tests {
     }
 
     #[test]
-    fn flat_text_ignores_node_boundaries_but_not_content() {
+    fn flat_text_preserves_blocks_and_ignores_inline_splits() {
         let flat = |h: &str| extract_flat_text(h.as_bytes());
         // A run split by an inline tag reads the same as the merged run
         // the sanitiser leaves behind once it drops that tag.
         assert_eq!(flat("<p>价格 <mark>4600</mark> 元</p>"), "价格 4600 元");
         assert_eq!(flat("<p>价格 4600 元</p>"), "价格 4600 元");
         assert_eq!(flat("<p>见文献<sup>[3]</sup>。</p>"), flat("<p>见文献[3]。</p>"));
-        // Whitespace-only runs between dropped tags still count.
-        assert_eq!(flat("<dt>甲</dt> <dd>乙</dd>"), flat("甲 乙"));
+        assert_eq!(flat("<p>e<mark>\u{301}</mark></p>"), flat("<p>é</p>"));
+        assert_eq!(flat("<p>甲<mark> </mark>乙</p>"), flat("<p>甲 乙</p>"));
+        // Nonempty blocks remain distinct, including cells in the same row.
+        assert_eq!(flat("<dt>甲</dt> <dd>乙</dd>"), "甲\n乙");
+        assert_eq!(flat("<table><tr><td>10</td><td>20</td></tr></table>"), "10\n20");
+        assert_ne!(flat("<p>10</p><p>20</p>"), flat("<p>10 20</p>"));
         // Spacing differences fold away; ends are trimmed.
         assert_eq!(flat("\n<p>  a\n\n b </p>\n"), "a b");
         // Lost, altered and reordered text all change the string.

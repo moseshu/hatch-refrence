@@ -18,6 +18,7 @@
 //! executor path as every other tool.
 
 pub mod executor;
+mod html_skip;
 pub mod quota;
 pub mod sanitize;
 pub mod share;

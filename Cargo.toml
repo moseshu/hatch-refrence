@@ -26,6 +26,12 @@ chrono-tz = "0.10"
 rusqlite = { version = "0.32", features = ["bundled"] }
 sha2 = "0.10"
 hex = "0.4"
+# web_atoms — added 2026-12-01 for the WHATWG named character-reference
+# table (hatch-artifacts text_extract::text_reference, shared by the HTML
+# sanitiser and the §5.1 item 3 extractor). Pulls phf 0.11 (alongside
+# chrono-tz's phf 0.12), string_cache and a build script. Pinned to 0.1.x;
+# 0.3 exists — revisit if the entity API is needed elsewhere.
+web_atoms = "0.1.3"
 base64 = "0.22"
 libc = "0.2"
 # tokio — user-approved 2026-11-05 (the 2026-10-29 std-only rule no
