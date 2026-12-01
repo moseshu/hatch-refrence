@@ -14,7 +14,7 @@ pub use rusqlite::{params, Connection, OptionalExtension, Row};
 use std::path::Path;
 
 /// Current schema version written to `meta`.
-pub const SCHEMA_VERSION: i64 = 29;
+pub const SCHEMA_VERSION: i64 = 30;
 
 /// Map rusqlite errors into the workspace error type.
 pub trait DbResultExt<T> {

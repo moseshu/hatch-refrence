@@ -79,6 +79,9 @@ impl ChatStreamState {
     }
 
     pub(crate) fn finish(self, sink: &mut StreamSink<'_>) -> Result<ChatResponse, LlmError> {
+        if self.finish == "length" {
+            return Err(truncation_error("finish_reason=length", self.usage));
+        }
         let tool_calls: Vec<ToolCall> = self
             .calls
             .into_iter()
@@ -88,9 +91,6 @@ impl ChatStreamState {
                 arguments: parse_arguments(Some(&Value::String(c.arguments))),
             })
             .collect();
-        if self.finish == "length" && self.text.trim().is_empty() && tool_calls.is_empty() {
-            return Err(truncation_error("finish_reason=length", self.usage));
-        }
         sink(StreamEvent::Done);
         Ok(ChatResponse {
             content: if self.text.is_empty() { None } else { Some(self.text) },

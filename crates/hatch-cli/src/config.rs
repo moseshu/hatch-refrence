@@ -131,7 +131,7 @@ impl Default for LimitsConfig {
     fn default() -> Self {
         LimitsConfig {
             max_calls_per_run: Some(100),
-            max_tokens: Some(4000),
+            max_tokens: Some(65_536),
             reasoning_effort: None,
             stream: false,
         }
@@ -868,9 +868,18 @@ mod tests {
         assert_eq!(c.models[0].provider, "openai_compatible");
         assert_eq!(c.mail.imap_host, "imap.126.com");
         assert_eq!(c.limits.max_calls_per_run, Some(100));
-        assert_eq!(c.limits.max_tokens, Some(4000));
+        assert_eq!(c.limits.max_tokens, Some(65_536));
         assert_eq!(c.browser.launch_timeout_secs, 30);
         assert!(!EXAMPLE.contains("sk-"), "example must not contain keys");
+    }
+
+    #[test]
+    fn output_token_limit_defaults_to_64k_and_respects_explicit_config() {
+        let c = AppConfig::parse("[limits]\nmax_calls_per_run = 10\n").unwrap();
+        assert_eq!(c.limits.max_tokens, Some(65_536));
+
+        let c = AppConfig::parse("[limits]\nmax_tokens = 4000\n").unwrap();
+        assert_eq!(c.limits.max_tokens, Some(4000));
     }
 
     #[test]

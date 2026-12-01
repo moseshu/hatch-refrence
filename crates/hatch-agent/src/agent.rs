@@ -335,6 +335,7 @@ impl<'a> Agent<'a> {
         // this turn, including tools loaded mid-turn via `load_skill`.
         let mut skill_allowlist = self.config.skill_tools.clone();
         let mut unverified_direct_effects = Vec::new();
+        let mut retried_truncation = false;
         // Exact-duplicate circuit breaker: (tool, canonical args) ->
         // (first step, first result was an error). A repeat of a call
         // that already succeeded is intercepted, not re-dispatched.
@@ -454,6 +455,32 @@ impl<'a> Agent<'a> {
                     unanswered::annotate(self.db, &sessions, session, &report.approvals, now);
                     return Ok(report);
                 }
+                Err(e) if e.is_truncated() => {
+                    report.model_calls += 1;
+                    if let Some(usage) = e.usage {
+                        add_usage(&mut report.usage, &usage);
+                    }
+                    if !retried_truncation && !tools_off && remaining > 1 && self.router.remaining_calls() != Some(0) {
+                        retried_truncation = true;
+                        let mut note = String::from("(System note: The previous response was truncated and none of its tool calls ran. Keep earlier successful work. Retry with one small tool call.");
+                        if req.tools.iter().any(|tool| tool.name == "fs_stage_html") {
+                            note.push_str(" For a long HTML file use fs_stage_html one part at a time, then fs_publish_html after all parts are saved.");
+                        }
+                        note.push(')');
+                        sessions.append(
+                            session,
+                            &ChatMessage::user(note),
+                            Trust::System,
+                            now,
+                        )?;
+                        continue;
+                    }
+                    report.stop = StopReason::ModelError(format!(
+                        "模型输出被截断，本次响应的工具调用未执行：{}", e.message
+                    ));
+                    unanswered::annotate(self.db, &sessions, session, &report.approvals, now);
+                    return Ok(report);
+                }
                 // Empty answer (Backend kind, after the router's own
                 // retry): no text and no tool calls is a no-progress
                 // step, not a fatal error — seen from thinking models
@@ -499,6 +526,15 @@ impl<'a> Agent<'a> {
                                 &report.approvals,
                                 now,
                             );
+                            return Ok(report);
+                        }
+                        Err(e2) if e2.is_truncated() => {
+                            report.model_calls += 1;
+                            if let Some(usage) = e2.usage {
+                                add_usage(&mut report.usage, &usage);
+                            }
+                            report.stop = StopReason::ModelError(format!("模型输出被截断：{}", e2.message));
+                            unanswered::annotate(self.db, &sessions, session, &report.approvals, now);
                             return Ok(report);
                         }
                         Err(_) => hatch_llm::ChatResponse::text(

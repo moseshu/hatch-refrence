@@ -268,6 +268,8 @@ hatch approvals approve apr_xxx  # 批准后才标记已分享
 hatch artifact deliver art_xxx   # 打印含文件路径的交付消息
 ```
 
+长 HTML 可以让 `hatch ask --workspace <目录> --max-calls 20 --max-tokens 65536` 使用 `fs_stage_html` 分段保存到会话，再由 `fs_publish_html` 核对段号、HTML 文档外壳和指定标记，提交一次成品写入审批。批准后会回读并核对落盘内容。继续同一会话时，可让 `create_artifact` 从工作区成品路径导入，或手动执行 `hatch artifact build --kind html --workspace <目录> --from out/survey.html "调研简报"`。原生 HTML artifact 会清洗样式和外链，工作区文件保留原始页面。
+
 **配额**（整个 home 共用，单用户 v1）：默认 200 个 artifact、总计 100 MiB、单个文件 5 MiB；`[artifacts]` 配置或 `HATCH_ARTIFACT_MAX_*` 环境变量覆盖。构建前先算配额，超了明确拒绝（API 返回 403 `quota_exceeded`），不写半截文件。
 
 **分享与撤销**：批准分享时生成一个分享 token（`hatch_art_` + 32 随机字节），只在批准结果里显示一次；注册表只存 SHA-256 哈希。分享链接是 `GET /v1/shared/<token>`；撤销立即生效（`hatch artifact revoke <分享 id>` 或 `POST /v1/artifacts/{id}/revoke`）；删除 artifact 时先撤销它的全部分享。

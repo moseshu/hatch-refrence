@@ -121,3 +121,66 @@ fn artifact_quota_refusal_over_cli() {
     let out = stdout(&run(home, &["artifact", "list"]));
     assert_eq!(out.lines().count(), 1, "{out}");
 }
+
+#[test]
+fn ask_truncation_exits_nonzero_without_dispatching_partial_batch() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    use std::time::Duration;
+
+    let workspace = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let gateway = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}/v1", gateway.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = gateway.accept().unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut reader = BufReader::new(&mut stream);
+        let mut header = String::new();
+        let mut length = 0;
+        loop {
+            header.clear();
+            if reader.read_line(&mut header).unwrap() == 0 || header.trim().is_empty() {
+                break;
+            }
+            if let Some((key, value)) = header.split_once(':') {
+                if key.eq_ignore_ascii_case("content-length") {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+        }
+        let mut body = vec![0; length];
+        reader.read_exact(&mut body).unwrap();
+        let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let response = serde_json::json!({
+            "status": "incomplete",
+            "incomplete_details": {"reason": "max_output_tokens"},
+            "output": [
+                {"type": "function_call", "call_id": "partial", "name": "fs_write", "arguments": "{\"path\":\"survey.html\",\"content\":\"<html>"},
+                {"type": "function_call", "call_id": "complete", "name": "fs_write", "arguments": "{\"path\":\"other.html\",\"content\":\"other\"}"}
+            ],
+            "usage": {"output_tokens": 4000}
+        }).to_string();
+        write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).unwrap();
+        request
+    });
+
+    let result = Command::new(hatch_bin())
+        .arg("--home").arg(home.path())
+        .args(["ask", "--max-calls", "1", "--max-tokens", "4000", "--workspace"])
+        .arg(workspace.path())
+        .arg("Generate survey.html.")
+        .env("NO_PROXY", "127.0.0.1")
+        .env("HATCH_LLM_BASE_URL", endpoint)
+        .env("HATCH_LLM_MODEL", "artifact-probe")
+        .env("HATCH_LLM_API_KEY", "fixture-key")
+        .env("HATCH_LLM_PROVIDER", "openai_responses")
+        .output().unwrap();
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("模型输出被截断"));
+    assert_eq!(server.join().unwrap()["max_output_tokens"], 4000);
+    assert!(!workspace.path().join("survey.html").exists());
+    assert!(!workspace.path().join("other.html").exists());
+    let approvals = stdout(&run(home.path(), &["approvals", "list"]));
+    assert!(!approvals.contains("apr_"), "{approvals}");
+}

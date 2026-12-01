@@ -15,12 +15,11 @@ pub(crate) fn parse_arguments(raw: Option<&Value>) -> Value {
     }
 }
 
-/// The model hit its output limit before producing any answer — typical of
-/// reasoning models whose hidden thinking used up the whole budget.
+/// A provider stopped before completing its output.
 pub(crate) fn truncation_error(detail: &str, usage: Option<Usage>) -> LlmError {
     let Usage { completion_tokens, reasoning_tokens, .. } = usage.unwrap_or_default();
-    LlmError::permanent(format!(
-        "output truncated before any answer ({detail}, completion_tokens={completion_tokens}, reasoning_tokens={reasoning_tokens}); raise max_tokens or lower reasoning_effort"
+    LlmError::truncated(format!(
+        "output truncated ({detail}, completion_tokens={completion_tokens}, reasoning_tokens={reasoning_tokens})"
     )).with_usage(usage)
 }
 

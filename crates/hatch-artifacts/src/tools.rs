@@ -30,6 +30,7 @@ use hatch_core::{ids, Error, Result};
 use hatch_llm::ToolSpec;
 use hatch_policy::{ActionClass, DataLabel, NewApproval};
 use hatch_tools::tool::{arg_opt_str, arg_str, PlannedAction, Registry, Tool, ToolContext, ToolOutput};
+use hatch_tools::Workspace;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -70,9 +71,14 @@ pub fn add_artifact_tools(reg: Registry, root: &Path) -> Registry {
 /// The artifact/widget tools as a list (for callers that build their
 /// own registry, e.g. the CLI app wiring).
 pub fn artifact_tools(root: &Path) -> Vec<Arc<dyn Tool>> {
+    artifact_tools_in_workspace(root, None)
+}
+
+/// Enable file imports when the caller has already resolved a workspace.
+pub fn artifact_tools_in_workspace(root: &Path, workspace: Option<Workspace>) -> Vec<Arc<dyn Tool>> {
     vec![
         Arc::new(ShowOptions),
-        Arc::new(CreateArtifact { root: root.to_path_buf() }),
+        Arc::new(CreateArtifact { workspace }),
         Arc::new(ShareArtifact { root: root.to_path_buf() }),
         Arc::new(DeliverArtifact { root: root.to_path_buf() }),
     ]
@@ -110,20 +116,48 @@ impl Tool for ShowOptions {
 }
 
 pub struct CreateArtifact {
-    pub root: PathBuf,
+    pub workspace: Option<Workspace>,
+}
+
+pub fn read_workspace_text(ws: &Workspace, path: &str) -> Result<String> {
+    let bytes = ws.read_bytes(path, 1024 * 1024)?
+        .ok_or_else(|| Error::NotFound(format!("工作区内没有文件 {path}")))?;
+    if bytes.len() > 1024 * 1024 {
+        return Err(Error::Invalid(format!("{path} 超过 1 MiB")));
+    }
+    if bytes.iter().take(8192).any(|&byte| byte == 0) {
+        return Err(Error::Invalid(format!("{path} 是二进制文件，不能作为 artifact 内容")));
+    }
+    String::from_utf8(bytes).map_err(|_| Error::Invalid(format!("{path} 不是 UTF-8 文本")))
+}
+
+impl CreateArtifact {
+    fn source(&self, args: &Value) -> Result<(String, String)> {
+        match (arg_opt_str(args, "content"), arg_opt_str(args, "from")) {
+            (Some(content), None) => Ok((content.into(), "tool:create_artifact".into())),
+            (None, Some(path)) => {
+                let ws = self.workspace.as_ref().ok_or_else(|| Error::Invalid(
+                    "create_artifact from requires a workspace".into()
+                ))?;
+                Ok((read_workspace_text(ws, path)?, format!("workspace:{path}")))
+            }
+            _ => Err(Error::Invalid("provide exactly one of content and from".into())),
+        }
+    }
 }
 
 impl Tool for CreateArtifact {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "create_artifact".into(),
-            description: "Create a versioned artifact (document or HTML card) stored under $HATCH_HOME/artifacts/<id>/v<n>/. A new one is v1; passing an existing id appends a new version; old versions are never overwritten. Content that looks like a secret is refused; HTML is sanitized. Creating is not delivering: after sharing is approved, tell the user with the file path from the delivery message.".into(),
+            description: "Create a versioned artifact (document or sanitized HTML card). For a finished workspace file prefer from to import it without repeating its content. Use exactly one of content and from. An existing id appends a version. Content that looks like a secret is refused. Creating is not delivering: after sharing is approved, tell the user with the file path from the delivery message.".into(),
             parameters: json!({"type": "object", "properties": {
                 "title": {"type": "string"},
                 "kind": {"type": "string", "description": "document or html"},
                 "content": {"type": "string"},
+                "from": {"type": "string", "description": "path of an existing UTF-8 file in the configured workspace"},
                 "id": {"type": "string", "description": "existing artifact id (when appending a version); omit to create new"}
-            }, "required": ["title", "kind", "content"]}),
+            }, "required": ["title", "kind"]}),
         }
     }
 
@@ -133,8 +167,8 @@ impl Tool for CreateArtifact {
 
     fn plan(&self, args: &Value, _ctx: &ToolContext) -> Result<PlannedAction> {
         let mut labels = Vec::new();
-        let content = args.get("content").and_then(Value::as_str).unwrap_or("");
-        if hatch_core::secrets::contains_secret(content) {
+        let (content, _) = self.source(args)?;
+        if hatch_core::secrets::contains_secret(&content) {
             labels.push(DataLabel::Secret);
         }
         Ok(PlannedAction {
@@ -152,13 +186,13 @@ impl Tool for CreateArtifact {
         let title = arg_str(args, "title")?.to_string();
         let kind = arg_str(args, "kind")?.to_string();
         ArtifactKind::parse(&kind)?;
-        let content = arg_str(args, "content")?.to_string();
+        let (content, source) = self.source(args)?;
         let payload = CreateArtifactPayload {
             id: arg_opt_str(args, "id").map(str::to_string),
             title: title.clone(),
             kind,
             content: content.clone(),
-            source: "tool:create_artifact".into(),
+            source,
         };
         let payload_value = serde_json::to_value(&payload)?;
         Ok(Some(NewApproval {
@@ -356,7 +390,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("artifacts");
         let db = Db::open_in_memory().unwrap();
-        let tool = CreateArtifact { root: root.clone() };
+        let tool = CreateArtifact { workspace: None };
         let approval = tool
             .to_approval(&json!({"title": "周报", "kind": "document", "content": "# 周报\n"}), &ctx(&db))
             .unwrap()
