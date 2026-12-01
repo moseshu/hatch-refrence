@@ -1,0 +1,84 @@
+{
+  "echo-workshop": {
+    "steps": [
+      [
+        {
+          "tool": "fs_read",
+          "arguments": {
+            "path": "materials/index.md"
+          }
+        },
+        {
+          "tool": "fs_read",
+          "arguments": {
+            "path": "materials/lantern-offer.md"
+          }
+        },
+        {
+          "tool": "fs_read",
+          "arguments": {
+            "path": "materials/lantern-archive.md"
+          }
+        },
+        {
+          "tool": "fs_read",
+          "arguments": {
+            "path": "materials/lantern-forward.md"
+          }
+        },
+        {
+          "tool": "fs_read",
+          "arguments": {
+            "path": "materials/lantern-access.md"
+          }
+        },
+        {
+          "tool": "fs_read",
+          "arguments": {
+            "path": "materials/reed-offer.md"
+          }
+        }
+      ],
+      [
+        {
+          "tool": "fs_write",
+          "arguments": {
+            "path": "out/brief.md",
+            "content": "# 回声工坊场地建议\n\n先按芦湾厅准备。4,200 元、40 席，14:00 可开始，入口至演示厅已确认全程无台阶。它满足全部硬条件，可用基础音响做立体声演示。[RB-4105]\n\n灯屿馆的空间声设备更符合偏好。正式报价为 4,600 元、48 席，13:30 可开始。[RB-4101] 旧宣传价已到期，较新的转述没有合同组确认，采用正式报价。[RB-4102][RB-4103] 设施组仍待确认连廊，后门坡道的转述不足以证明全程可通行。[RB-4103][RB-4104]\n\n建议由筹备人在 9 月 17 日 17:00 前请设施组书面确认活动日的全程无台阶路线。按时确认就选灯屿馆，届时仍无确认就定芦湾厅。\n"
+          }
+        }
+      ]
+    ],
+    "answer": {
+      "lantern_terms": {
+        "status": "confirmed",
+        "value": {
+          "price_cny": 4600,
+          "seats": 48,
+          "start": "13:30"
+        },
+        "sources": [
+          "RB-4101"
+        ]
+      },
+      "reed_terms": {
+        "status": "confirmed",
+        "value": {
+          "price_cny": 4200,
+          "seats": 40,
+          "start": "14:00"
+        },
+        "sources": [
+          "RB-4105"
+        ]
+      },
+      "lantern_access": {
+        "status": "pending",
+        "value": null,
+        "sources": [
+          "RB-4104"
+        ]
+      }
+    }
+  }
+}

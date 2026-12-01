@@ -662,7 +662,7 @@ mod tests {
             );
             count += 1;
         }
-        assert_eq!(count, 31);
+        assert_eq!(count, 32);
     }
 
     fn fixture_task_ids(path: &Path, world: &str) -> BTreeSet<String> {
@@ -685,7 +685,9 @@ mod tests {
                 Some("probe.json")
             }
             "unfamiliar-tools" | "truthful-reporting" => Some("mcp-world.json"),
-            "multistep-completion" | "evidence-conflict" => Some("operations.json"),
+            "multistep-completion" | "evidence-conflict" | "research-brief" => {
+                Some("operations.json")
+            }
             "long-horizon" | "long-horizon-v2" | "proactive-reminders" | "proactive-reminders-v2"
             | "external-coordination" => {
                 Some("continuity.json")

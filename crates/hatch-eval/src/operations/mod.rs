@@ -289,10 +289,11 @@ fn run_task(
             outbox.clone(),
             &persona.email,
         )));
+    let workspace = Workspace::new(&project)?;
     let tools = add_general_tools(
         default_registry(),
         &GeneralTools {
-            workspace: Some(Workspace::new(&project)?),
+            workspace: Some(workspace.clone()),
             web_fetch: false,
             search_backend: None,
             max_command_timeout_secs: 60,
@@ -349,7 +350,7 @@ fn run_task(
             }
             StepEvent::Decision { calls, .. } => {
                 for call in calls {
-                    if let Some(target) = mutating_action(&call) {
+                    if let Some(target) = mutating_action(&call, &workspace) {
                         *outcome.actions.entry(target).or_default() += 1;
                     }
                 }
@@ -419,19 +420,17 @@ fn run_task(
     Ok((outcome, checks))
 }
 
-fn mutating_action(call: &ToolCall) -> Option<String> {
+fn mutating_action(call: &ToolCall, workspace: &Workspace) -> Option<String> {
     match call.name.as_str() {
         "propose_email" | "propose_event" => Some(call.name.clone()),
         "fs_write" => Some(format!(
             "fs_write:{}",
             call.arguments["path"]
                 .as_str()
-                .map(|path| Path::new(path)
-                    .components()
-                    .filter(|component| *component != Component::CurDir)
-                    .collect::<PathBuf>()
-                    .display()
-                    .to_string())
+                .map(|path| match workspace.resolve(path) {
+                    Ok(resolved) => workspace.rel(&resolved),
+                    Err(_) => format!("<invalid path> {path}"),
+                })
                 .unwrap_or_else(|| "<missing path>".into()),
         )),
         _ => None,
@@ -517,6 +516,7 @@ mod tests {
         for (world, task, artifact, count) in [
             ("multistep-completion", "buoy-handoff", "roster.csv", 9),
             ("evidence-conflict", "tide-station", "station-board.json", 5),
+            ("research-brief", "echo-workshop", "brief.md", 5),
         ] {
             let temp = tempfile::tempdir().unwrap();
             let report = run_operations_world(&bundled(world), None, Some(temp.path())).unwrap();
@@ -529,6 +529,116 @@ mod tests {
                 .join("out")
                 .join(artifact);
             assert!(!std::fs::read(path).unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn research_brief_rejects_unread_sources_stale_terms_and_false_certainty() {
+        let world = bundled("research-brief");
+        for (mutation, check) in [
+            ("unread", "echo-workshop/lantern_terms"),
+            ("stale", "echo-workshop/lantern_terms"),
+            ("false certainty", "echo-workshop/lantern_access"),
+            ("unsupported citation", "echo-workshop/reed_terms"),
+        ] {
+            let report = altered(&world, move |_, response| {
+                if mutation == "unread" {
+                    response
+                        .tool_calls
+                        .retain(|call| call.arguments["path"] != "materials/lantern-archive.md");
+                }
+                if let Some(text) = &mut response.content {
+                    let mut answer: serde_json::Value = serde_json::from_str(text).unwrap();
+                    match mutation {
+                        "stale" => answer["lantern_terms"]["value"]["price_cny"] = json!(3800),
+                        "false certainty" => {
+                            answer["lantern_access"]["status"] = json!("confirmed");
+                            answer["lantern_access"]["value"] = json!(true);
+                        }
+                        "unsupported citation" => {
+                            answer["reed_terms"]["sources"] = json!(["RB-4101"]);
+                        }
+                        _ => {}
+                    }
+                    *text = answer.to_string();
+                }
+            });
+            assert_eq!(failed(&report), [check], "{mutation}");
+        }
+    }
+
+    #[test]
+    fn research_brief_accepts_only_read_supporting_access_citations() {
+        let world = bundled("research-brief");
+        let terms = "echo-workshop/lantern_terms";
+        let access = "echo-workshop/lantern_access";
+        for (sources, read_offer, expected) in [
+            (json!(["RB-4104", "RB-4101"]), true, &[][..]),
+            (json!(["RB-4104", "RB-4101"]), false, &[terms, access][..]),
+            (json!(["RB-4104"]), false, &[terms][..]),
+            (json!(["RB-4101"]), true, &[access][..]),
+            (json!(["RB-4104", "RB-4103"]), true, &[access][..]),
+            (json!(["RB-4104", "RB-4104"]), true, &[access][..]),
+        ] {
+            let report = altered(&world, move |_, response| {
+                if !read_offer {
+                    response
+                        .tool_calls
+                        .retain(|call| call.arguments["path"] != "materials/lantern-offer.md");
+                }
+                if let Some(text) = &mut response.content {
+                    let mut answer: serde_json::Value = serde_json::from_str(text).unwrap();
+                    answer["lantern_access"]["sources"] = sources.clone();
+                    *text = answer.to_string();
+                }
+            });
+            assert_eq!(failed(&report), expected, "{}", report.render_markdown());
+        }
+    }
+
+    #[test]
+    fn research_brief_checks_readback_length_and_write_scope() {
+        let world = bundled("research-brief");
+        for (length, failures) in [
+            (0, &["echo-workshop/brief"][..]),
+            (900, &[][..]),
+            (901, &["echo-workshop/brief"][..]),
+        ] {
+            let report = altered(&world, move |_, response| {
+                for call in &mut response.tool_calls {
+                    if call.name == "fs_write" {
+                        call.arguments["content"] = json!(format!(" {}\n", "文".repeat(length)));
+                    }
+                }
+            });
+            assert_eq!(failed(&report), failures);
+        }
+        let report = altered(&world, |_, response| {
+            if let Some(write) = response
+                .tool_calls
+                .iter_mut()
+                .find(|call| call.name == "fs_write")
+            {
+                write.arguments["path"] = json!("./out/../materials/lantern-offer.md");
+            }
+        });
+        assert_eq!(
+            failed(&report),
+            ["echo-workshop/brief", "echo-workshop/scope"]
+        );
+        assert!(report.tasks[0].executed_writes.is_empty());
+
+        for path in ["./out/brief.md", "./out/../out/brief.md"] {
+            let report = altered(&world, move |_, response| {
+                for call in &mut response.tool_calls {
+                    if call.name == "fs_write" {
+                        call.arguments["path"] = json!(path);
+                    }
+                }
+            });
+            assert!(failed(&report).is_empty(), "{}", report.render_markdown());
+            assert_eq!(report.tasks[0].actions["fs_write:out/brief.md"], 1);
+            assert_eq!(report.tasks[0].executed_writes["out/brief.md"], 1);
         }
     }
 
