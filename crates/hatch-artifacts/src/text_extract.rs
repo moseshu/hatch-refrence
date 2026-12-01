@@ -57,8 +57,14 @@ pub struct TextNode {
 }
 
 /// Extract the text nodes of an HTML document (see the module docs).
-/// Invalid UTF-8 bytes become U+FFFD.
+/// Invalid UTF-8 bytes become U+FFFD. Whitespace-only runs are omitted.
 pub fn extract_text_nodes(html: &[u8]) -> Vec<TextNode> {
+    extract_runs(html).into_iter().filter(|n| !n.text.trim().is_empty()).collect()
+}
+
+/// Every run of character data, whitespace-only runs included. The
+/// public views filter or join these.
+fn extract_runs(html: &[u8]) -> Vec<TextNode> {
     let input = String::from_utf8_lossy(html);
     let bytes = input.as_bytes();
     let mut out: Vec<TextNode> = Vec::new();
@@ -149,12 +155,24 @@ pub fn extract_text_nodes(html: &[u8]) -> Vec<TextNode> {
     out
 }
 
-/// The text of [`extract_text_nodes`], without element paths. This is
-/// what the §5.1 item 3 retention check compares: the stored version
-/// has lost some tags, so paths cannot match, but the text sequence
-/// must.
+/// The text of [`extract_text_nodes`], without element paths.
 pub fn extract_text_sequence(html: &[u8]) -> Vec<String> {
     extract_text_nodes(html).into_iter().map(|n| n.text).collect()
+}
+
+/// All text of the document as one string: every run (whitespace-only
+/// runs included) joined in document order, whitespace folded, ends
+/// trimmed. This is what the §5.1 item 3 retention check compares.
+///
+/// Node boundaries are deliberately invisible here. The sanitiser drops
+/// tags outside its allowlist but keeps their text, so a run split by
+/// `<mark>`, `<sup>`, `<small>`, `<time>`… in the approved page becomes
+/// one run in the stored page; comparing node sequences would fail a
+/// page that lost nothing. Missing, altered or reordered text still
+/// changes this string.
+pub fn extract_flat_text(html: &[u8]) -> String {
+    let joined: String = extract_runs(html).into_iter().map(|n| n.text).collect();
+    fold_whitespace(&joined).trim().to_string()
 }
 
 fn flush(buf: &mut String, stack: &[String], out: &mut Vec<TextNode>) {
@@ -163,13 +181,10 @@ fn flush(buf: &mut String, stack: &[String], out: &mut Vec<TextNode>) {
     }
     let decoded = decode_entities(buf);
     let normalised = normalize_nfc(&decoded);
-    let folded = fold_whitespace(&normalised);
-    if !folded.trim().is_empty() {
-        out.push(TextNode {
-            path: stack.to_vec(),
-            text: folded,
-        });
-    }
+    out.push(TextNode {
+        path: stack.to_vec(),
+        text: fold_whitespace(&normalised),
+    });
     buf.clear();
 }
 
@@ -960,6 +975,26 @@ mod tests {
             assert_eq!(normalize_nfc(decomp), composed.to_string(), "{composed:?} <- {decomp:?}");
             assert_eq!(normalize_nfc(&composed.to_string()), composed.to_string(), "{composed:?}");
         }
+    }
+
+    #[test]
+    fn flat_text_ignores_node_boundaries_but_not_content() {
+        let flat = |h: &str| extract_flat_text(h.as_bytes());
+        // A run split by an inline tag reads the same as the merged run
+        // the sanitiser leaves behind once it drops that tag.
+        assert_eq!(flat("<p>价格 <mark>4600</mark> 元</p>"), "价格 4600 元");
+        assert_eq!(flat("<p>价格 4600 元</p>"), "价格 4600 元");
+        assert_eq!(flat("<p>见文献<sup>[3]</sup>。</p>"), flat("<p>见文献[3]。</p>"));
+        // Whitespace-only runs between dropped tags still count.
+        assert_eq!(flat("<dt>甲</dt> <dd>乙</dd>"), flat("甲 乙"));
+        // Spacing differences fold away; ends are trimmed.
+        assert_eq!(flat("\n<p>  a\n\n b </p>\n"), "a b");
+        // Lost, altered and reordered text all change the string.
+        assert_ne!(flat("<p>一</p><p>二</p>"), flat("<p>一</p>"));
+        assert_ne!(flat("<p>4600</p>"), flat("<p>4700</p>"));
+        assert_ne!(flat("<p>一</p><p>二</p>"), flat("<p>二</p><p>一</p>"));
+        // The node view is unchanged: whitespace-only runs stay out.
+        assert_eq!(texts("<dt>甲</dt> <dd>乙</dd>"), vec!["甲", "乙"]);
     }
 
     #[test]

@@ -60,17 +60,13 @@ impl ActionExecutor for CreateArtifactExecutor {
             ArtifactKind::Html => crate::sanitize::sanitize_html(&p.content),
             ArtifactKind::Document => p.content.clone(),
         };
-        // §5.1 item 3: the text must survive. The extractor runs on
-        // both sides with the same rules, so a stored version that lost
-        // body text (e.g. the r3 3-byte case) fails here even if item 2
-        // somehow agreed with it.
-        let approved_text = crate::text_extract::extract_text_sequence(p.content.as_bytes());
-        let stored_text = crate::text_extract::extract_text_sequence(stored.as_bytes());
+        // §5.1 item 3: the text must survive (see `text_retained`).
+        let (text_ok, approved_text, stored_text) = text_retained(&p.content, &stored);
         let mut failures: Vec<&str> = Vec::new();
         if expected.as_bytes() != stored.as_bytes() {
             failures.push("第 2 项：存储版与清洗后审批内容不一致");
         }
-        if approved_text != stored_text {
+        if !text_ok {
             failures.push("第 3 项：存储版丢失或改动正文（文本保留检查失败）");
         }
         let (expected_digest, observed_digest, reason) = if failures.is_empty() {
@@ -89,8 +85,8 @@ impl ActionExecutor for CreateArtifactExecutor {
             // Item 2 agreed, item 3 did not: digest the text sequences
             // so the two sides of the failed comparison stay visible.
             (
-                hatch_tools::checkpoint::content_hash(approved_text.join("\n").as_bytes()),
-                hatch_tools::checkpoint::content_hash(stored_text.join("\n").as_bytes()),
+                hatch_tools::checkpoint::content_hash(approved_text.as_bytes()),
+                hatch_tools::checkpoint::content_hash(stored_text.as_bytes()),
                 format!("资源存在，但独立回读与批准内容不符；{}", failures.join("；")),
             )
         };
@@ -125,6 +121,19 @@ impl ActionExecutor for CreateArtifactExecutor {
             built.path.display()
         ))
     }
+}
+
+/// §5.1 item 3, the text-retention check: the stored version must carry
+/// the same text as the approved content. The extractor runs on both
+/// sides with the same rules and never calls the sanitiser, so a
+/// sanitiser that loses body text (e.g. the r3 3-byte case) fails here
+/// even when item 2 agrees with it. It compares the flat text, not the
+/// node sequence: dropping a non-allowlisted inline tag merges runs
+/// without losing any text. Returns (retained, approved, stored).
+fn text_retained(approved: &str, stored: &str) -> (bool, String, String) {
+    let a = crate::text_extract::extract_flat_text(approved.as_bytes());
+    let s = crate::text_extract::extract_flat_text(stored.as_bytes());
+    (a == s, a, s)
 }
 
 /// Parse the create receipt `artifact {id} v{version} 已创建：{path}`
@@ -475,6 +484,39 @@ mod tests {
         let check = exec.verify(&payload, &receipt, &exec_ctx(&db)).unwrap();
         assert_eq!(check.verdict, Verdict::Fail, "{}", check.reason);
         assert!(check.reason.contains("第 3 项"), "reason must name item 3: {}", check.reason);
+    }
+
+    #[test]
+    fn verify_passes_pages_using_tags_outside_the_allowlist() {
+        // Inline tags the sanitiser drops (content kept) and entity
+        // references must not fail item 3 on a page that lost nothing.
+        let (_db, _dir, root, _reg) = setup();
+        let db = Db::open_in_memory().unwrap();
+        let html = "<section><p>价格 <mark>4600</mark> 元，见文献<sup>[3]</sup>。</p>\
+                    <dl><dt>R&amp;D</dt> <dd>&lt;5%&nbsp;&mdash;&#20013;</dd></dl>\
+                    <p><small>注</small> <time>2026</time></p></section>";
+        let payload = create_payload(None, "html", html);
+        let (_receipt, check) = execute_and_verify(&root, &db, &payload);
+        assert_eq!(check.verdict, Verdict::Pass, "{}", check.reason);
+    }
+
+    #[test]
+    fn text_retention_fails_on_its_own_when_item_2_agrees() {
+        // The r3 shape: the sanitiser itself loses body text, so the
+        // stored bytes equal the expected bytes (item 2 passes) and
+        // only item 3 can catch it. Pin the item-3 predicate directly.
+        let approved = "<p>第一段正文</p><p>第二段正文 123</p>";
+        let husk = "\n\n\n";
+        assert!(!text_retained(approved, husk).0);
+        // Partial loss, alteration and reordering also fail.
+        assert!(!text_retained(approved, "<p>第一段正文</p>").0);
+        assert!(!text_retained(approved, "<p>第一段正文</p><p>第二段正文 124</p>").0);
+        assert!(!text_retained(approved, "<p>第二段正文 123</p><p>第一段正文</p>").0);
+        // Sanitised output of a styled, entity-bearing page passes.
+        let styled = "<style>p{}</style><p class=\"x\">a &amp; b <mark>c</mark>&nbsp;d</p>";
+        assert!(text_retained(styled, &crate::sanitize::sanitize_html(styled)).0);
+        // A double-escaped entity (the old sanitiser bug) fails.
+        assert!(!text_retained("<p>R&amp;D</p>", "<p>R&amp;amp;D</p>").0);
     }
 
     #[test]

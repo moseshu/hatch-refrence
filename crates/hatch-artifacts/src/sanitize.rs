@@ -24,7 +24,8 @@ const ALLOWED_TAGS: &[&str] = &[
 ///   `form`, `svg`, `video`, `audio`, …).
 /// * Comments, `<!…>` declarations and `<?…?>` processing instructions
 ///   are dropped. Text nodes are HTML-escaped, so a stray `<` can never
-///   start a tag the scanner missed.
+///   start a tag the scanner missed; well-formed character references
+///   (`&amp;`, `&nbsp;`, `&#20013;`) pass through once, never re-escaped.
 /// * Attributes: only `href` on `<a>`, `src`/`alt` on `<img>`, and
 ///   `title` anywhere survive. Every `on*` handler, `style`, `class`,
 ///   `id` and any other attribute is stripped.
@@ -137,14 +138,71 @@ pub fn sanitize_html(input: &str) -> String {
     out
 }
 
+/// Escape a text node. A well-formed character reference (`&name;`,
+/// `&#123;`, `&#x1F;`) is copied verbatim so the browser decodes it once,
+/// exactly as it would in the approved page; escaping its `&` would turn
+/// `&amp;` into `&amp;amp;` and show readers a literal "&amp;". Any other
+/// `&` is escaped. In a text node a character reference only ever yields
+/// text, so this cannot open a tag. (Attribute values keep full escaping:
+/// there an encoded `&#58;` could hide a URL scheme from `safe_url`.)
 fn escape_text_into(s: &str, out: &mut String) {
-    for c in s.chars() {
+    let mut rest = s;
+    while let Some(c) = rest.chars().next() {
         match c {
-            '&' => out.push_str("&amp;"),
+            '&' => {
+                let len = char_ref_len(rest);
+                if len > 0 {
+                    out.push_str(&rest[..len]);
+                    rest = &rest[len..];
+                    continue;
+                }
+                out.push_str("&amp;");
+            }
             '<' => out.push_str("&lt;"),
             '>' => out.push_str("&gt;"),
             _ => out.push(c),
         }
+        rest = &rest[c.len_utf8()..];
+    }
+}
+
+/// Byte length of the well-formed character reference at the start of
+/// `s` (which begins with `&`), or 0 if there is none. Accepts
+/// `&[A-Za-z][A-Za-z0-9]{0,31};`, `&#[0-9]{1,8};` and
+/// `&#[xX][0-9A-Fa-f]{1,8};`. Only the shape is checked: an unknown name
+/// renders as literal text in the browser either way.
+fn char_ref_len(s: &str) -> usize {
+    let b = s.as_bytes();
+    debug_assert_eq!(b.first(), Some(&b'&'));
+    #[derive(Clone, Copy)]
+    enum Form {
+        Hex,
+        Dec,
+        Named,
+    }
+    let (start, form) = match (b.get(1), b.get(2)) {
+        (Some(b'#'), Some(b'x' | b'X')) => (3, Form::Hex),
+        (Some(b'#'), _) => (2, Form::Dec),
+        (Some(c), _) if c.is_ascii_alphabetic() => (1, Form::Named),
+        _ => return 0,
+    };
+    let max = match form {
+        Form::Hex | Form::Dec => 8,
+        Form::Named => 32,
+    };
+    let ok = |c: u8| match form {
+        Form::Hex => c.is_ascii_hexdigit(),
+        Form::Dec => c.is_ascii_digit(),
+        Form::Named => c.is_ascii_alphanumeric(),
+    };
+    let mut k = start;
+    while k < b.len() && k - start < max && ok(b[k]) {
+        k += 1;
+    }
+    if k > start && b.get(k) == Some(&b';') {
+        k + 1
+    } else {
+        0
     }
 }
 
@@ -313,6 +371,34 @@ mod tests {
         assert_eq!(sanitize_html("<section>内容</section>"), "内容");
         // Unclosed tag degrades to escaped text, never a live tag.
         assert!(!sanitize_html("<p 未闭合").contains("<p "));
+    }
+
+    #[test]
+    fn character_references_in_text_are_not_double_escaped() {
+        assert_eq!(
+            sanitize_html("<p>R&amp;D &lt;5% &nbsp;&mdash;&copy; &#20013;&#x4E2D;&#X4e2d; &nosuch;</p>"),
+            "<p>R&amp;D &lt;5% &nbsp;&mdash;&copy; &#20013;&#x4E2D;&#X4e2d; &nosuch;</p>"
+        );
+        // A bare or malformed '&' is still escaped.
+        assert_eq!(
+            sanitize_html("<p>R&D & co &amp &#; &#x; &#xZZ; &1a; &;</p>"),
+            "<p>R&amp;D &amp; co &amp;amp &amp;#; &amp;#x; &amp;#xZZ; &amp;1a; &amp;;</p>"
+        );
+        // An encoded tag stays text: the reference is kept, never decoded
+        // into markup.
+        assert_eq!(sanitize_html("<p>&lt;script&gt;x&lt;/script&gt;</p>"), "<p>&lt;script&gt;x&lt;/script&gt;</p>");
+        // Attribute values keep full escaping (an encoded scheme must
+        // not reach the browser decoded).
+        assert_eq!(
+            sanitize_html("<a href=\"javascript&#58;alert(1)\">x</a>"),
+            "<a href=\"javascript&amp;#58;alert(1)\">x</a>"
+        );
+        // The retention extractor reads the same text on both sides.
+        let raw = "<p>a &amp; b&nbsp;&mdash; <mark>c</mark></p>";
+        assert_eq!(
+            crate::text_extract::extract_flat_text(raw.as_bytes()),
+            crate::text_extract::extract_flat_text(sanitize_html(raw).as_bytes())
+        );
     }
 
     #[test]
