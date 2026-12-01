@@ -827,19 +827,12 @@ impl<'a> Agent<'a> {
                     ));
                 }
                 // A `load_skill` result starts with a machine-readable marker
-                // (`SKILL_LOADED\t<name>\t<tool,tool>`); adopt its allowlist
-                // for the rest of this turn (union with any earlier one).
+                // line (`SKILL_LOADED\t<name>\t<tool,tool>`); adopt its
+                // allowlist for the rest of this turn (union with any earlier
+                // one). Only that first line is parsed: the skill body after
+                // it is never a tool list, and an empty list restricts nothing.
                 if call.name == "load_skill" {
-                    if let Some(rest) = content.strip_prefix("SKILL_LOADED\t") {
-                        let mut parts = rest.split('\t');
-                        let name = parts.next().unwrap_or("");
-                        let tools: Vec<String> = parts
-                            .next()
-                            .unwrap_or("")
-                            .split(',')
-                            .filter(|s| !s.is_empty())
-                            .map(|s| s.to_string())
-                            .collect();
+                    if let Some((name, tools)) = hatch_tools::builtin::skills::parse_skill_loaded(&content) {
                         if !tools.is_empty() {
                             let entry = skill_allowlist.get_or_insert_with(Vec::new);
                             for t in &tools {
