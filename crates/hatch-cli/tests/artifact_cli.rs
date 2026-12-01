@@ -123,6 +123,28 @@ fn artifact_quota_refusal_over_cli() {
 }
 
 #[test]
+fn artifact_build_keeps_full_page_body_after_sanitizing_head() {
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let body = r##"<h1>调研简报</h1><p><a href="#summary">摘要</a></p><h2>结论</h2>"##;
+    let page = format!(
+        r#"<!doctype html><html lang="zh"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><link rel="stylesheet" href="theme.css"><title>调研简报</title><style>body {{ color: black; }}</style></head><body>{body}</body></html>"#
+    );
+    std::fs::write(workspace.path().join("survey.html"), page).unwrap();
+
+    let output = stdout(&run(
+        home.path(),
+        &[
+            "artifact", "build", "调研简报", "--kind", "html", "--workspace",
+            workspace.path().to_str().unwrap(), "--from", "survey.html",
+        ],
+    ));
+    let id = take_id(&output, "art_");
+    let version = home.path().join("artifacts").join(id).join("v1/content.html");
+    assert_eq!(std::fs::read_to_string(version).unwrap(), body);
+}
+
+#[test]
 fn ask_truncation_exits_nonzero_without_dispatching_partial_batch() {
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;

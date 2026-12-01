@@ -7,10 +7,12 @@
 // HTML sanitiser
 // ---------------------------------------------------------------------------
 
-/// Tags whose whole element — including its content — is dropped.
+/// Non-void tags whose whole element, including its content, is dropped.
+/// Disallowed void tags (e.g. meta and link) are removed by the allowlist
+/// without skipping past the tag.
 const DROP_CONTENT_TAGS: &[&str] = &[
-    "script", "style", "iframe", "object", "embed", "form", "noscript", "template", "textarea", "select", "button", "input",
-    "meta", "link", "base", "frame", "frameset", "title", "svg", "math", "video", "audio", "canvas",
+    "script", "style", "iframe", "object", "form", "noscript", "template", "textarea", "select", "button",
+    "frameset", "title", "svg", "math", "video", "audio", "canvas",
 ];
 
 /// Tags kept (content kept for tags not in either list, tag itself dropped).
@@ -24,7 +26,7 @@ const ALLOWED_TAGS: &[&str] = &[
 /// Rules:
 /// * Only the tags in `ALLOWED_TAGS` survive; anything else loses its
 ///   tag (content kept) except `DROP_CONTENT_TAGS`, whose content is
-///   dropped too (`script`, `style`, `iframe`, `object`, `embed`,
+///   dropped too (`script`, `style`, `iframe`, `object`,
 ///   `form`, `svg`, `video`, `audio`, …).
 /// * Comments, `<!…>` declarations and `<?…?>` processing instructions
 ///   are dropped. Text nodes are HTML-escaped, so a stray `<` can never
@@ -317,5 +319,21 @@ mod tests {
         assert_eq!(sanitize_html("<section>内容</section>"), "内容");
         // Unclosed tag degrades to escaped text, never a live tag.
         assert!(!sanitize_html("<p 未闭合").contains("<p "));
+    }
+
+    #[test]
+    fn disallowed_void_tags_leave_following_content_intact() {
+        for tag in [
+            r#"<meta charset="UTF-8">"#,
+            r#"<META name="viewport" content="width=device-width" />"#,
+            r#"<link rel="stylesheet" href="theme.css">"#,
+            r#"<base href="/docs/">"#,
+            r#"<frame src="frame.html">"#,
+            r#"<embed src="media.html">"#,
+            r#"<input value="draft">"#,
+        ] {
+            let html = format!("{tag}<p>正文</p>");
+            assert_eq!(sanitize_html(&html), "<p>正文</p>", "{tag}");
+        }
     }
 }
