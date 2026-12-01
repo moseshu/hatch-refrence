@@ -30,7 +30,7 @@ use hatch_core::{ids, Error, Result};
 use hatch_llm::ToolSpec;
 use hatch_policy::{ActionClass, DataLabel, NewApproval};
 use hatch_tools::tool::{arg_opt_str, arg_str, PlannedAction, Registry, Tool, ToolContext, ToolOutput};
-use hatch_tools::Workspace;
+use hatch_tools::{checkpoint::MAX_SNAPSHOT_BYTES, Workspace};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -120,10 +120,10 @@ pub struct CreateArtifact {
 }
 
 pub fn read_workspace_text(ws: &Workspace, path: &str) -> Result<String> {
-    let bytes = ws.read_bytes(path, 1024 * 1024)?
+    let bytes = ws.read_bytes(path, MAX_SNAPSHOT_BYTES)?
         .ok_or_else(|| Error::NotFound(format!("工作区内没有文件 {path}")))?;
-    if bytes.len() > 1024 * 1024 {
-        return Err(Error::Invalid(format!("{path} 超过 1 MiB")));
+    if bytes.len() as u64 > MAX_SNAPSHOT_BYTES {
+        return Err(Error::Invalid(format!("{path} 超过 {} MiB", MAX_SNAPSHOT_BYTES / (1024 * 1024))));
     }
     if bytes.iter().take(8192).any(|&byte| byte == 0) {
         return Err(Error::Invalid(format!("{path} 是二进制文件，不能作为 artifact 内容")));

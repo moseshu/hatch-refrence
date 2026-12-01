@@ -6,7 +6,7 @@ pub mod browser;
 pub mod calendar;
 pub mod fs_read;
 pub mod fs_write;
-mod html_draft;
+mod text_draft;
 pub mod mail;
 pub mod memory;
 pub mod schedule;
@@ -60,8 +60,10 @@ pub fn add_general_tools(mut reg: Registry, opts: &GeneralTools) -> Registry {
             .with(Arc::new(fs_read::FsGrep { ws: ws.clone() }))
             .with(Arc::new(fs_write::FsWrite { ws: ws.clone() }))
             .with(Arc::new(fs_write::FsEdit { ws: ws.clone() }))
-            .with(Arc::new(html_draft::StageHtml { ws: ws.clone() }))
-            .with(Arc::new(html_draft::PublishHtml { ws: ws.clone() }))
+            .with(Arc::new(text_draft::StageText { ws: ws.clone(), legacy_html: false }))
+            .with(Arc::new(text_draft::PublishText { ws: ws.clone(), legacy_html: false }))
+            .with(Arc::new(text_draft::StageText { ws: ws.clone(), legacy_html: true }))
+            .with(Arc::new(text_draft::PublishText { ws: ws.clone(), legacy_html: true }))
             .with(Arc::new(shell::ShellRun { ws: ws.clone(), max_timeout_secs: opts.max_command_timeout_secs }));
     }
     if opts.web_fetch {

@@ -268,7 +268,11 @@ hatch approvals approve apr_xxx  # 批准后才标记已分享
 hatch artifact deliver art_xxx   # 打印含文件路径的交付消息
 ```
 
-长 HTML 可以让 `hatch ask --workspace <目录> --max-calls 20 --max-tokens 65536` 使用 `fs_stage_html` 分段保存到会话，再由 `fs_publish_html` 核对段号、HTML 文档外壳和指定标记，提交一次成品写入审批。批准后会回读并核对落盘内容。继续同一会话时，可让 `create_artifact` 从工作区成品路径导入，或手动执行 `hatch artifact build --kind html --workspace <目录> --from out/survey.html "调研简报"`。原生 HTML artifact 会清洗样式和外链，工作区文件保留原始页面。
+生成长篇 Markdown、TXT、代码或 HTML 时，`fs_stage_text` 把 UTF-8 文本按段保存在会话里，每段最多 16 KiB，每文件最多 2 MiB。使用同一会话、工作区、目标路径和草稿编号即可续写。只传路径和草稿编号可以查询进度，再加段号可回读该段。集齐后，`fs_publish_text` 按序拼接，核对指定标记，并提交一次成品写入审批。批准后会回读核对文件内容。
+
+单次模型输出默认上限为 4,096 tokens。分段时建议每次生成约 1,000 tokens 的正文，为推理和工具参数留出余量。
+
+成品可以通过路径注册为 artifact。Markdown 和 TXT 选择 `document`，HTML 选择 `html`。例如 `hatch artifact build --kind html --workspace <目录> --from out/survey.html "调研简报"`。原生 HTML artifact 会清洗样式和外链，工作区文件保留原始页面。
 
 **配额**（整个 home 共用，单用户 v1）：默认 200 个 artifact、总计 100 MiB、单个文件 5 MiB；`[artifacts]` 配置或 `HATCH_ARTIFACT_MAX_*` 环境变量覆盖。构建前先算配额，超了明确拒绝（API 返回 403 `quota_exceeded`），不写半截文件。
 

@@ -56,6 +56,8 @@ pub const HOT_TOOLS: &[&str] = &[
     "fs_grep",
     "fs_write",
     "fs_edit",
+    "fs_stage_text",
+    "fs_publish_text",
     "web_fetch",
     "web_search",
     "browser_open",

@@ -50,6 +50,7 @@ pub const TABLES: &[&str] = &[
 ];
 
 pub const SCHEMA: &str = r#"
+-- Retain the existing table name so older staged HTML and approvals can resume.
 CREATE TABLE IF NOT EXISTS html_draft_parts (
     draft_key TEXT NOT NULL,
     part INTEGER NOT NULL,
