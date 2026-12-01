@@ -783,6 +783,7 @@ CREATE TABLE IF NOT EXISTS intent_verdicts (
     counterfactual TEXT NOT NULL DEFAULT '',
     failure_kind   TEXT NOT NULL DEFAULT '',
     context_missing INTEGER NOT NULL DEFAULT 0,
+    attempts_json  TEXT NOT NULL DEFAULT '[]',
     created_at     TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS intent_verdicts_turn ON intent_verdicts(turn_id, action_digest);

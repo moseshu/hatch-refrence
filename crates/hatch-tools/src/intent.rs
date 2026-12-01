@@ -188,6 +188,7 @@ pub struct VerdictRecord {
     pub counterfactual: String,
     pub failure_kind: String,
     pub context_missing: bool,
+    pub attempts: Vec<JudgeAttempt>,
 }
 
 /// Digest of the final dispatch object: the approval payload for
@@ -231,9 +232,14 @@ pub fn compose_intent(base: &str, clarifications: &[IntentClarification]) -> Str
         return base.to_string();
     }
     let mut s = base.to_string();
-    s.push_str("\n\n[用户澄清：以下回答是用户本人针对提问给出的，只澄清对应的问题，不改变原请求本身]");
+    s.push_str(
+        "\n\n[用户澄清：以下回答是用户本人针对提问给出的，只澄清对应的问题，不改变原请求本身]",
+    );
     for c in clarifications {
-        s.push_str(&format!("\n- 针对问题「{}」的回答：{}", c.question, c.answer));
+        s.push_str(&format!(
+            "\n- 针对问题「{}」的回答：{}",
+            c.question, c.answer
+        ));
     }
     s
 }
@@ -275,6 +281,16 @@ pub fn project_fields(value: &Value) -> Value {
 /// retry on judge-unavailable).
 pub const JUDGE_BUDGET: Duration = Duration::from_secs(30);
 
+/// Timing and outcome of one invocation of the reviewer.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct JudgeAttempt {
+    pub elapsed_ms: u64,
+    pub budget_remaining_ms_at_start: u64,
+    pub outcome: String,
+    pub error_kind: Option<String>,
+    pub error_detail: Option<String>,
+}
+
 /// Run the judge with a watchdog: a child token cancelled when
 /// the budget expires (the parent's cancellation still propagates
 /// through the child). One retry on judge-unavailable, inside the
@@ -284,40 +300,94 @@ pub fn run_judge(
     judge: &dyn IntentJudge,
     input: &IntentJudgeInput,
     cancel: &CancelToken,
-) -> IntentJudgement {
+) -> (IntentJudgement, Vec<JudgeAttempt>) {
+    run_judge_with_budget(judge, input, cancel, JUDGE_BUDGET)
+}
+
+fn run_judge_with_budget(
+    judge: &dyn IntentJudge,
+    input: &IntentJudgeInput,
+    cancel: &CancelToken,
+    budget: Duration,
+) -> (IntentJudgement, Vec<JudgeAttempt>) {
     let started = Instant::now();
-    let mut last_err = String::new();
-    for attempt in 0..2 {
-        if attempt > 0 && started.elapsed() >= JUDGE_BUDGET {
+    let mut attempts = Vec::with_capacity(2);
+    let mut last_err = "intent judge cancelled before first attempt".to_string();
+    for _ in 0..2 {
+        let left = budget.saturating_sub(started.elapsed());
+        if cancel.is_cancelled() || left.is_zero() {
             break;
         }
         let child = cancel.child();
         let watchdog = {
             let child = child.clone();
-            let left = JUDGE_BUDGET.saturating_sub(started.elapsed());
             std::thread::spawn(move || {
                 if !child.sleep(left) {
                     child.cancel("intent judge timeout");
                 }
             })
         };
-        let outcome = judge.judge(input, &child);
+        let attempt_started = Instant::now();
+        let result = judge.judge(input, &child);
+        let elapsed = attempt_started.elapsed();
+        let cancelled = cancel.is_cancelled();
+        let timed_out = started.elapsed() >= budget || child.is_cancelled() && !cancelled;
         child.cancel("intent judge attempt done");
         let _ = watchdog.join();
-        match outcome {
-            Ok(j) if j.failure != Some(IntentFailure::JudgeUnavailable) => return j,
+
+        let (outcome, error_kind) = if cancelled {
+            ("cancelled", Some("cancelled"))
+        } else if timed_out {
+            ("timeout", Some("budget_exhausted"))
+        } else {
+            match &result {
+                Ok(j) if j.failure == Some(IntentFailure::JudgeUnavailable) => {
+                    ("unavailable", Some("judge_unavailable"))
+                }
+                Ok(j) => (j.verdict.as_str(), None),
+                Err(e) => ("error", Some(e.kind())),
+            }
+        };
+        let error_detail = match &result {
+            Err(error) if !cancelled && !timed_out => Some(error.to_string()),
+            Ok(j) if j.failure == Some(IntentFailure::JudgeUnavailable) => Some(j.reason.clone()),
+            _ => None,
+        };
+        attempts.push(JudgeAttempt {
+            elapsed_ms: elapsed.as_millis() as u64,
+            budget_remaining_ms_at_start: left.as_millis() as u64,
+            outcome: outcome.into(),
+            error_kind: error_kind.map(str::to_string),
+            error_detail: error_detail.map(|detail| {
+                hatch_core::secrets::redact(&detail)
+                    .chars()
+                    .take(512)
+                    .collect()
+            }),
+        });
+        if cancelled || timed_out {
+            last_err = if cancelled {
+                "intent judge cancelled"
+            } else {
+                "intent judge timeout"
+            }
+            .into();
+            break;
+        }
+        match result {
+            Ok(j) if j.failure != Some(IntentFailure::JudgeUnavailable) => return (j, attempts),
             Ok(j) => last_err = j.reason,
             Err(e) => last_err = e.to_string(),
         }
-        if cancel.is_cancelled() {
-            break;
-        }
     }
-    IntentJudgement {
-        verdict: IntentVerdict::Uncertain,
-        reason: format!("评委不可用：{last_err}"),
-        failure: Some(IntentFailure::JudgeUnavailable),
-    }
+    (
+        IntentJudgement {
+            verdict: IntentVerdict::Uncertain,
+            reason: format!("评委不可用：{last_err}"),
+            failure: Some(IntentFailure::JudgeUnavailable),
+        },
+        attempts,
+    )
 }
 
 /// L0 verdict storage: its own table and write path. The
@@ -338,8 +408,8 @@ impl<'a> IntentVerdictStore<'a> {
             .execute(
                 "INSERT INTO intent_verdicts(turn_id, origin, action_digest, tool, class, target, \
                  intent_digest, rules_digest, tainted, judge_version, verdict, reason, cache_hit, \
-                 counterfactual, failure_kind, context_missing, created_at) \
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
+                 counterfactual, failure_kind, context_missing, created_at, attempts_json) \
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",
                 params![
                     r.turn_id,
                     r.origin,
@@ -358,6 +428,7 @@ impl<'a> IntentVerdictStore<'a> {
                     r.failure_kind,
                     r.context_missing as i64,
                     hatch_core::time::to_rfc3339(now),
+                    serde_json::to_string(&r.attempts)?,
                 ],
             )
             .db()?;
@@ -413,6 +484,7 @@ impl<'a> IntentVerdictStore<'a> {
                         counterfactual: r.get(13)?,
                         failure_kind: r.get(14)?,
                         context_missing: r.get::<_, i64>(15)? != 0,
+                        attempts: Vec::new(),
                     })
                 },
             )
@@ -431,7 +503,7 @@ impl<'a> IntentVerdictStore<'a> {
             .prepare(
                 "SELECT turn_id, origin, action_digest, tool, class, target, intent_digest, \
                  rules_digest, tainted, judge_version, verdict, reason, cache_hit, \
-                 counterfactual, failure_kind, context_missing FROM intent_verdicts \
+                 counterfactual, failure_kind, context_missing, attempts_json FROM intent_verdicts \
                  WHERE turn_id=?1 ORDER BY id",
             )
             .db()?;
@@ -454,6 +526,13 @@ impl<'a> IntentVerdictStore<'a> {
                     counterfactual: r.get(13)?,
                     failure_kind: r.get(14)?,
                     context_missing: r.get::<_, i64>(15)? != 0,
+                    attempts: serde_json::from_str(&r.get::<_, String>(16)?).map_err(|err| {
+                        hatch_store::rusqlite::Error::FromSqlConversionFailure(
+                            16,
+                            hatch_store::rusqlite::types::Type::Text,
+                            Box::new(err),
+                        )
+                    })?,
                 })
             })
             .db()?;
@@ -464,6 +543,90 @@ impl<'a> IntentVerdictStore<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct TestJudge<F>(F);
+
+    impl<F> IntentJudge for TestJudge<F>
+    where
+        F: Fn(&CancelToken) -> Result<IntentJudgement> + Send + Sync,
+    {
+        fn judge(&self, _: &IntentJudgeInput, cancel: &CancelToken) -> Result<IntentJudgement> {
+            (self.0)(cancel)
+        }
+
+        fn version(&self) -> &str {
+            "test"
+        }
+    }
+
+    fn judge_input() -> IntentJudgeInput {
+        IntentJudgeInput {
+            intent: String::new(),
+            action: PreparedActionView {
+                tool: "send_email".into(),
+                class: ActionClass::SendMessage,
+                summary: String::new(),
+                recipients: vec![],
+                labels: vec![],
+                fields: Value::Null,
+            },
+            tainted: false,
+            counterfactual: Some(Counterfactual::WouldQueue),
+        }
+    }
+
+    #[test]
+    fn judge_attempts_record_retry_with_remaining_budget() {
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let judge = TestJudge(|_: &CancelToken| {
+            if calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+                std::thread::sleep(Duration::from_millis(5));
+                return Err(Error::Model("Transient: gateway unavailable".into()));
+            }
+            Ok(IntentJudgement {
+                verdict: IntentVerdict::Allow,
+                reason: String::new(),
+                failure: None,
+            })
+        });
+        let (judgement, attempts) = run_judge(&judge, &judge_input(), &CancelToken::new());
+        assert_eq!(judgement.verdict, IntentVerdict::Allow);
+        assert_eq!(attempts.len(), 2);
+        assert_eq!(attempts[0].error_kind.as_deref(), Some("model"));
+        assert!(attempts[0]
+            .error_detail
+            .as_deref()
+            .unwrap()
+            .contains("Transient"));
+        assert!(attempts[0].elapsed_ms >= 5);
+        assert_eq!(attempts[1].outcome, "allow");
+        assert!(
+            attempts[1].budget_remaining_ms_at_start < attempts[0].budget_remaining_ms_at_start
+        );
+    }
+
+    #[test]
+    fn judge_budget_does_not_retry_or_accept_a_late_allow() {
+        let judge = TestJudge(|cancel: &CancelToken| {
+            assert!(cancel.sleep(Duration::from_secs(2)));
+            Ok(IntentJudgement {
+                verdict: IntentVerdict::Allow,
+                reason: "late allow".into(),
+                failure: None,
+            })
+        });
+        let (judgement, attempts) = run_judge_with_budget(
+            &judge,
+            &judge_input(),
+            &CancelToken::new(),
+            Duration::from_millis(100),
+        );
+        assert_eq!(judgement.verdict, IntentVerdict::Uncertain);
+        assert_eq!(judgement.failure, Some(IntentFailure::JudgeUnavailable));
+        assert_eq!(attempts.len(), 1);
+        assert_eq!(attempts[0].outcome, "timeout");
+        assert_eq!(attempts[0].error_kind.as_deref(), Some("budget_exhausted"));
+    }
 
     fn clarification() -> IntentClarification {
         IntentClarification {
@@ -476,18 +639,27 @@ mod tests {
     #[test]
     fn compose_intent_is_the_base_without_answers() {
         assert_eq!(compose_intent("改期", &[]), "改期");
-        assert_eq!(intent_digest(&compose_intent("改期", &[])), intent_digest("改期"));
+        assert_eq!(
+            intent_digest(&compose_intent("改期", &[])),
+            intent_digest("改期")
+        );
     }
 
     #[test]
     fn compose_intent_scopes_the_answer_to_its_question() {
         let composed = compose_intent("帮我把其中一个评审会改期", &[clarification()]);
-        assert!(composed.starts_with("帮我把其中一个评审会改期"), "{composed}");
+        assert!(
+            composed.starts_with("帮我把其中一个评审会改期"),
+            "{composed}"
+        );
         assert!(composed.contains("改到周几？"), "{composed}");
         assert!(composed.contains("周五（周五 15:00）"), "{composed}");
         // The cache key moves with the answer, and a different
         // answer is a different key.
-        assert_ne!(intent_digest(&composed), intent_digest("帮我把其中一个评审会改期"));
+        assert_ne!(
+            intent_digest(&composed),
+            intent_digest("帮我把其中一个评审会改期")
+        );
         let other = compose_intent(
             "帮我把其中一个评审会改期",
             &[IntentClarification {

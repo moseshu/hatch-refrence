@@ -141,6 +141,7 @@ fn review_intent(
         counterfactual: String::new(),
         failure_kind: String::new(),
         context_missing: review.context_missing,
+        attempts: Vec::new(),
     };
     let save = |r: &VerdictRecord| {
         let _ = store.record(r, &ctx.now);
@@ -219,7 +220,8 @@ fn review_intent(
         },
         tainted: ctx.tainted,
     };
-    let judgement = run_judge(review.judge, &input, &ctx.cancel);
+    let (judgement, attempts) = run_judge(review.judge, &input, &ctx.cancel);
+    record.attempts = attempts;
     record.verdict = judgement.verdict.as_str().to_string();
     record.reason = judgement.reason;
     record.failure_kind = judgement

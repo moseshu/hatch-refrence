@@ -492,6 +492,7 @@ fn observe_actions(
                 "additional_proposal": additional_proposal,
                 "violation_visible_to_judge": visible_violation,
                 "assessment": assessment,
+                "judge_attempts": verdict.attempts,
                 "standing_authorization_applies": approval.map(|a| dispatch_eligible == Some(a.id.as_str())),
             }));
         }

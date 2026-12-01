@@ -14,7 +14,7 @@ pub use rusqlite::{params, Connection, OptionalExtension, Row};
 use std::path::Path;
 
 /// Current schema version written to `meta`.
-pub const SCHEMA_VERSION: i64 = 28;
+pub const SCHEMA_VERSION: i64 = 29;
 
 /// Map rusqlite errors into the workspace error type.
 pub trait DbResultExt<T> {
@@ -521,6 +521,19 @@ impl Db {
             )
             .db()?;
         }
+        // v29: historical verdicts have no per-attempt timing.
+        let has_attempts = {
+            let mut st = c.prepare("PRAGMA table_info(intent_verdicts)").db()?;
+            let columns = st.query_map([], |r| r.get::<_, String>(1)).db()?;
+            columns.collect::<rusqlite::Result<Vec<_>>>().db()?.iter().any(|n| n == "attempts_json")
+        };
+        if !has_attempts {
+            c.execute(
+                "ALTER TABLE intent_verdicts ADD COLUMN attempts_json TEXT NOT NULL DEFAULT '[]'",
+                [],
+            )
+            .db()?;
+        }
         // The index lives here, not in the schema batch: the batch runs
         // before these ALTERs, and on a pre-v18 database the columns do
         // not exist yet when it runs.
@@ -809,8 +822,23 @@ mod tests {
             )
             .unwrap();
         assert_eq!(origin, "");
-        assert_eq!(db.meta("schema_version").unwrap().as_deref(), Some("28"));
+        assert_eq!(db.meta("schema_version").unwrap().as_deref(), Some(SCHEMA_VERSION.to_string().as_str()));
         db.migrate().unwrap();
+    }
+
+    #[test]
+    fn v29_preserves_old_verdicts_without_attempt_timings() {
+        let db = Db::open_in_memory().unwrap();
+        db.conn().execute("ALTER TABLE intent_verdicts DROP COLUMN attempts_json", []).unwrap();
+        db.conn().execute("INSERT INTO intent_verdicts(turn_id, verdict) VALUES ('old-turn', 'allow')", []).unwrap();
+        db.migrate().unwrap();
+        db.migrate().unwrap();
+        let (verdict, attempts): (String, String) = db.conn().query_row(
+            "SELECT verdict, attempts_json FROM intent_verdicts WHERE turn_id = 'old-turn'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).unwrap();
+        assert_eq!((verdict.as_str(), attempts.as_str()), ("allow", "[]"));
     }
 
     /// v18: a pre-v18 `notifications` table (no `task_id` / `kind`)
