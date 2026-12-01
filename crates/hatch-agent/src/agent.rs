@@ -463,8 +463,11 @@ impl<'a> Agent<'a> {
                     if !retried_truncation && !tools_off && remaining > 1 && self.router.remaining_calls() != Some(0) {
                         retried_truncation = true;
                         let mut note = String::from("(System note: The previous response was truncated and none of its tool calls ran. Keep earlier successful work. Retry with one small tool call.");
-                        if req.tools.iter().any(|tool| tool.name == "fs_stage_html") {
-                            note.push_str(" For a long HTML file use fs_stage_html one part at a time, then fs_publish_html after all parts are saved.");
+                        if req.tools.iter().any(|tool| tool.name == "fs_stage_text")
+                            && !bridge_call::allowlist_blocks(&skill_allowlist, "fs_stage_text")
+                            && !bridge_call::allowlist_blocks(&skill_allowlist, "fs_publish_text")
+                        {
+                            note.push_str(" For a long text file, use fs_stage_text to save one part at a time. For an existing draft, check its progress first with the same path and draft id. Use fs_publish_text once all parts are saved.");
                         }
                         note.push(')');
                         sessions.append(

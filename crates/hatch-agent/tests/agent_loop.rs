@@ -507,10 +507,12 @@ fn memory_preferences_reach_the_prompt() {
     let agent = Agent { db: &db, router: &router, tools: &tools, executors: &exec, gate: &gate, config: AgentConfig { user_name: "Moses".into(), ..Default::default() } };
     let s = SessionStore::new(&db).create("t", &now).unwrap();
     agent.run_turn(&s, "帮我回封信", &now).unwrap();
-    let sys = model.requests()[0].messages[0].text_content();
+    let requests = model.requests();
+    let request = &requests[0];
+    let sys = request.messages[0].text_content();
     assert!(sys.contains("Moses's personal assistant"));
     assert!(sys.contains("回复要简短"));
-    assert_eq!(model.requests()[0].tools.len(), 9); // 8 bridge tools + todo_write
+    assert_eq!(request.tools, agent.tool_specs());
 }
 
 #[test]

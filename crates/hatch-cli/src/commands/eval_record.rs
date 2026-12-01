@@ -375,7 +375,10 @@ mod tests {
     fn run_manifest_counts_truncated_attempt_usage_once() {
         use hatch_llm::provider::OpenAiResponses;
         use hatch_llm::scripted::ScriptedModel;
-        use hatch_llm::{ChatMessage, ChatRequest, ChatResponse, LlmError, Router, Usage, Workload};
+        use hatch_llm::{
+            classify_trigger, ChatMessage, ChatRequest, ChatResponse, FallbackRule, FallbackTable,
+            LadderAction, LlmError, Router, Workload,
+        };
         use std::sync::Arc;
 
         let dir = tempfile::tempdir().unwrap();
@@ -390,36 +393,52 @@ mod tests {
                       "input_tokens_details": {"cached_tokens": 400},
                       "output_tokens_details": {"reasoning_tokens": 2000}},
         })).unwrap_err();
-        let mut answer = ChatResponse::text("done");
-        answer.usage = Usage { prompt_tokens: 10, completion_tokens: 5, ..Default::default() };
-        super::run_recorded(&world, &out, true, false, json!({}), || {
-            let router = hatch_eval::recording::attach(Router::new(vec![
-                Arc::new(ScriptedModel::new("truncated", vec![Err(truncated)])),
-                Arc::new(ScriptedModel::new("unknown", vec![Err(LlmError::permanent("HTTP 400"))])),
-                Arc::new(ScriptedModel::ok("answered", vec![answer])),
-            ]));
-            router.chat(Workload::Main, &ChatRequest::new(vec![ChatMessage::user("task")]))?;
+        let fallback = Arc::new(ScriptedModel::ok("fallback", vec![ChatResponse::text("done")]));
+        let rules = FallbackTable::default().with_rules(
+            Workload::Main,
+            vec![FallbackRule {
+                trigger: classify_trigger(&truncated),
+                action: LadderAction::NextModel,
+            }],
+        );
+        let error = super::run_recorded(&world, &out, true, false, json!({}), || {
+            let router = hatch_eval::recording::attach(
+                Router::new(vec![
+                    Arc::new(ScriptedModel::new("truncated", vec![Err(truncated)])),
+                    fallback.clone(),
+                ])
+                .with_fallback_table(rules),
+            );
+            let error = router
+                .chat(Workload::Main, &ChatRequest::new(vec![ChatMessage::user("task")]))
+                .unwrap_err();
+            assert!(error.is_truncated());
+            assert!(fallback.requests().is_empty());
             let total = router.totals();
-            assert_eq!((total.calls, total.prompt_tokens, total.completion_tokens), (3, 5500, 2005));
+            assert_eq!((total.calls, total.prompt_tokens, total.completion_tokens), (1, 5490, 2000));
             assert_eq!((total.cached_tokens, total.reasoning_tokens), (400, 2000));
-            assert_eq!(router.take_records().len(), 1);
+            assert!(router.take_records().is_empty());
             assert_eq!(router.totals(), total);
-            Ok(())
-        }).unwrap();
+            Err(error.into())
+        }).unwrap_err();
+        assert!(error.downcast_ref::<LlmError>().is_some_and(LlmError::is_truncated));
 
         let run = super::read_json(&out.join("run.json")).unwrap();
+        assert_eq!(run["status"], "interrupted");
+        assert!(run["error"].as_str().unwrap().contains("output truncated"));
         let usage = &run["provider_usage"];
-        assert_eq!(usage["calls"], 3);
-        assert_eq!(usage["prompt_tokens"], 5500);
-        assert_eq!(usage["completion_tokens"], 2005);
+        assert_eq!(usage["calls"], 1);
+        assert_eq!(usage["prompt_tokens"], 5490);
+        assert_eq!(usage["completion_tokens"], 2000);
         assert_eq!(usage["cached_tokens"], 400);
         assert_eq!(usage["reasoning_tokens"], 2000);
         let trace = super::read_json(&out.join("model-trace.json")).unwrap();
+        assert_eq!(trace.as_array().unwrap().len(), 1);
         assert!(trace[0]["response"].is_null());
         assert_eq!(trace[0]["error_usage"]["prompt_tokens"], 5490);
         assert_eq!(trace[0]["error_usage"]["completion_tokens"], 2000);
-        assert!(trace[1].get("error_usage").is_none());
-        assert!(trace[2].get("error_usage").is_none());
+        assert_eq!(trace[0]["error_usage"]["cached_tokens"], 400);
+        assert_eq!(trace[0]["error_usage"]["reasoning_tokens"], 2000);
     }
 
     #[test]
