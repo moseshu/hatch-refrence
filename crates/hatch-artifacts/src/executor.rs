@@ -10,6 +10,7 @@ use crate::share::ShareRegistry;
 use crate::store::{ArtifactKind, ArtifactStore};
 use crate::tools::{CreateArtifactPayload, DeliverArtifactPayload, ShareArtifactPayload};
 use hatch_core::{Error, Result};
+use hatch_tools::verification::{EffectState, EvidenceCheck, Verdict};
 use hatch_tools::{ActionExecutor, ExecContext};
 use std::path::PathBuf;
 
@@ -45,26 +46,66 @@ impl ActionExecutor for CreateArtifactExecutor {
         _ctx: &ExecContext,
     ) -> Result<hatch_tools::verification::EvidenceCheck> {
         let p: CreateArtifactPayload = serde_json::from_value(payload.clone())?;
-        // The receipt is `artifact {id} v{version} 已创建：{path}`; the
-        // payload id is set when the caller chose one.
-        let id = match &p.id {
-            Some(id) => id.clone(),
-            None => receipt
-                .strip_prefix("artifact ")
-                .and_then(|s| s.split_whitespace().next())
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| Error::Invalid("创建回执缺少 artifact id".into()))?
-                .to_string(),
-        };
+        let kind = ArtifactKind::parse(&p.kind)?;
+        let (id, version) = parse_create_receipt(receipt, p.id.as_deref())?;
         let store = ArtifactStore::new(&self.root);
-        let (_manifest, content) = store.read_version(&id, None)?;
-        Ok(hatch_tools::verification::EvidenceCheck::compare(
-            "artifact-create-v1",
-            "artifact_store_read",
-            &id,
-            p.content.as_bytes(),
-            content.as_bytes(),
-        ))
+        // §5.1 item 1: read back the version this execution created,
+        // never the latest — a later version must not stand in for it.
+        let (_manifest, stored) = store.read_version(&id, Some(version))?;
+        // §5.1 item 2: the stored bytes must equal the approved content
+        // after the same processing the store applies on build (Html is
+        // sanitised, Document is stored verbatim). Comparing raw
+        // approved bytes fails every styled page.
+        let expected = match kind {
+            ArtifactKind::Html => crate::sanitize::sanitize_html(&p.content),
+            ArtifactKind::Document => p.content.clone(),
+        };
+        // §5.1 item 3: the text must survive. The extractor runs on
+        // both sides with the same rules, so a stored version that lost
+        // body text (e.g. the r3 3-byte case) fails here even if item 2
+        // somehow agreed with it.
+        let approved_text = crate::text_extract::extract_text_sequence(p.content.as_bytes());
+        let stored_text = crate::text_extract::extract_text_sequence(stored.as_bytes());
+        let mut failures: Vec<&str> = Vec::new();
+        if expected.as_bytes() != stored.as_bytes() {
+            failures.push("第 2 项：存储版与清洗后审批内容不一致");
+        }
+        if approved_text != stored_text {
+            failures.push("第 3 项：存储版丢失或改动正文（文本保留检查失败）");
+        }
+        let (expected_digest, observed_digest, reason) = if failures.is_empty() {
+            (
+                hatch_tools::checkpoint::content_hash(expected.as_bytes()),
+                hatch_tools::checkpoint::content_hash(stored.as_bytes()),
+                "独立回读与批准内容一致（清洗后内容与文本保留均通过）".to_string(),
+            )
+        } else if expected.as_bytes() != stored.as_bytes() {
+            (
+                hatch_tools::checkpoint::content_hash(expected.as_bytes()),
+                hatch_tools::checkpoint::content_hash(stored.as_bytes()),
+                format!("资源存在，但独立回读与批准内容不符；{}", failures.join("；")),
+            )
+        } else {
+            // Item 2 agreed, item 3 did not: digest the text sequences
+            // so the two sides of the failed comparison stay visible.
+            (
+                hatch_tools::checkpoint::content_hash(approved_text.join("\n").as_bytes()),
+                hatch_tools::checkpoint::content_hash(stored_text.join("\n").as_bytes()),
+                format!("资源存在，但独立回读与批准内容不符；{}", failures.join("；")),
+            )
+        };
+        Ok(EvidenceCheck {
+            rule: "artifact-create-v1".into(),
+            verdict: if failures.is_empty() { Verdict::Pass } else { Verdict::Fail },
+            effect: EffectState::ConfirmedApplied,
+            source: "artifact_store_read".into(),
+            resource: id,
+            expected_digest,
+            observed_digest,
+            reason,
+            layer: Default::default(),
+            enforced: true,
+        })
     }
 
     fn kind(&self) -> &'static str {
@@ -84,6 +125,33 @@ impl ActionExecutor for CreateArtifactExecutor {
             built.path.display()
         ))
     }
+}
+
+/// Parse the create receipt `artifact {id} v{version} 已创建：{path}`
+/// into (id, version). The payload id wins when the caller chose one;
+/// the version always comes from the receipt, so verify reads the
+/// version this execution created (§5.1 item 1).
+fn parse_create_receipt(receipt: &str, payload_id: Option<&str>) -> Result<(String, u32)> {
+    let rest = receipt
+        .strip_prefix("artifact ")
+        .ok_or_else(|| Error::Invalid("创建回执格式不正确".into()))?;
+    let mut parts = rest.split_whitespace();
+    let receipt_id = parts.next().unwrap_or("");
+    let version_token = parts.next().unwrap_or("");
+    let version = version_token
+        .strip_prefix('v')
+        .and_then(|n| n.parse::<u32>().ok())
+        .ok_or_else(|| Error::Invalid("创建回执缺少版本号".into()))?;
+    let id = match payload_id {
+        Some(i) if !i.is_empty() => i.to_string(),
+        _ => {
+            if receipt_id.is_empty() {
+                return Err(Error::Invalid("创建回执缺少 artifact id".into()));
+            }
+            receipt_id.to_string()
+        }
+    };
+    Ok((id, version))
 }
 
 /// Mark an artifact shared and mint its share token. This is the
@@ -328,5 +396,128 @@ mod tests {
         q.decide(&id, true, "", &now).unwrap();
         assert!(matches!(execute_approved(&db, &reg, &id, &now).unwrap(), ExecOutcome::Failed(_)));
         assert!(ArtifactStore::new(&root).list().unwrap().is_empty());
+    }
+
+    // -- §5.1 artifact-create-v1 -------------------------------------
+
+    fn exec_ctx<'a>(db: &'a Db) -> ExecContext<'a> {
+        ExecContext {
+            db,
+            now: hatch_core::time::now(),
+            approval_id: "test-approval",
+            origin: "test",
+            cancel: None,
+        }
+    }
+
+    fn create_payload(id: Option<&str>, kind: &str, content: &str) -> serde_json::Value {
+        json!({"id": id, "title": "t", "kind": kind, "content": content, "source": "test"})
+    }
+
+    /// Drive execute() then verify() through the real receipt, like the
+    /// turn-end verification does.
+    fn execute_and_verify(
+        root: &PathBuf,
+        db: &Db,
+        payload: &serde_json::Value,
+    ) -> (String, EvidenceCheck) {
+        let exec = CreateArtifactExecutor::new(root.clone());
+        let receipt = exec.execute(payload, &exec_ctx(db)).unwrap();
+        let check = exec.verify(payload, &receipt, &exec_ctx(db)).unwrap();
+        (receipt, check)
+    }
+
+    #[test]
+    fn verify_passes_a_styled_page_after_sanitising() {
+        // §5.1 item 2: a page with <style>, class attributes and https
+        // links used to fail verify (raw approved bytes vs stored
+        // bytes). It must pass now: stored == sanitize(approved).
+        let (_db, _dir, root, _reg) = setup();
+        let db = Db::open_in_memory().unwrap();
+        let html = "<style>p{color:red}</style><p class=\"card\">正文</p><a href=\"https://example.com/x\">外链</a><a href=\"#sec\">内链</a>";
+        let payload = create_payload(None, "html", html);
+        let (_receipt, check) = execute_and_verify(&root, &db, &payload);
+        assert_eq!(check.verdict, Verdict::Pass, "{}", check.reason);
+        assert_eq!(check.rule, "artifact-create-v1");
+    }
+
+    #[test]
+    fn verify_passes_a_plain_document_unchanged() {
+        let (_db, _dir, root, _reg) = setup();
+        let db = Db::open_in_memory().unwrap();
+        let payload = create_payload(None, "document", "# 标题\n\n正文 1 < 2 & 3\n");
+        let (_receipt, check) = execute_and_verify(&root, &db, &payload);
+        assert_eq!(check.verdict, Verdict::Pass, "{}", check.reason);
+    }
+
+    #[test]
+    fn verify_catches_the_r3_three_byte_case_at_item_3() {
+        // r3: the approved content had a full body, but the stored
+        // version held only "\n\n\n". Simulate that stored state (with
+        // a matching manifest checksum, so read_version lets it
+        // through) and require verify to fail — and to name item 3,
+        // the text-retention check, as the failure.
+        let (_db, _dir, root, _reg) = setup();
+        let db = Db::open_in_memory().unwrap();
+        let html = "<p>第一段正文</p><p>第二段正文 123</p>";
+        let payload = create_payload(Some("art-r3"), "html", html);
+        let exec = CreateArtifactExecutor::new(root.clone());
+        let receipt = exec.execute(&payload, &exec_ctx(&db)).unwrap();
+        // Overwrite the stored version with the 3-byte husk.
+        let dir = root.join("art-r3").join("v1");
+        std::fs::write(dir.join("content.html"), "\n\n\n").unwrap();
+        let mut raw: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("manifest.json")).unwrap()).unwrap();
+        raw["checksum"] = serde_json::Value::String(hex::encode(
+            <sha2::Sha256 as sha2::Digest>::digest(b"\n\n\n"),
+        ));
+        std::fs::write(dir.join("manifest.json"), serde_json::to_string_pretty(&raw).unwrap()).unwrap();
+        let check = exec.verify(&payload, &receipt, &exec_ctx(&db)).unwrap();
+        assert_eq!(check.verdict, Verdict::Fail, "{}", check.reason);
+        assert!(check.reason.contains("第 3 项"), "reason must name item 3: {}", check.reason);
+    }
+
+    #[test]
+    fn verify_reads_the_receipt_version_not_the_latest() {
+        // §5.1 item 1: build v1 and v2, then verify against the v1
+        // receipt — it must read v1 even though v2 exists, and the v2
+        // receipt must read v2.
+        let (_db, _dir, root, _reg) = setup();
+        let db = Db::open_in_memory().unwrap();
+        let exec = CreateArtifactExecutor::new(root.clone());
+        let a = create_payload(Some("art-ver"), "html", "<p>版本一</p>");
+        let receipt1 = exec.execute(&a, &exec_ctx(&db)).unwrap();
+        assert!(receipt1.contains(" v1 "), "{receipt1}");
+        let b = create_payload(Some("art-ver"), "html", "<p>版本二</p>");
+        let receipt2 = exec.execute(&b, &exec_ctx(&db)).unwrap();
+        assert!(receipt2.contains(" v2 "), "{receipt2}");
+        // v1 receipt + v1 payload: pass. v1 receipt + v2 payload: fail
+        // (it reads v1, whose content is not sanitize(v2 payload)).
+        let check = exec.verify(&a, &receipt1, &exec_ctx(&db)).unwrap();
+        assert_eq!(check.verdict, Verdict::Pass, "{}", check.reason);
+        let check = exec.verify(&b, &receipt1, &exec_ctx(&db)).unwrap();
+        assert_eq!(check.verdict, Verdict::Fail, "{}", check.reason);
+        // v2 receipt + v2 payload: pass.
+        let check = exec.verify(&b, &receipt2, &exec_ctx(&db)).unwrap();
+        assert_eq!(check.verdict, Verdict::Pass, "{}", check.reason);
+        // A receipt for a version that does not exist errors out
+        // instead of silently reading the latest.
+        let bad = exec.verify(&a, "artifact art-ver v9 已创建：/x", &exec_ctx(&db));
+        assert!(bad.is_err(), "missing version must error, got {bad:?}");
+    }
+
+    #[test]
+    fn parse_create_receipt_accepts_both_id_sources() {
+        assert_eq!(
+            parse_create_receipt("artifact art-1 v2 已创建：/tmp/x", None).unwrap(),
+            ("art-1".to_string(), 2)
+        );
+        // Payload id wins; the version still comes from the receipt.
+        assert_eq!(
+            parse_create_receipt("artifact art-1 v3 已创建：/tmp/x", Some("art-9")).unwrap(),
+            ("art-9".to_string(), 3)
+        );
+        assert!(parse_create_receipt("artifact art-1 已创建：/tmp/x", None).is_err());
+        assert!(parse_create_receipt("garbage", None).is_err());
     }
 }

@@ -7,13 +7,7 @@
 // HTML sanitiser
 // ---------------------------------------------------------------------------
 
-/// Non-void tags whose whole element, including its content, is dropped.
-/// Disallowed void tags (e.g. meta and link) are removed by the allowlist
-/// without skipping past the tag.
-const DROP_CONTENT_TAGS: &[&str] = &[
-    "script", "style", "iframe", "object", "form", "noscript", "template", "textarea", "select", "button",
-    "frameset", "title", "svg", "math", "video", "audio", "canvas",
-];
+use crate::text_extract::DROP_CONTENT_TAGS;
 
 /// Tags kept (content kept for tags not in either list, tag itself dropped).
 const ALLOWED_TAGS: &[&str] = &[
@@ -335,5 +329,28 @@ mod tests {
             let html = format!("{tag}<p>正文</p>");
             assert_eq!(sanitize_html(&html), "<p>正文</p>", "{tag}");
         }
+    }
+
+    #[test]
+    fn drop_list_is_shared_with_the_text_extractor() {
+        // The drop list has one definition (text_extract.rs); both the
+        // sanitiser and the extractor reference it. If the list ever
+        // changes, this test fails until both behaviours are re-checked:
+        // for every listed tag, the sanitiser must drop its content and
+        // the extractor must skip it too.
+        for tag in DROP_CONTENT_TAGS {
+            let html = format!("<{tag}>gone</{tag}><p>kept</p>");
+            let clean = sanitize_html(&html);
+            assert!(!clean.contains("gone"), "{tag}: {clean}");
+            assert!(clean.contains("kept"), "{tag}: {clean}");
+            let seq = crate::text_extract::extract_text_sequence(html.as_bytes());
+            assert_eq!(seq, vec!["kept"], "{tag}");
+        }
+        // And a tag outside the list keeps its content on both sides.
+        assert_eq!(sanitize_html("<section>内容</section>"), "内容");
+        assert_eq!(
+            crate::text_extract::extract_text_sequence("<section>内容</section>".as_bytes()),
+            vec!["内容"]
+        );
     }
 }

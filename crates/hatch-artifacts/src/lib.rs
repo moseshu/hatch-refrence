@@ -22,11 +22,13 @@ pub mod quota;
 pub mod sanitize;
 pub mod share;
 pub mod store;
+pub mod text_extract;
 pub mod tools;
 pub mod widget;
 
 pub use quota::{Quota, Usage};
 pub use sanitize::sanitize_html;
+pub use text_extract::{extract_text_nodes, extract_text_sequence, TextNode};
 pub use share::{ShareRecord, ShareRegistry};
 pub use store::{ArtifactKind, ArtifactMeta, ArtifactStore, BuiltArtifact, VersionManifest};
 pub use widget::{render, text_fallback, Widget, WidgetKind};
