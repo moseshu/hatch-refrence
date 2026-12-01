@@ -9,3 +9,4 @@
 
 # Internal evaluation phase runbooks. Evaluation worlds remain versioned.
 /eval/P[0-9].md
+!/eval/P4.md
