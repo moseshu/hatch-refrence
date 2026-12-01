@@ -518,6 +518,7 @@ dependencies = [
  "hatch-policy",
  "hatch-sandbox",
  "hatch-scheduler",
+ "hatch-skills",
  "hatch-snapshots",
  "hatch-store",
  "hatch-tasks",

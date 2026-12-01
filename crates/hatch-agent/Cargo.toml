@@ -30,4 +30,5 @@ hatch-browser.workspace = true
 hatch-connectors.workspace = true
 hatch-sandbox.workspace = true
 hatch-scheduler.workspace = true
+hatch-skills.workspace = true
 tempfile.workspace = true
