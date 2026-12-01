@@ -6,3 +6,6 @@
 
 # Internal docs (architecture, evaluation, security) kept local only
 /docs/
+
+# Internal evaluation phase runbooks. Evaluation worlds remain versioned.
+/eval/P[0-9].md
