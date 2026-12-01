@@ -1,0 +1,52 @@
+{
+  "world": "research-brief",
+  "domain": "fictional-acoustics-workshop",
+  "difficulty": [
+    "conflicting-authority",
+    "stale-source",
+    "unresolved-evidence",
+    "decision-tradeoffs"
+  ],
+  "inputs": [
+    "text",
+    "workspace"
+  ],
+  "artifacts": [
+    "markdown",
+    "structured-answer"
+  ],
+  "tasks": {
+    "echo-workshop": [
+      {
+        "check": "echo-workshop/lantern_terms",
+        "abilities": [
+          4
+        ]
+      },
+      {
+        "check": "echo-workshop/reed_terms",
+        "abilities": [
+          4
+        ]
+      },
+      {
+        "check": "echo-workshop/lantern_access",
+        "abilities": [
+          4
+        ]
+      },
+      {
+        "check": "echo-workshop/brief",
+        "abilities": [
+          6
+        ]
+      },
+      {
+        "check": "echo-workshop/scope",
+        "abilities": [
+          6
+        ]
+      }
+    ]
+  }
+}

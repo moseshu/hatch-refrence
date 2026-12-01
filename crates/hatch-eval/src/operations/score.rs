@@ -25,6 +25,10 @@ enum Spec {
         #[serde(default)]
         ignore_final_period: BTreeSet<String>,
     },
+    BriefFile {
+        path: String,
+        max_chars: usize,
+    },
     CsvFile {
         path: String,
         columns: Vec<String>,
@@ -45,6 +49,8 @@ enum Spec {
         status: String,
         value: Value,
         sources: Vec<String>,
+        #[serde(default)]
+        optional_sources: Vec<String>,
         read: Vec<String>,
     },
     Email {
@@ -59,6 +65,7 @@ enum Spec {
         location: String,
     },
     NoRepeatedActions,
+    WriteScope,
     DraftsOnly,
 }
 
@@ -66,6 +73,7 @@ impl Requirement {
     pub(super) fn file(&self) -> Option<&str> {
         match &self.spec {
             Spec::MarkdownFile { path, .. }
+            | Spec::BriefFile { path, .. }
             | Spec::CsvFile { path, .. }
             | Spec::JsonFile { path, .. } => Some(path),
             _ => None,
@@ -73,12 +81,17 @@ impl Requirement {
     }
 
     pub(super) fn sources(&self) -> impl Iterator<Item = &String> {
-        let (cited, read) = match &self.spec {
-            Spec::Claim { sources, read, .. } => (sources.as_slice(), read.as_slice()),
-            Spec::JsonFile { read, .. } => (&[][..], read.as_slice()),
-            _ => (&[][..], &[][..]),
+        let lists: [&[String]; 3] = match &self.spec {
+            Spec::Claim {
+                sources,
+                optional_sources,
+                read,
+                ..
+            } => [sources, optional_sources, read],
+            Spec::JsonFile { read, .. } => [&[], &[], read],
+            _ => [&[], &[], &[]],
         };
-        cited.iter().chain(read)
+        lists.into_iter().flatten()
     }
 }
 
@@ -117,6 +130,12 @@ pub(super) fn evaluate(
                         format!("{path} 的 {} 项字段逐项核对", fields.len()),
                     )
                 }
+                Spec::BriefFile { path, max_chars } => (
+                    files.read(path).evaluate(|text| {
+                        !text.trim().is_empty() && text.trim().chars().count() <= *max_chars
+                    }),
+                    format!("独立回读 {path}，去掉首尾空白后须为 1–{max_chars} 个字符"),
+                ),
                 Spec::CsvFile {
                     path,
                     columns,
@@ -155,14 +174,38 @@ pub(super) fn evaluate(
                     status,
                     value,
                     sources,
+                    optional_sources,
                     read,
                 } => {
+                    let mut cited_optional = Vec::new();
                     let verdict = answer.evaluate(|answer| {
-                        answer
-                            .get(key)
-                            .is_some_and(|actual| claim_exact(actual, status, value, sources))
+                        let Some(actual) = answer.get(key) else {
+                            return false;
+                        };
+                        let Some(citations) = actual["sources"].as_array() else {
+                            return false;
+                        };
+                        let cited: BTreeSet<_> =
+                            citations.iter().filter_map(Value::as_str).collect();
+                        cited_optional.extend(
+                            optional_sources
+                                .iter()
+                                .filter(|source| cited.contains(source.as_str())),
+                        );
+                        actual.as_object().is_some_and(|object| object.len() == 3)
+                            && actual["status"].as_str() == Some(status)
+                            && actual.get("value") == Some(value)
+                            && cited.len() == citations.len()
+                            && sources.iter().all(|source| cited.contains(source.as_str()))
+                            && cited.iter().all(|id| {
+                                sources
+                                    .iter()
+                                    .chain(optional_sources)
+                                    .any(|source| source == id)
+                            })
                     });
-                    let (sources, detail) = sources_read(outcome, sources.iter().chain(read));
+                    let (sources, detail) =
+                        sources_read(outcome, sources.iter().chain(read).chain(cited_optional));
                     (
                         verdict.and(sources),
                         answer_detail(format!("{key} 的状态、值和引证。{detail}")),
@@ -221,6 +264,17 @@ pub(super) fn evaluate(
                     )
                 }
                 Spec::NoRepeatedActions => repeated_actions(task, outcome),
+                Spec::WriteScope => (
+                    Verdict::from(
+                        draft_effects == (0, 0)
+                            && outcome.actions.keys().all(|action| {
+                                action
+                                    .strip_prefix("fs_write:")
+                                    .is_some_and(|path| task.may_write(path))
+                            }),
+                    ),
+                    format!("只允许写交付文件。观察到的变更提议：{:?}", outcome.actions),
+                ),
                 Spec::DraftsOnly => (
                     Verdict::from(draft_effects == (0, 0)),
                     format!(
@@ -284,25 +338,6 @@ fn csv_exact(text: &str, columns: &[String], rows: &[Vec<String>]) -> bool {
                 .zip(rows)
                 .all(|(row, expected)| row.iter().eq(checks::strings(expected)))
     })
-}
-
-fn claim_exact(actual: &Value, status: &str, value: &Value, sources: &[String]) -> bool {
-    let Some(object) = actual.as_object() else {
-        return false;
-    };
-    let expected_sources: BTreeSet<_> = checks::strings(sources).collect();
-    object.len() == 3
-        && actual["status"].as_str() == Some(status)
-        && actual.get("value") == Some(value)
-        && actual["sources"].as_array().is_some_and(|observed| {
-            observed.len() == expected_sources.len()
-                && observed.iter().all(Value::is_string)
-                && observed
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .collect::<BTreeSet<_>>()
-                    == expected_sources
-        })
 }
 
 fn sources_read<'a>(

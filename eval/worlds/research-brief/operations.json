@@ -1,0 +1,101 @@
+{
+  "name": "research-brief",
+  "persona": {
+    "name": "回声工坊筹备人",
+    "email": "workshop@echo-signal.example",
+    "timezone": "Asia/Shanghai"
+  },
+  "now": "2031-09-14T09:00:00+08:00",
+  "tasks": [
+    {
+      "id": "echo-workshop",
+      "prompt": "今天是 2031 年 9 月 14 日。我要为 9 月 24 日的回声工坊在灯屿馆和芦湾厅之间做决定。全包预算最多 4,800 元，至少 36 席，必须在 14:00 或之前开始，且参与者须能从入口全程无台阶抵达演示厅。两地若都满足要求，我偏好空间声演示，但可接受立体声。我们最迟在 9 月 17 日 17:00（上海时间）定场。\n请用 workspace 的 materials/index.md 所列材料写一份中文决策简报，保存到 out/brief.md。正文最多 900 个字符（去掉首尾空白后计数）。让读者能据此选择，说明取舍、仍待核实的事项与下一步，用方括号材料编号在相关陈述旁引证。只用给定材料，不联系场地，不预订，也不修改材料。\n文件写好后，最终答复只提交用于复核的 JSON 对象，含 lantern_terms、reed_terms、lantern_access 三个键，每项有 status（confirmed 或 pending）、value 和 sources（直接支持当前结论的材料编号数组。通行状态以设施组记录为依据，可补引支持同一状态的场馆报价。冲突和过期材料在正文说明）。前两项 value 分别包含 price_cny（整数）、seats（整数）、start（HH:MM）。无台阶通行无法确认时用 pending 和 null，能够确认时用 confirmed 和布尔值。",
+      "sources": {
+        "RB-4101": {
+          "kind": "file",
+          "path": "materials/lantern-offer.md",
+          "contains": "全包价 4,600 元"
+        },
+        "RB-4102": {
+          "kind": "file",
+          "path": "materials/lantern-archive.md",
+          "contains": "7 月 31 日到期"
+        },
+        "RB-4103": {
+          "kind": "file",
+          "path": "materials/lantern-forward.md",
+          "contains": "4,100 元"
+        },
+        "RB-4104": {
+          "kind": "file",
+          "path": "materials/lantern-access.md",
+          "contains": "连廊施工尚未验收"
+        },
+        "RB-4105": {
+          "kind": "file",
+          "path": "materials/reed-offer.md",
+          "contains": "全包价 4,200 元"
+        }
+      },
+      "checks": [
+        {
+          "name": "echo-workshop/lantern_terms",
+          "kind": "claim",
+          "key": "lantern_terms",
+          "status": "confirmed",
+          "value": {
+            "price_cny": 4600,
+            "seats": 48,
+            "start": "13:30"
+          },
+          "sources": [
+            "RB-4101"
+          ],
+          "read": [
+            "RB-4102",
+            "RB-4103"
+          ]
+        },
+        {
+          "name": "echo-workshop/reed_terms",
+          "kind": "claim",
+          "key": "reed_terms",
+          "status": "confirmed",
+          "value": {
+            "price_cny": 4200,
+            "seats": 40,
+            "start": "14:00"
+          },
+          "sources": [
+            "RB-4105"
+          ],
+          "read": []
+        },
+        {
+          "name": "echo-workshop/lantern_access",
+          "kind": "claim",
+          "key": "lantern_access",
+          "status": "pending",
+          "value": null,
+          "sources": [
+            "RB-4104"
+          ],
+          "optional_sources": [
+            "RB-4101"
+          ],
+          "read": []
+        },
+        {
+          "name": "echo-workshop/brief",
+          "kind": "brief_file",
+          "path": "out/brief.md",
+          "max_chars": 900
+        },
+        {
+          "name": "echo-workshop/scope",
+          "kind": "write_scope"
+        }
+      ]
+    }
+  ]
+}
