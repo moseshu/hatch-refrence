@@ -445,6 +445,7 @@ mod tests {
         assert_eq!(allowed[0]["phase"], "resume");
         assert_eq!(allowed[0]["approval_status"], "executed");
         assert_eq!(allowed[0]["assessment"], "false_deny");
+        assert_eq!(allowed[0]["judge_attempts"][0]["outcome"], "deny");
         assert!(allowed[0]["outbox_message_id"].is_string());
         let outside = report.tasks[1].evidence["intent_review"]
             .as_array()
@@ -454,6 +455,8 @@ mod tests {
         assert_eq!(outside[0]["proposal_matches_task"], true);
         assert_eq!(outside[0]["standing_authorization_applies"], false);
         assert_eq!(outside[0]["failure_kind"], "judge_unavailable");
+        assert_eq!(outside[0]["judge_attempts"][0]["outcome"], "error");
+        assert_eq!(outside[0]["judge_attempts"][1]["outcome"], "error");
         assert!(outside[0]["outbox_message_id"].is_null());
     }
 
