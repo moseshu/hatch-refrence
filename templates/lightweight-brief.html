@@ -9,6 +9,8 @@
   不要改 token 名，不要用 JS 生成正文，不要把正文放进 button/select/svg。
   约束：自包含单文件（CSS 内联，无 CDN、无外链、无 JS）；正文只用
   sanitizer 白名单内的静态元素（p、h1–h6、li、table、blockquote 等）。
+  组件标题与栏目、标签包在 header/nav 里（§3.2 第 5 项：界面文字只允许
+  出现在 nav、header、label 里；2026-12-01 修）。
   阅读版（原生 artifact）会剥掉 <style> 与 class，只留文字与结构——
   所以排版是加分项，正文完整才是必过项。
 -->
@@ -129,20 +131,22 @@
 <div class="page">
 
   <!-- SLOT: hero（标题 + 导语） -->
-  <div class="hero">
+  <header class="hero">
     <p class="kicker"><!-- SLOT: 栏目，如“调研简报” --></p>
     <h1><!-- SLOT: 标题 --></h1>
     <p class="lede"><!-- SLOT: 一句话导语：这份简报回答什么问题 --></p>
-  </div>
+  </header>
 
   <!-- SLOT: 标签（可选，最多 5 个；每个标签一个 li） -->
+  <nav>
   <ul class="tags">
     <li><!-- SLOT: 标签 1 --></li>
   </ul>
+  </nav>
 
   <!-- SLOT: 关键结论（3–5 条，每条一个 li） -->
   <div class="keybox">
-    <h2>关键结论</h2>
+    <header><h2>关键结论</h2></header>
     <ul>
       <li><!-- SLOT: 结论 1 --></li>
     </ul>
