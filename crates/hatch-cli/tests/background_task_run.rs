@@ -1,7 +1,9 @@
 //! Real-process test of `hatch task run --background` (M1): the
 //! parent returns immediately, the detached worker runs the brief
-//! task and blocks on its artifact approval, and `task show` reads
-//! the same database the worker wrote. Scripted model, no sends.
+//! task to completion — the artifact write executes at once under
+//! ActNotify (a0d32b4), so nothing blocks on approval — and
+//! `task show` reads the same database the worker wrote. Scripted
+//! model, no sends.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -26,7 +28,7 @@ fn hatch(home: &Path) -> Command {
 }
 
 #[test]
-fn background_run_returns_immediately_and_blocks_on_approval() {
+fn background_run_returns_immediately_and_completes_without_approval() {
     let home = tempfile::tempdir().unwrap();
     let out = tempfile::tempdir().unwrap();
     let world: PathBuf =
@@ -56,21 +58,27 @@ fn background_run_returns_immediately_and_blocks_on_approval() {
         stdout.contains("worker.log"),
         "应给出日志路径，实际 {stdout}"
     );
-    // Poll the worker's log until it blocks on the artifact approval.
+    // Poll the worker's log until it completes all three steps —
+    // under ActNotify the artifact write executes at once, so the
+    // worker never pauses for approval.
     let log = out.path().join("worker.log");
     let mut text = String::new();
     for _ in 0..150 {
         if let Ok(t) = std::fs::read_to_string(&log) {
             text = t;
-            if text.contains("已暂停") {
+            if text.contains("完成：3 / 3 步") {
                 break;
             }
         }
         std::thread::sleep(Duration::from_millis(200));
     }
     assert!(
-        text.contains("已暂停"),
-        "后台 worker 应在审批上暂停，日志：{text}"
+        text.contains("完成：3 / 3 步"),
+        "后台 worker 应跑完 3 步，日志：{text}"
+    );
+    assert!(
+        !text.contains("已暂停"),
+        "后台 worker 不应在审批上暂停，日志：{text}"
     );
     // The task id is in the log; `task show` reads the very same DB
     // the background worker wrote.
@@ -85,8 +93,8 @@ fn background_run_returns_immediately_and_blocks_on_approval() {
         .unwrap();
     let show_text = String::from_utf8_lossy(&show.stdout);
     assert!(
-        show_text.contains("blocked") || show_text.contains("阻塞"),
-        "任务应为阻塞态，实际 {show_text}"
+        show_text.contains("done"),
+        "任务应为完成态，实际 {show_text}"
     );
-    assert!(!out.path().join("brief-v1.md").exists(), "批准前不得写文件");
+    assert!(out.path().join("brief-v1.md").exists(), "简报应在无审批的情况下写出");
 }

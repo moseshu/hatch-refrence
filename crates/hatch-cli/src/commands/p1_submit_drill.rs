@@ -5,7 +5,8 @@
 //!
 //! (a) meeting-prep: "给我准备明天和李婷的会，看看最近邮件里的
 //! 决定" → meeting-brief task → resident runs → brief file with
-//! sources, after the artifact approval.
+//! sources (the artifact write executes at once under ActNotify,
+//! no approval pause).
 //! (b) calendar invite: natural language → meeting-invite task
 //! (gmail source, stub helper) → local calendar event id + exactly
 //! one stub Gmail send, through plan / create-event / send
@@ -14,7 +15,6 @@
 use crate::app::App;
 use crate::commands::approval_service::ApprovalService;
 use crate::commands::chat::setup_turn;
-use crate::commands::task_list_drill::{approve_write, artifact_approval_id};
 use crate::commands::task_resident::ResidentWorker;
 use chrono::TimeZone;
 use hatch_agent::{Agent, AgentConfig, RunOptions, SessionStore, TurnReport};
@@ -213,18 +213,12 @@ fn chat_submit_meeting_brief_runs_to_done() {
     let task = TaskStore::new(&app.db).get(&task_id).unwrap().unwrap();
     assert_eq!(task.kind, "meeting-brief");
     // The resident worker runs it with no CLI run and no API call:
-    // triage + gather finish, then it blocks on the artifact
-    // approval.
+    // triage + gather + artifact finish in one run — the write
+    // executes at once under ActNotify, so nothing blocks.
     let mut worker = ResidentWorker::new(&app);
     assert!(
-        sweep_until(&app, &mut worker, &task_id, TaskStatus::Blocked, 30_000),
-        "任务应在 artifact 审批上阻塞；{}",
-        sweep_detail(&app, &task_id)
-    );
-    approve_write(&app.db, &artifact_approval_id(&app.db, &task_id), now());
-    assert!(
         sweep_until(&app, &mut worker, &task_id, TaskStatus::Done, 30_000),
-        "批准后任务应完成；{}",
+        "任务应完成；{}",
         sweep_detail(&app, &task_id)
     );
     // The brief exists and cites its sources.

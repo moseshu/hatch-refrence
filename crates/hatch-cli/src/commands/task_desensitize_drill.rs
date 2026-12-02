@@ -24,8 +24,7 @@
 
 #![cfg(test)]
 
-use super::task_list_drill::{approve_write, artifact_approval_id, opts, run_blocked, setup};
-use super::task_worker::{run_worker, KillPoint};
+use super::task_list_drill::{run_completed, setup};
 use hatch_connectors::mail::fixture::{FileOutbox, FixtureMailbox};
 use hatch_core::time::parse_tz;
 use hatch_eval::oracle::oracle_model;
@@ -192,8 +191,9 @@ fn brief_world_model_input_has_no_real_address_and_brief_shows_real_names() {
     let (db, dir, out, now, _) = setup();
     let world = World::load(&dir).unwrap();
     let addrs = real_addresses(&world);
-    let blocked = run_blocked(&db, &dir, &out, now);
-    let task_id = blocked.task_id.clone();
+    // The run completes in one go: the artifact write executes at
+    // once under ActNotify, so the brief is already written.
+    let _completed = run_completed(&db, &dir, &out, now);
 
     let messages = session_messages(&db);
     assert!(!messages.is_empty(), "gather 应留下会话记录");
@@ -216,19 +216,7 @@ fn brief_world_model_input_has_no_real_address_and_brief_shows_real_names() {
         }
     }
 
-    // Approve the artifact write and run to completion; the
-    // delivered brief shows real names and no codes.
-    let approval_id = artifact_approval_id(&db, &task_id);
-    approve_write(&db, &approval_id, now);
-    let done = run_worker(
-        &db,
-        &dir,
-        out.path(),
-        opts(Some(task_id.clone()), None, now, KillPoint::None),
-    )
-    .unwrap();
-    assert_eq!(done.steps_done, 3);
-    assert!(done.blocked.is_none());
+    // The delivered brief shows real names and no codes.
     let brief = std::fs::read_to_string(out.path().join("brief-v1.md")).unwrap();
     assert!(brief.contains("李婷"), "简报应显示真实姓名");
     assert!(

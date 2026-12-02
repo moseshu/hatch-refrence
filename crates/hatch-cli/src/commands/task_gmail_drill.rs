@@ -15,7 +15,7 @@
 
 use super::task_desensitize_drill::{real_addresses, session_messages};
 use super::task_invite::InviteSpec;
-use super::task_list_drill::{approve_plan, approve_write, artifact_approval_id, opts, setup};
+use super::task_list_drill::{approve_plan, opts, setup};
 use super::task_worker::{run_worker_core, KillPoint, RunInput, WorkerReport};
 use hatch_connectors::{MailSender, MailSource, OutgoingMail, ParsedMail};
 use hatch_core::time::{parse_tz, Timestamp};
@@ -206,7 +206,9 @@ fn gmail_brief_via_injected_source_completes_with_real_names() {
     let world = World::load(&dir).unwrap();
     let addrs = real_addresses(&world);
 
-    let blocked = run_core(
+    // Under ActNotify the first run completes all three steps: the
+    // artifact write executes at once, so nothing pauses.
+    let done = run_core(
         &db,
         &world,
         &dir,
@@ -217,14 +219,11 @@ fn gmail_brief_via_injected_source_completes_with_real_names() {
         &mut FakeMailbox::new(&account, &world),
         brief_input(),
     );
-    assert!(blocked.blocked.is_some(), "第一轮应在审批上暂停");
-    assert_eq!(
-        blocked.steps_done, 2,
-        "triage + gather 已完成，artifact 待批"
-    );
+    assert!(done.blocked.is_none(), "第一轮不应在审批上暂停");
+    assert_eq!(done.steps_done, 3, "triage + gather + artifact 一次跑完");
     // The task records its mail source: an approval bound to it later
     // executes with the Gmail sender, not the fixture outbox.
-    let task = TaskStore::new(&db).get(&blocked.task_id).unwrap().unwrap();
+    let task = TaskStore::new(&db).get(&done.task_id).unwrap().unwrap();
     assert_eq!(task.source, "gmail");
 
     let messages = session_messages(&db);
@@ -248,23 +247,7 @@ fn gmail_brief_via_injected_source_completes_with_real_names() {
         }
     }
 
-    // Approve the artifact write and run to completion; the
-    // delivered brief shows real names and no codes.
-    let approval_id = artifact_approval_id(&db, &blocked.task_id);
-    approve_write(&db, &approval_id, now);
-    let done = run_core(
-        &db,
-        &world,
-        &dir,
-        &out,
-        Some(blocked.task_id.clone()),
-        None,
-        now,
-        &mut FakeMailbox::new(&account, &world),
-        RunInput::default(),
-    );
-    assert_eq!(done.steps_done, 3);
-    assert!(done.blocked.is_none());
+    // The delivered brief shows real names and no codes.
     let brief = std::fs::read_to_string(out.path().join("brief-v1.md")).unwrap();
     assert!(brief.contains("李婷"), "简报应显示真实姓名");
     assert!(

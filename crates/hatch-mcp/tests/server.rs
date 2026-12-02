@@ -256,8 +256,11 @@ fn read_only_call_succeeds() {
     assert_eq!(r["result"]["isError"], false);
 }
 
+/// WriteFile is Reversible, so the ActNotify default executes the
+/// write at once instead of queuing it for approval (a0d32b4): the
+/// reply carries an executed-approval notice with a checkpoint.
 #[test]
-fn write_call_queues_approval_and_does_not_execute() {
+fn write_call_executes_immediately_with_checkpoint_notice() {
     let e = env();
     let r = call_tool(
         &e.server,
@@ -266,21 +269,30 @@ fn write_call_queues_approval_and_does_not_execute() {
         json!({"path": "note.txt", "content": "hello"}),
     );
     let sc = &r["result"]["structuredContent"];
-    assert_eq!(sc["status"], "approval_required", "{r}");
+    assert_eq!(sc["status"], "executed", "{r}");
     let id = sc["approval_id"].as_str().expect("approval id present");
-    assert!(!sc["reasons"].as_array().unwrap().is_empty(), "{r}");
     assert_eq!(r["result"]["isError"], false);
-    assert!(
-        !e.dir.path().join("note.txt").exists(),
-        "queued write must not touch the file"
+    assert_eq!(
+        std::fs::read_to_string(e.dir.path().join("note.txt")).unwrap(),
+        "hello"
     );
     let a = ApprovalQueue::new(&e.db).get(id).unwrap();
-    assert_eq!(a.status, ApprovalStatus::Pending);
+    assert_eq!(a.status, ApprovalStatus::Executed);
     assert_eq!(a.origin, hatch_mcp::MCP_SERVER_ORIGIN);
+    assert!(
+        r["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("检查点"),
+        "{r}"
+    );
 }
 
+/// Under ActNotify the write runs at once: there is no pending
+/// step to poll for, and the approval is already executed when the
+/// first poll lands.
 #[test]
-fn approval_then_poll_completes() {
+fn write_executes_immediately_and_poll_reports_executed() {
     let e = env();
     let r = call_tool(
         &e.server,
@@ -292,34 +304,28 @@ fn approval_then_poll_completes() {
         .as_str()
         .unwrap()
         .to_string();
-    // Poll before approval: pending.
-    let r = call_tool(&e.server, 2, "approval_status", json!({"id": id}));
-    assert!(
-        r["result"]["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("pending"),
-        "{r}"
-    );
-    // The user approves (out of band, e.g. `hatch approvals approve`) and
-    // the approved action runs; the file appears.
-    let now = now();
-    ApprovalQueue::new(&e.db)
-        .decide(&id, true, "test", &now)
-        .unwrap();
-    let out = execute_approved(&e.db, &e.exec, &id, &now).unwrap();
-    assert!(
-        matches!(out, hatch_tools::ExecOutcome::Executed(_)),
-        "{out:?}"
-    );
     assert_eq!(
         std::fs::read_to_string(e.dir.path().join("note.txt")).unwrap(),
         "hello"
     );
-    // Poll again: executed, with the result note.
-    let r = call_tool(&e.server, 3, "approval_status", json!({"id": id}));
+    assert_eq!(
+        ApprovalQueue::new(&e.db).get(&id).unwrap().status,
+        ApprovalStatus::Executed
+    );
+    // Poll: executed, with the result note.
+    let r = call_tool(&e.server, 2, "approval_status", json!({"id": id}));
     let text = r["result"]["content"][0]["text"].as_str().unwrap();
     assert!(text.contains("executed"), "{text}");
+    // An executed approval can no longer be decided or executed again.
+    let now = now();
+    assert!(
+        ApprovalQueue::new(&e.db).decide(&id, true, "test", &now).is_err(),
+        "already-executed approval must refuse a decision"
+    );
+    assert!(
+        execute_approved(&e.db, &e.exec, &id, &now).is_err(),
+        "already-executed approval must refuse re-execution"
+    );
 }
 
 #[test]

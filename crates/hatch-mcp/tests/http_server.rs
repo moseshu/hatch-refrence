@@ -256,7 +256,8 @@ fn http_flow_end_to_end() {
     );
     assert_eq!(r.json()["result"]["structuredContent"]["status"], "ok");
 
-    // Write call queues an approval and does NOT execute.
+    // Write call executes at once under ActNotify (a0d32b4) and
+    // leaves an executed-approval notice; the file is written.
     let r = rpc(
         port,
         4,
@@ -267,14 +268,17 @@ fn http_flow_end_to_end() {
         false,
     );
     let sc = r.json()["result"]["structuredContent"].clone();
-    assert_eq!(sc["status"], "approval_required", "{sc}");
+    assert_eq!(sc["status"], "executed", "{sc}");
     let approval_id = sc["approval_id"].as_str().unwrap().to_string();
-    assert!(!srv.dir.path().join("note.txt").exists());
+    assert_eq!(
+        std::fs::read_to_string(srv.dir.path().join("note.txt")).unwrap(),
+        "hello"
+    );
     let a = ApprovalQueue::new(&srv.db).get(&approval_id).unwrap();
-    assert_eq!(a.status, ApprovalStatus::Pending);
+    assert_eq!(a.status, ApprovalStatus::Executed);
     assert_eq!(a.origin, MCP_HTTP_ORIGIN);
 
-    // approval_status polling over HTTP returns the queued approval.
+    // approval_status polling over HTTP returns the executed approval.
     let r = rpc(
         port,
         5,
@@ -288,7 +292,7 @@ fn http_flow_end_to_end() {
         r.json()["result"]["content"][0]["text"]
             .as_str()
             .unwrap()
-            .contains("pending"),
+            .contains("executed"),
         "{}",
         r.json()
     );
@@ -533,11 +537,15 @@ fn http_scope_gates_write_tools_and_origin_carries_client_name() {
         false,
     );
     let sc = r.json()["result"]["structuredContent"].clone();
-    assert_eq!(sc["status"], "approval_required", "{sc}");
+    assert_eq!(sc["status"], "executed", "{sc}");
     let approval_id = sc["approval_id"].as_str().unwrap().to_string();
     let a = ApprovalQueue::new(&srv.db).get(&approval_id).unwrap();
     assert_eq!(a.origin, "mcp:http:writer");
-    assert!(!srv.dir.path().join("note2.txt").exists());
+    assert_eq!(a.status, ApprovalStatus::Executed);
+    assert_eq!(
+        std::fs::read_to_string(srv.dir.path().join("note2.txt")).unwrap(),
+        "hello"
+    );
 }
 
 #[test]
@@ -562,11 +570,16 @@ fn http_legacy_shared_token_still_works_with_registry_present() {
         false,
     );
     let sc = r.json()["result"]["structuredContent"].clone();
-    assert_eq!(sc["status"], "approval_required", "{sc}");
+    assert_eq!(sc["status"], "executed", "{sc}");
     let a = ApprovalQueue::new(&srv.db)
         .get(sc["approval_id"].as_str().unwrap())
         .unwrap();
     assert_eq!(a.origin, MCP_HTTP_ORIGIN);
+    assert_eq!(a.status, ApprovalStatus::Executed);
+    assert_eq!(
+        std::fs::read_to_string(srv.dir.path().join("note.txt")).unwrap(),
+        "hello"
+    );
     // A per-client token works alongside it.
     let (_, sid2) = initialize(port, Some(&read_token));
     let r = rpc(

@@ -12,8 +12,7 @@
 use super::task_control::pause_task;
 use super::task_edit::edit_step;
 use super::task_list_drill::{
-    approve_plan, approve_send, approve_write, artifact_approval_id, opts, outbox_mails,
-    run_blocked, run_killed, setup,
+    approve_plan, approve_send, opts, outbox_mails, run_completed, run_killed, setup,
 };
 use super::task_view::list_summaries;
 use super::task_worker::{run_worker, KillPoint};
@@ -43,9 +42,9 @@ fn pause_stops_and_resumes_from_breakpoint() {
     assert_eq!(paused_events, 1);
 
     // Resume: the worker finishes from the breakpoint — gather
-    // executes, then it blocks on the artifact approval (steps 2/3).
-    // Approving it finishes the task; triage is not re-run
-    // (attempts stays 1).
+    // executes, then the artifact write executes at once under
+    // ActNotify, so the resumed run completes the task (steps 3/3).
+    // Triage is not re-run (attempts stays 1).
     let report = run_worker(
         &db,
         &dir,
@@ -54,17 +53,8 @@ fn pause_stops_and_resumes_from_breakpoint() {
     )
     .unwrap();
     assert!(!report.paused, "续跑的报告不应标记暂停");
-    assert_eq!(report.steps_done, 2, "续跑应从断点跑完 gather，停在 artifact 审批上");
-    assert!(report.blocked.is_some(), "续跑应在 artifact 审批上暂停");
-    approve_write(&db, &artifact_approval_id(&db, &task_id), now);
-    let report = run_worker(
-        &db,
-        &dir,
-        out.path(),
-        opts(Some(task_id.clone()), None, now, KillPoint::None),
-    )
-    .unwrap();
-    assert_eq!(report.steps_done, 3, "批准后续跑应完成剩余步骤");
+    assert_eq!(report.steps_done, 3, "续跑应从断点跑完剩余步骤");
+    assert!(report.blocked.is_none(), "续跑不应再暂停");
     let triage = UnitStore::new(&db).get_step(&task_id, "triage").unwrap().unwrap();
     assert_eq!(triage.attempts, 1, "已完成的 triage 不得重跑");
     let task = TaskStore::new(&db).get(&task_id).unwrap().unwrap();
@@ -75,21 +65,45 @@ fn pause_stops_and_resumes_from_breakpoint() {
 /// task; reconcile never moves a paused task.
 #[test]
 fn pause_rejected_on_blocked_and_terminal_and_reconcile_leaves_paused_alone() {
-    let (db, dir, out, now, _) = setup();
-    let first = run_blocked(&db, &dir, &out, now);
+    let (db, dir, out, now, account) = setup();
+    // The brief world no longer blocks on its write (ActNotify), so
+    // the blocked case runs on an invite task waiting on its plan
+    // approval.
+    let first = run_worker(
+        &db,
+        &dir,
+        out.path(),
+        opts(None, Some("meeting-invite"), now, KillPoint::None),
+    )
+    .unwrap();
+    assert!(first.blocked.is_some(), "第一轮应在计划审批上暂停");
     let task_id = first.task_id.clone();
     let err = pause_task(&db, &task_id, "drill pause", &now).unwrap_err();
     assert!(
         err.to_string().contains("不能暂停"),
         "审批阻塞的任务应拒绝暂停，实际 {err}"
     );
-    // Finish it, then a pause is terminal-refused.
-    approve_write(&db, &artifact_approval_id(&db, &task_id), now);
+    // Finish it (plan, then send), then a pause is terminal-refused.
+    let plan_id = TaskStore::new(&db)
+        .get(&task_id)
+        .unwrap()
+        .unwrap()
+        .plan_id;
+    approve_plan(&db, &plan_id, now);
+    let second = run_worker(
+        &db,
+        &dir,
+        out.path(),
+        opts(Some(task_id.clone()), Some("meeting-invite"), now, KillPoint::None),
+    )
+    .unwrap();
+    assert_eq!(second.steps_done, 2);
+    approve_send(&db, &out, &account, &task_id, now);
     let done = run_worker(
         &db,
         &dir,
         out.path(),
-        opts(Some(task_id.clone()), None, now, KillPoint::None),
+        opts(Some(task_id.clone()), Some("meeting-invite"), now, KillPoint::None),
     )
     .unwrap();
     assert_eq!(done.steps_done, 3);
@@ -218,7 +232,7 @@ fn edit_plan_step_requires_reapproval_then_finishes() {
 #[test]
 fn events_replay_is_idempotent_and_list_is_stable() {
     let (db, dir, out, now, _) = setup();
-    let first = run_blocked(&db, &dir, &out, now);
+    let first = run_completed(&db, &dir, &out, now);
     let task_id = first.task_id.clone();
 
     let log = EventLog::new(&db);

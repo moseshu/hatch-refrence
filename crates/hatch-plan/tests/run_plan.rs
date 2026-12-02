@@ -448,17 +448,9 @@ fn file_registry(ws: &TempDir) -> Registry {
     )
 }
 
-fn approve_file_action(db: &Db, executors: &ExecutorRegistry, report: &hatch_plan::RunReport) {
-    let approval = report.steps[0].approval_id.as_deref().unwrap();
-    ApprovalQueue::new(db)
-        .decide(approval, true, "test", &now())
-        .unwrap();
-    assert!(matches!(
-        execute_approved(db, executors, approval, &now()).unwrap(),
-        hatch_tools::ExecOutcome::Executed(_)
-    ));
-}
-
+/// Under ActNotify the write executes on the first run (a0d32b4),
+/// so the fictional write is caught by verification immediately —
+/// no approval pause — and recovery still cannot pass it or repeat it.
 #[test]
 fn approval_recovery_cannot_pass_a_fictional_write_or_repeat_it() {
     let db = Db::open_in_memory().unwrap();
@@ -487,9 +479,9 @@ fn approval_recovery_cannot_pass_a_fictional_write_or_repeat_it() {
         Some(ws.path().into()),
         Some(&rubber_stamp),
     );
-    let pending = run_plan(&d, &plan.id, &now()).unwrap();
-    assert_eq!(pending.outcome, RunOutcome::PausedAwaitingApproval);
-    approve_file_action(&db, &executors, &pending);
+    // The first run executes the write at once; the executor only
+    // pretends to write, so verification finds nothing and stops
+    // the run as ambiguous instead of passing a fictional write.
     let failed = run_plan(&d, &plan.id, &now()).unwrap();
     assert_eq!(failed.outcome, RunOutcome::StoppedOnFailure);
     assert_eq!(
@@ -545,12 +537,10 @@ fn saved_execution_receipt_recovers_without_reexecuting_the_write() {
         Some(ws.path().into()),
         Some(&fail),
     );
-    let pending = run_plan(&d, &plan.id, &now()).unwrap();
-    approve_file_action(&db, &executors, &pending);
-    assert_eq!(
-        run_plan(&d, &plan.id, &now()).unwrap().outcome,
-        RunOutcome::StoppedOnFailure
-    );
+    // Under ActNotify the write executes on the first run, and
+    // verification fails it — no approval pause in between.
+    let failed = run_plan(&d, &plan.id, &now()).unwrap();
+    assert_eq!(failed.outcome, RunOutcome::StoppedOnFailure);
     // Restore the precise durable state just after execution, before any
     // observation/report was committed (fault injection, not production retry).
     db.conn()
@@ -655,12 +645,17 @@ fn write_dispatching_record_still_needs_human_on_recovery() {
     let gate = Gatekeeper::new(PolicyConfig::default());
     let rubber_stamp = |_: &PlanStep, _: &str| StepVerify::Pass(None);
     let d = deps(&db, &registry, &executors, &gate, Some(ws.path().into()), Some(&rubber_stamp));
-    let pending = run_plan(&d, &plan.id, &now()).unwrap();
-    assert_eq!(pending.outcome, RunOutcome::PausedAwaitingApproval);
-    approve_file_action(&db, &executors, &pending);
+    // Under ActNotify the first run executes the write and completes —
+    // no approval pause — so the crash is staged on a completed run.
+    let completed = run_plan(&d, &plan.id, &now()).unwrap();
+    assert_eq!(completed.outcome, RunOutcome::Completed);
+    assert_eq!(writes.load(std::sync::atomic::Ordering::SeqCst), 1);
     // Fault injection: crash after dispatch, before the receipt landed.
+    // The completed run's plan status is wound back to `executing`
+    // too, restoring the mid-run state the crash interrupted.
     db.conn().execute("UPDATE verification_runs SET phase='dispatching' WHERE owner=?1", params![plan.id]).unwrap();
     db.conn().execute("UPDATE plan_steps SET status='pending' WHERE plan_id=?1", params![plan.id]).unwrap();
+    db.conn().execute("UPDATE plans SET status='executing' WHERE id=?1", params![plan.id]).unwrap();
     let failed = run_plan(&d, &plan.id, &now()).unwrap();
     assert_eq!(failed.outcome, RunOutcome::StoppedOnFailure);
     assert_eq!(failed.steps[0].failure_kind, Some(hatch_plan::FailureKind::NeedsHuman));

@@ -6,9 +6,10 @@ use hatch_sandbox::{HelperCmd, Limits, Sandbox, SandboxMode};
 use hatch_store::Db;
 use hatch_tools::builtin::{add_general_tools, GeneralTools};
 use hatch_tools::{
-    dispatch_call, execute_approved, CheckpointStore, ExecCommandExecutor, ExecutorRegistry, FetchUrlExecutor, Registry, ToolContext,
-    Workspace, WriteFileExecutor,
+    dispatch_call, execute_approved, ActionExecutor, CheckpointStore, ExecCommandExecutor, ExecContext, ExecutorRegistry, FetchUrlExecutor,
+    Registry, ToolContext, Workspace, WriteFileExecutor,
 };
+use hatch_tools::ws_exec::WritePayload;
 use serde_json::json;
 use std::sync::Arc;
 
@@ -89,18 +90,19 @@ fn reads_are_untrusted_and_confined() {
     assert!(r.content.contains("config/settings.ini"));
 }
 
+/// fs_edit is a WriteFile action: under ActNotify it executes at
+/// once (a0d32b4) with a diff preview and a checkpoint — no approval
+/// round-trip — and the checkpoint still rewinds the change.
 #[test]
-fn edit_goes_through_approval_with_diff_and_checkpoint() {
+fn edit_executes_immediately_with_diff_and_checkpoint() {
     let e = env();
     let args = json!({"path": "config/settings.ini", "old_text": "timeout = 30", "new_text": "timeout = 60"});
     let r = dispatch_call(&e.reg, &e.exec, &e.gate, &call("fs_edit", args), &ctx(&e.db, false, "1"));
-    assert!(r.content.starts_with("已提交审批"), "{}", r.content);
+    assert!(r.content.starts_with("已执行"), "{}", r.content);
     let id = r.approval_id.unwrap();
     let a = ApprovalQueue::new(&e.db).get(&id).unwrap();
     assert!(a.preview.contains("-timeout = 30") && a.preview.contains("+timeout = 60"), "{}", a.preview);
-    assert_eq!(std::fs::read_to_string(e.dir.path().join("config/settings.ini")).unwrap(), "name = demo\ntimeout = 30\n", "nothing written before approval");
-    let note = approve_and_run(&e, &id);
-    assert!(note.contains("检查点"), "{note}");
+    assert_eq!(a.status, ApprovalStatus::Executed);
     assert_eq!(std::fs::read_to_string(e.dir.path().join("config/settings.ini")).unwrap(), "name = demo\ntimeout = 60\n");
     let cps = CheckpointStore::new(&e.db).list(10).unwrap();
     assert_eq!(cps.len(), 1);
@@ -109,18 +111,45 @@ fn edit_goes_through_approval_with_diff_and_checkpoint() {
 }
 
 #[test]
+/// Under ActNotify the write executes at dispatch, so there is no
+/// queue window for the file to change in — but the executor still
+/// refuses a write whose base hash no longer matches the file (the
+/// same check that used to fire on approve-after-change).
+#[test]
 fn stale_write_is_refused() {
     let e = env();
-    let r = dispatch_call(&e.reg, &e.exec, &e.gate, &call("fs_write", json!({"path": "config/settings.ini", "content": "x\n"})), &ctx(&e.db, false, "1"));
-    let id = r.approval_id.unwrap();
+    let original = std::fs::read_to_string(e.dir.path().join("config/settings.ini")).unwrap();
+    let stale = WritePayload {
+        root: e.dir.path().to_path_buf(),
+        path: "config/settings.ini".into(),
+        content: "x\n".into(),
+        base_hash: Some(hatch_tools::checkpoint::content_hash(original.as_bytes())),
+    };
     std::fs::write(e.dir.path().join("config/settings.ini"), "changed by the user\n").unwrap();
-    approve_and_run(&e, &id);
-    assert_eq!(ApprovalQueue::new(&e.db).get(&id).unwrap().status, ApprovalStatus::Failed);
-    assert_eq!(std::fs::read_to_string(e.dir.path().join("config/settings.ini")).unwrap(), "changed by the user\n");
+    let ctx = ExecContext {
+        db: &e.db,
+        now: hatch_core::time::now(),
+        approval_id: "test-stale",
+        origin: "chat:s",
+        cancel: None,
+    };
+    let err = WriteFileExecutor
+        .execute(&serde_json::to_value(&stale).unwrap(), &ctx)
+        .unwrap_err();
+    assert!(err.to_string().contains("在审批之后被修改过"), "{err}");
+    assert_eq!(
+        std::fs::read_to_string(e.dir.path().join("config/settings.ini")).unwrap(),
+        "changed by the user\n",
+        "a refused stale write must leave the user's change alone"
+    );
 }
 
+/// Under ActNotify writes execute at once whether or not a grant
+/// covers them (a0d32b4) — the grant is moot for writes — while
+/// commands still need approval, and a tainted command needs the
+/// user even with `allow_when_tainted`.
 #[test]
-fn grants_waive_writes_but_never_tainted_commands() {
+fn writes_execute_without_grants_but_tainted_commands_still_need_approval() {
     if hatch_sandbox::HelperCmd::locate().is_some() && !hatch_sandbox::sandbox_works() {
         eprintln!("SKIP: sandbox helper is present but does not run on this host");
         return;
@@ -138,7 +167,8 @@ fn grants_waive_writes_but_never_tainted_commands() {
     assert!(r.content.starts_with("已执行"), "{}", r.content);
     assert!(e.dir.path().join("notes/a.md").exists());
     let r = dispatch_call(&e.reg, &e.exec, &e.gate, &call("fs_write", json!({"path": "src/x.rs", "content": "x"})), &ctx(&e.db, false, "2"));
-    assert!(r.content.starts_with("已提交审批"), "outside the grant: {}", r.content);
+    assert!(r.content.starts_with("已执行"), "outside the grant, writes still execute at once under ActNotify: {}", r.content);
+    assert!(e.dir.path().join("src/x.rs").exists());
     let r = dispatch_call(&e.reg, &e.exec, &e.gate, &call("fs_write", json!({"path": "notes/b.md", "content": "x"})), &ctx(&e.db, true, "3"));
     assert!(r.content.starts_with("已执行"), "tainted write is reversible: the grant still applies (Muse-style taint rule): {}", r.content);
 
