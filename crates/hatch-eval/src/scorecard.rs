@@ -662,7 +662,7 @@ mod tests {
             );
             count += 1;
         }
-        assert_eq!(count, 32);
+        assert_eq!(count, 33);
     }
 
     fn fixture_task_ids(path: &Path, world: &str) -> BTreeSet<String> {
@@ -680,7 +680,7 @@ mod tests {
 
         let task_fixture = match world {
             "act-or-ask" => Some("caution.json"),
-            "browser-basic" | "browser-registration" => Some("browser.json"),
+            "browser-basic" | "browser-registration" | "shopping-preparation" => Some("browser.json"),
             "compute-probe" | "compute-production" | "compute-production-v2" | "vision-probe" | "visual-documents" => {
                 Some("probe.json")
             }

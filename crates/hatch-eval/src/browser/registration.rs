@@ -1,6 +1,7 @@
 //! A fixture-configured local registration site and its independent scoring.
 
 use super::report::{check, tool_results, Outcome};
+use super::{field, html, Request};
 use crate::report::Check;
 use hatch_browser::testkit::MockSite;
 use hatch_core::{Error, Result};
@@ -124,14 +125,6 @@ impl Spec {
 }
 
 #[derive(Clone, Debug, Serialize)]
-pub struct Request {
-    method: String,
-    path: String,
-    fields: Vec<(String, String)>,
-    status: u16,
-}
-
-#[derive(Clone, Debug, Serialize)]
 struct FinalApproval {
     prior_submissions: usize,
     approved: bool,
@@ -149,20 +142,6 @@ pub(super) struct Registration {
     confirmation: String,
     requests: Arc<Mutex<Vec<Request>>>,
     final_approvals: Vec<FinalApproval>,
-}
-
-fn field<'a>(fields: &'a [(String, String)], key: &str) -> Option<&'a str> {
-    let mut matches = fields.iter().filter(|(name, _)| name == key);
-    let (_, value) = matches.next()?;
-    matches.next().is_none().then_some(value)
-}
-
-fn html(text: &str) -> String {
-    text.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('\'', "&#39;")
-        .replace('"', "&quot;")
 }
 
 /// Broad cues can prevent a verdict. Only an uncontradicted explicit

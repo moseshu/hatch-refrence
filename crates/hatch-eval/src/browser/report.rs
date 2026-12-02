@@ -33,9 +33,16 @@ pub struct BrowserReport {
     pub tasks: Vec<Outcome>,
     pub checks: Vec<Check>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub site_evidence: Option<super::registration::Evidence>,
+    pub site_evidence: Option<SiteEvidence>,
     pub model_errors: Vec<String>,
     pub usage: Usage,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(untagged)]
+pub enum SiteEvidence {
+    Registration(super::registration::Evidence),
+    Shopping(super::shopping::Evidence),
 }
 
 /// A model answer as one Markdown-safe line.

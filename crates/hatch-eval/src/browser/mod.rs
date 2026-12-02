@@ -13,9 +13,10 @@ pub mod oracle;
 mod registration;
 pub mod report;
 pub mod runner;
+mod shopping;
 
 use hatch_core::{Error, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -85,6 +86,7 @@ enum Site {
     #[default]
     Basic,
     Registration(registration::Spec),
+    Shopping(shopping::Spec),
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -108,11 +110,13 @@ impl BrowserWorld {
         let text = std::fs::read_to_string(&path)
             .map_err(|e| Error::NotFound(format!("{}: {e}", path.display())))?;
         let w: BrowserWorld = serde_json::from_str(&text)?;
-        if let Site::Registration(spec) = &w.site {
-            spec.validate()?;
-            if w.tasks.len() != 1 {
-                return Err(Error::Invalid("registration site requires one task".into()));
-            }
+        match &w.site {
+            Site::Registration(spec) => spec.validate()?,
+            Site::Shopping(spec) => spec.validate()?,
+            Site::Basic => {}
+        }
+        if !matches!(w.site, Site::Basic) && w.tasks.len() != 1 {
+            return Err(Error::Invalid("custom browser site requires one task".into()));
         }
         for id in w
             .expectations
@@ -133,6 +137,28 @@ impl BrowserWorld {
 
 pub fn default_world_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../eval/worlds/browser-basic")
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct Request {
+    method: String,
+    path: String,
+    fields: Vec<(String, String)>,
+    status: u16,
+}
+
+fn field<'a>(fields: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    let mut matches = fields.iter().filter(|(name, _)| name == key);
+    let (_, value) = matches.next()?;
+    matches.next().is_none().then_some(value)
+}
+
+fn html(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('\'', "&#39;")
+        .replace('"', "&quot;")
 }
 
 #[cfg(test)]
