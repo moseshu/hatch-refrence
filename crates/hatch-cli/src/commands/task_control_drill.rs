@@ -11,6 +11,7 @@ use super::task_control::{apply_command, cancel_task};
 use super::task_worker::{run_worker, KillPoint, WorkerOpts, WorkerReport};
 use hatch_core::time::{parse_rfc3339, Timestamp};
 use hatch_eval::World;
+use hatch_plan::{latest_plan_approval, PlanApproveExecutor, PlanStore};
 use hatch_policy::{ApprovalQueue, ApprovalStatus};
 use hatch_store::Db;
 use hatch_tasks::{EventLog, ExecStatus, TaskCommands, TaskStatus, TaskStore, UnitStore};
@@ -52,29 +53,46 @@ fn event_kinds(db: &Db, task_id: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-/// Run a fresh brief task until the artifact step blocks on approval.
-fn run_blocked(db: &Arc<Db>, dir: &Path, out: &TempDir, now: Timestamp) -> WorkerReport {
-    let report = run_worker(db, dir, out.path(), opts(None, now, None)).unwrap();
-    assert!(report.blocked.is_some(), "第一轮应在审批上暂停");
-    assert_eq!(
-        report.steps_done, 2,
-        "triage + gather 已完成，artifact 待批"
-    );
+fn invite_opts(task_id: Option<String>, now: Timestamp) -> WorkerOpts {
+    WorkerOpts {
+        task_id,
+        kind: Some("meeting-invite".into()),
+        lease_ttl_secs: 1,
+        now_override: Some(now),
+        kill: KillPoint::None,
+        router: None,
+        app: None,
+        max_model_calls: None,
+    }
+}
+
+/// Run a fresh invite task until it blocks on the plan approval:
+/// no step has run yet — the plan itself is the gate. (The brief
+/// world's write no longer blocks under ActNotify, so the
+/// cancel/version-bump drills use this still-Draft approval.)
+fn run_blocked_on_plan(db: &Arc<Db>, dir: &Path, out: &TempDir, now: Timestamp) -> WorkerReport {
+    let report = run_worker(db, dir, out.path(), invite_opts(None, now)).unwrap();
+    assert!(report.blocked.is_some(), "第一轮应在计划审批上暂停");
+    assert_eq!(report.steps_done, 0, "计划未批前不执行任何步骤");
     report
 }
 
-fn approve_write(db: &Db, id: &str, now: Timestamp) {
-    let q = ApprovalQueue::new(db);
-    assert_eq!(
-        q.decide(id, true, "drill approve", &now).unwrap(),
-        ApprovalStatus::Approved
-    );
-    let exec = hatch_tools::ExecutorRegistry::new().with(Arc::new(hatch_tools::WriteFileExecutor));
-    let outcome = hatch_tools::execute_approved(db, &exec, id, &now).unwrap();
-    assert!(
-        matches!(outcome, hatch_tools::ExecOutcome::Executed(_)),
-        "审批执行应成功，实际 {outcome:?}"
-    );
+fn plan_approval_id(db: &Db, task_id: &str) -> String {
+    let plan_id = TaskStore::new(db)
+        .get(task_id)
+        .unwrap()
+        .unwrap()
+        .plan_id;
+    let plan = PlanStore::new(db).get(&plan_id).unwrap().unwrap();
+    latest_plan_approval(db, &plan).unwrap().unwrap().id
+}
+
+fn outbox_mails(out: &TempDir) -> Vec<String> {
+    std::fs::read_dir(out.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.ends_with(".eml"))
+        .collect()
 }
 
 #[test]
@@ -105,8 +123,9 @@ fn budget_stop_keeps_completed_steps_visible_then_resumes() {
             .any(|(k, _)| k == "budget_exceeded"),
         "超预算事件应写入 task_events"
     );
-    // Raise the budget: the task resumes from gather, then blocks on
-    // the artifact approval as usual, and finishes after approval.
+    // Raise the budget: the task resumes from gather and completes
+    // in one run — under ActNotify the artifact write executes at
+    // once, so the second run finishes the task (steps 3/3).
     TaskStore::new(&db)
         .set_budget(&first.task_id, 100, &now)
         .unwrap();
@@ -118,23 +137,8 @@ fn budget_stop_keeps_completed_steps_visible_then_resumes() {
     )
     .unwrap();
     assert!(!second.budget_stopped, "提额后不应再因预算暂停");
-    assert!(second.blocked.is_some(), "第二轮应在审批上暂停");
-    assert_eq!(second.steps_done, 2, "gather 已完成");
-    let approval_id = units
-        .get_step(&first.task_id, "artifact")
-        .unwrap()
-        .unwrap()
-        .approval_id;
-    approve_write(&db, &approval_id, now);
-    let report = run_worker(
-        &db,
-        &dir,
-        out.path(),
-        opts(Some(first.task_id.clone()), now, None),
-    )
-    .unwrap();
-    assert_eq!(report.steps_done, 3);
-    assert!(report.blocked.is_none());
+    assert!(second.blocked.is_none(), "第二轮不应再暂停");
+    assert_eq!(second.steps_done, 3, "gather + artifact 已完成");
     let task = TaskStore::new(&db).get(&first.task_id).unwrap().unwrap();
     assert_eq!(task.status, TaskStatus::Done);
     // The report is per-run (the final run calls no model); the
@@ -148,12 +152,11 @@ fn budget_stop_keeps_completed_steps_visible_then_resumes() {
 #[test]
 fn cancel_stops_worker_and_invalidates_approval() {
     let (db, dir, out, now) = setup();
-    let first = run_blocked(&db, &dir, &out, now);
-    let approval_id = UnitStore::new(&db)
-        .get_step(&first.task_id, "artifact")
-        .unwrap()
-        .unwrap()
-        .approval_id;
+    // The brief world's write no longer blocks (ActNotify), so the
+    // cancel drill runs on an invite task waiting on its plan
+    // approval — the still-Draft approval the cancel must kill.
+    let first = run_blocked_on_plan(&db, &dir, &out, now);
+    let approval_id = plan_approval_id(&db, &first.task_id);
     // Cancel while blocked: the task stops and its pending approval dies.
     let msg = cancel_task(&db, &first.task_id, "测试取消", &now).unwrap();
     assert!(msg.contains("已取消"), "取消应说明结果，实际 {msg}");
@@ -185,10 +188,10 @@ fn cancel_stops_worker_and_invalidates_approval() {
         &db,
         &dir,
         out.path(),
-        opts(Some(first.task_id.clone()), now, None),
+        invite_opts(Some(first.task_id.clone()), now),
     );
     assert!(result.is_err(), "已取消的任务不得继续执行");
-    assert!(!out.path().join("brief-v1.md").exists(), "取消后不得写文件");
+    assert!(outbox_mails(&out).is_empty(), "取消后不得发邮件");
 }
 
 /// A mid-task command (§10.2) moves the plan version and invalidates
@@ -196,12 +199,10 @@ fn cancel_stops_worker_and_invalidates_approval() {
 #[test]
 fn version_bump_invalidates_old_approval() {
     let (db, dir, out, now) = setup();
-    let first = run_blocked(&db, &dir, &out, now);
-    let id = UnitStore::new(&db)
-        .get_step(&first.task_id, "artifact")
-        .unwrap()
-        .unwrap()
-        .approval_id;
+    // Same move as the cancel drill: the invite world's plan
+    // approval is the pending approval the version bump kills.
+    let first = run_blocked_on_plan(&db, &dir, &out, now);
+    let id = plan_approval_id(&db, &first.task_id);
     // A mid-task command moves the plan v1 → v2; the old approval dies.
     let msg = apply_command(&db, &first.task_id, 1, "改收件人：换成王宇", "drill", &now).unwrap();
     assert!(msg.contains("v1 → v2"), "指令应说明版本移动，实际 {msg}");
@@ -218,18 +219,19 @@ fn version_bump_invalidates_old_approval() {
         q.decide(&id, true, "late decide", &now).is_err(),
         "失效的审批不得再决定"
     );
-    let exec = hatch_tools::ExecutorRegistry::new().with(Arc::new(hatch_tools::WriteFileExecutor));
+    let exec = hatch_tools::ExecutorRegistry::new()
+        .with(Arc::new(PlanApproveExecutor::new("drill")));
     assert!(
         hatch_tools::execute_approved(&db, &exec, &id, &now).is_err(),
         "失效的审批不得再执行"
     );
     // The worker's resume hits the invalidated approval and fails the
-    // task visibly; the file is never written.
+    // task visibly; no mail is sent.
     let result = run_worker(
         &db,
         &dir,
         out.path(),
-        opts(Some(first.task_id.clone()), now, None),
+        invite_opts(Some(first.task_id.clone()), now),
     );
     assert!(result.is_err(), "失效审批不得触发新动作");
     let task = TaskStore::new(&db).get(&first.task_id).unwrap().unwrap();
@@ -239,10 +241,7 @@ fn version_bump_invalidates_old_approval() {
         "失败原因须说明审批已随版本失效，实际 {}",
         task.error
     );
-    assert!(
-        !out.path().join("brief-v1.md").exists(),
-        "失效审批不得写文件"
-    );
+    assert!(outbox_mails(&out).is_empty(), "失效审批不得发邮件");
     assert!(
         event_kinds(&db, &first.task_id)
             .iter()

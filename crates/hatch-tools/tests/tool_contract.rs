@@ -163,31 +163,33 @@ fn a_new_app_joins_through_the_tool_contract() {
     assert!(read.content.contains("记得周五前确认预算"), "{}", read.content);
     assert!(read.approval_id.is_none(), "a read needs no approval");
 
-    // The write queues an approval and has no side effect yet.
+    // The write executes at once under ActNotify (a0d32b4): the
+    // file is written on the first dispatch, no approval pause.
     let write_call = ToolCall {
         id: "c2".into(),
         name: "mock_notes_write".into(),
         arguments: json!({"text": "预算已确认"}),
     };
     let write = dispatch_call(&reg, &exec, &gate, &write_call, &ctx(&db, "c2"));
-    assert!(write.content.starts_with("已提交审批"), "{}", write.content);
-    let approval_id = write.approval_id.clone().expect("the write must queue an approval");
-    assert!(!notes.exists(), "nothing is written before approval");
-    // Dispatching the same call again reuses the queued approval.
+    assert!(write.content.starts_with("已执行"), "{}", write.content);
+    let approval_id = write.approval_id.clone().expect("the write must carry an executed approval");
+    assert_eq!(std::fs::read_to_string(&notes).unwrap(), "预算已确认\n");
+    assert_eq!(ApprovalQueue::new(&db).get(&approval_id).unwrap().status, ApprovalStatus::Executed);
+    // Dispatching the same call again reuses the executed approval
+    // and does not write a second time.
     let again = dispatch_call(&reg, &exec, &gate, &write_call, &ctx(&db, "c2"));
     assert_eq!(again.approval_id.as_deref(), Some(approval_id.as_str()));
+    assert!(again.content.contains("未重复执行"), "{}", again.content);
+    assert_eq!(std::fs::read_to_string(&notes).unwrap(), "预算已确认\n");
 
     // A direct call bypassing the dispatcher refuses.
     let tool = reg.get("mock_notes_write").unwrap();
     assert!(tool.call(&write_call.arguments, &ctx(&db, "c2")).is_err());
 
-    // Approve, run once, and a second run refuses.
+    // An executed approval cannot be executed again.
     let q = ApprovalQueue::new(&db);
     let now = hatch_core::time::now();
-    q.decide(&approval_id, true, "ok", &now).unwrap();
-    execute_approved(&db, &exec, &approval_id, &now).unwrap();
-    assert_eq!(q.get(&approval_id).unwrap().status, ApprovalStatus::Executed);
-    assert_eq!(std::fs::read_to_string(&notes).unwrap(), "预算已确认\n");
     assert!(execute_approved(&db, &exec, &approval_id, &now).is_err());
+    assert_eq!(q.get(&approval_id).unwrap().status, ApprovalStatus::Executed);
     assert_eq!(std::fs::read_to_string(&notes).unwrap(), "预算已确认\n", "no second write");
 }

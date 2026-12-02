@@ -8,9 +8,7 @@
 //! No real site, no real login, no real model.
 
 use super::p1_submit_drill::{only_task, run_chat_submit, setup, sweep_detail, sweep_until, EnvGuard};
-use crate::commands::task_list_drill::{approve_write, artifact_approval_id};
 use crate::commands::task_resident::ResidentWorker;
-use hatch_core::time::now;
 use hatch_tasks::{TaskStatus, TaskStore};
 use serde_json::json;
 use std::io::{Read, Write};
@@ -99,15 +97,12 @@ fn react_reads_unseen_local_page_and_reports_the_fact() {
     let task = TaskStore::new(&app.db).get(&task_id).unwrap().unwrap();
     assert_eq!(task.kind, "react");
     let mut worker = ResidentWorker::new(&app);
-    assert!(
-        sweep_until(&app, &mut worker, &task_id, TaskStatus::Blocked, 30_000),
-        "任务应在调研简报审批上阻塞；{}",
-        sweep_detail(&app, &task_id)
-    );
-    approve_write(&app.db, &artifact_approval_id(&app.db, &task_id), now());
+    // The artifact write executes at once under ActNotify (a0d32b4),
+    // so the resident worker runs the task straight to done — the
+    // research write needs no approval pause.
     assert!(
         sweep_until(&app, &mut worker, &task_id, TaskStatus::Done, 30_000),
-        "批准后任务应完成；{}",
+        "任务应完成；{}",
         sweep_detail(&app, &task_id)
     );
     let out_dir = app.home.join("task-out").join(&task_id);

@@ -1,6 +1,6 @@
 //! End-to-end: build → share → approve → deliver, plus the dispatch path
-//! (widget payload through `dispatch_call`, artifact creation queued for
-//! approval).
+//! (widget payload through `dispatch_call`, artifact creation executes
+//! at once under ActNotify).
 
 use hatch_artifacts::executor::{share_approval_payload, CreateArtifactExecutor, ShareArtifactExecutor};
 use hatch_artifacts::store::{ArtifactKind, ArtifactStore};
@@ -99,8 +99,8 @@ fn build_share_approve_deliver_end_to_end() {
 }
 
 #[test]
-fn dispatch_show_options_carries_widget_and_create_queues_approval() {
-    let (db, _d, _root, exec, reg) = env();
+fn dispatch_show_options_carries_widget_and_create_executes_immediately() {
+    let (db, _d, root, exec, reg) = env();
     let gate = Gatekeeper::new(PolicyConfig::default());
 
     // show_options: direct call, widget payload rides along, text is the fallback.
@@ -121,7 +121,8 @@ fn dispatch_show_options_carries_widget_and_create_queues_approval() {
     assert!(w["embed_token"].as_str().is_some_and(|t| !t.is_empty()));
     assert!(r.approval_id.is_none());
 
-    // create_artifact: a file write, so it queues for approval and writes nothing yet.
+    // create_artifact: a file write, so under ActNotify it executes
+    // at once (a0d32b4) and the artifact file is created immediately.
     let r = dispatch_call(
         &reg,
         &exec,
@@ -133,7 +134,15 @@ fn dispatch_show_options_carries_widget_and_create_queues_approval() {
         },
         &ctx(&db),
     );
-    assert!(r.content.starts_with("已提交审批"), "{}", r.content);
-    assert!(r.approval_id.is_some());
+    assert!(r.content.starts_with("已执行"), "{}", r.content);
+    let id = r.approval_id.expect("executed-approval id");
     assert!(r.widget.is_none());
+    assert_eq!(
+        ApprovalQueue::new(&db).get(&id).unwrap().status,
+        ApprovalStatus::Executed
+    );
+    // The artifact file really exists under the store root.
+    let mut entries = std::fs::read_dir(&root).unwrap();
+    let entry = entries.next().expect("one artifact dir").unwrap();
+    assert!(entry.path().join("v1").join("content.md").exists());
 }

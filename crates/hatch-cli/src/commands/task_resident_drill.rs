@@ -11,8 +11,8 @@
 #![cfg(test)]
 
 use crate::app::App;
-use crate::commands::approval_service::{ApprovalService, ServiceOutcome};
 use crate::commands::task_delegate::delegate_task;
+use crate::commands::task_list_drill::approve_plan;
 use crate::commands::task_resident::{wake, ResidentWorker};
 use crate::commands::task_run_params::RunParams;
 use hatch_core::time::now;
@@ -48,6 +48,16 @@ fn brief_params() -> RunParams {
     RunParams::from_create_body(&serde_json::json!({
         "kind": "meeting-brief",
         "title": "会前准备",
+        "world": world_dir().to_string_lossy(),
+        "source": "fixture",
+    }))
+    .unwrap()
+}
+
+fn invite_params() -> RunParams {
+    RunParams::from_create_body(&serde_json::json!({
+        "kind": "meeting-invite",
+        "title": "发邀请",
         "world": world_dir().to_string_lossy(),
         "source": "fixture",
     }))
@@ -121,16 +131,6 @@ fn sweep_until(
     }
 }
 
-/// The artifact approval the worker queued for this task.
-fn artifact_approval(db: &Db, task_id: &str) -> String {
-    let step = UnitStore::new(db)
-        .get_step(task_id, "artifact")
-        .unwrap()
-        .expect("artifact 步骤应已记录");
-    assert!(!step.approval_id.is_empty(), "artifact 步骤应已记录审批 id");
-    step.approval_id
-}
-
 fn step_done_counts(db: &Db, task_id: &str) -> std::collections::HashMap<String, usize> {
     let mut counts = std::collections::HashMap::new();
     for e in EventLog::new(db).events_since(task_id, 0, 1000).unwrap() {
@@ -152,24 +152,24 @@ fn unit_count(db: &Db, task_id: &str, step: &str) -> i64 {
 }
 
 /// (a) API-only submit → the resident worker runs the task to
-/// waiting (approval) with zero `hatch task run` invocations, and
-/// the brief is not written yet (the artifact approval is pending).
+/// done with zero `hatch task run` invocations — under ActNotify
+/// the artifact write executes at once, so the brief is written in
+/// the same sweep.
 #[test]
-fn resident_runs_api_task_to_waiting_without_cli_run() {
+fn resident_runs_api_task_to_done_without_cli_run() {
     let (app, _home) = setup(2);
     let id = create_task(&app, &brief_params());
     let mut worker = ResidentWorker::new(&app);
     assert!(
-        sweep_until(&app, &mut worker, &id, TaskStatus::Blocked, 30_000),
-        "常驻 worker 应把任务跑到等待审批"
+        sweep_until(&app, &mut worker, &id, TaskStatus::Done, 30_000),
+        "常驻 worker 应把任务跑完"
     );
     let counts = step_done_counts(&app.db, &id);
     assert_eq!(counts.get("triage"), Some(&1), "triage 只应完成一次");
     assert_eq!(counts.get("gather"), Some(&1), "gather 只应完成一次");
-    assert_eq!(counts.get("artifact"), None, "artifact 未批，不应完成");
+    assert_eq!(counts.get("artifact"), Some(&1), "artifact 应完成一次");
     let out = app.home.join("task-out").join(&id).join("brief-v1.md");
-    assert!(!out.exists(), "审批未通过前不应写出简报");
-    assert!(!artifact_approval(&app.db, &id).is_empty());
+    assert!(out.exists(), "简报应已写出");
 }
 
 /// (b) Worker restart mid-task: a fresh `ResidentWorker` (new loop
@@ -184,21 +184,15 @@ fn resident_resumes_by_step_after_worker_restart() {
         &app,
         &mut worker1,
         &id,
-        TaskStatus::Blocked,
+        TaskStatus::Done,
         30_000
     ));
     // The daemon restarts: the old worker is dropped, a new one
     // starts on the same ledger. No step state lives in the worker.
+    // The task is already done — the new worker's sweep is a no-op,
+    // and no step is redone.
     drop(worker1);
     let mut worker2 = ResidentWorker::new(&app);
-    let approval = artifact_approval(&app.db, &id);
-    let outcome = ApprovalService::new(&app)
-        .approve_and_execute(&approval, "drill approve", false, &now())
-        .unwrap();
-    assert!(
-        matches!(outcome, ServiceOutcome::Executed(_)),
-        "审批应执行写文件，实际 {outcome:?}"
-    );
     assert!(sweep_until(
         &app,
         &mut worker2,
@@ -218,29 +212,22 @@ fn resident_resumes_by_step_after_worker_restart() {
     assert!(out.metadata().unwrap().len() > 0);
 }
 
-/// (c) Approval via the service + a wake completes the task even
-/// though the sweep interval is 120s: the wake, not the sweep, is
-/// what moves the worker (the thread runs the real `run_loop`).
+/// (c) Submit + a wake completes the task even though the sweep
+/// interval is 120s: the wake, not the sweep, is what moves the
+/// worker (the thread runs the real `run_loop`). Under ActNotify
+/// no approval pause stands between submit and done.
 #[test]
-fn resident_thread_wakes_on_approval_without_sweep() {
+fn resident_thread_wakes_on_submit_without_sweep() {
     let (app, _home) = setup(120);
     let (stop, handle) = crate::commands::task_resident::spawn_resident_worker(&app);
     let id = create_task(&app, &brief_params());
     wake(&app); // the API create handler wakes the worker on submit
     assert!(
-        wait_status(&app.db, &id, TaskStatus::Blocked, 30_000),
-        "常驻线程应在唤醒后把任务跑到等待审批"
+        wait_status(&app.db, &id, TaskStatus::Done, 30_000),
+        "常驻线程应在唤醒后把任务跑完——120s 的 sweep 间隔内不可能靠轮询做到"
     );
-    let approval = artifact_approval(&app.db, &id);
-    let outcome = ApprovalService::new(&app)
-        .approve_and_execute(&approval, "drill approve", false, &now())
-        .unwrap();
-    assert!(matches!(outcome, ServiceOutcome::Executed(_)));
-    wake(&app); // the HTTP approve handler wakes the worker
-    assert!(
-        wait_status(&app.db, &id, TaskStatus::Done, 10_000),
-        "审批通过后常驻线程应在 10s 内完成任务——120s 的 sweep 间隔内不可能靠轮询做到"
-    );
+    let out = app.home.join("task-out").join(&id).join("brief-v1.md");
+    assert!(out.exists(), "简报应已写出");
     drop(stop);
     handle.join().expect("常驻线程应干净退出");
 }
@@ -277,23 +264,11 @@ fn resident_wakes_parent_on_subtask_completion() {
     let mut worker = ResidentWorker::new(&app);
     // The parent is not ready while its child is still out.
     assert_eq!(status(&app.db, &parent), TaskStatus::Queued);
-    assert!(
-        sweep_until(&app, &mut worker, &child, TaskStatus::Blocked, 30_000),
-        "常驻 worker 应把子任务跑到等待审批"
-    );
-    assert_eq!(
-        status(&app.db, &parent),
-        TaskStatus::Queued,
-        "子任务未完成前父任务不应被领取"
-    );
-    let approval = artifact_approval(&app.db, &child);
-    let outcome = ApprovalService::new(&app)
-        .approve_and_execute(&approval, "drill approve", false, &now())
-        .unwrap();
-    assert!(matches!(outcome, ServiceOutcome::Executed(_)));
+    // The child runs straight to done under ActNotify — no approval
+    // pause — and the parent is then claimed and consumes it.
     assert!(
         sweep_until(&app, &mut worker, &child, TaskStatus::Done, 30_000),
-        "子任务应在审批后完成"
+        "常驻 worker 应把子任务跑完"
     );
     assert!(
         sweep_until(&app, &mut worker, &parent, TaskStatus::Done, 30_000),
@@ -326,30 +301,28 @@ fn resident_honours_pause_and_resume() {
     assert_eq!(status(&app.db, &id), TaskStatus::Blocked);
     crate::commands::task_control::resume_task(&app.db, &id, "drill resume", &now()).unwrap();
     assert_eq!(status(&app.db, &id), TaskStatus::Queued);
+    // The resumed task runs straight to done — under ActNotify the
+    // artifact write needs no approval pause.
     assert!(
-        sweep_until(&app, &mut worker, &id, TaskStatus::Blocked, 30_000),
-        "恢复后常驻 worker 应把任务跑到等待审批"
+        sweep_until(&app, &mut worker, &id, TaskStatus::Done, 30_000),
+        "恢复后常驻 worker 应把任务跑完"
     );
-    let approval = artifact_approval(&app.db, &id);
-    ApprovalService::new(&app)
-        .approve_and_execute(&approval, "drill approve", false, &now())
-        .unwrap();
-    assert!(sweep_until(
-        &app,
-        &mut worker,
-        &id,
-        TaskStatus::Done,
-        30_000
-    ));
+    let out = app.home.join("task-out").join(&id).join("brief-v1.md");
+    assert!(out.exists(), "简报应已写出");
 }
 
 /// NeedsReview (P0 #1): a decided approval whose execution outcome
 /// is unknown waits — it does not fail the task and is not retried;
 /// the ledger stays `in_progress` for a human to reconcile.
+/// The brief world's write no longer waits (ActNotify), so the
+/// staging runs on the invite world's still-Draft send approval:
+/// run 1 blocks on the plan approval, approve it, run 2 blocks on
+/// the send approval, decide it without executing, pre-open its
+/// ledger entry — then the settle marks it NeedsReview.
 #[test]
 fn resident_waits_on_needs_review_instead_of_failing() {
     let (app, _home) = setup(2);
-    let id = create_task(&app, &brief_params());
+    let id = create_task(&app, &invite_params());
     let mut worker = ResidentWorker::new(&app);
     assert!(sweep_until(
         &app,
@@ -358,7 +331,33 @@ fn resident_waits_on_needs_review_instead_of_failing() {
         TaskStatus::Blocked,
         30_000
     ));
-    let approval = artifact_approval(&app.db, &id);
+    let plan_id = TaskStore::new(&app.db)
+        .get(&id)
+        .unwrap()
+        .unwrap()
+        .plan_id;
+    approve_plan(&app.db, &plan_id, now());
+    // Wait for run 2 to reach the send approval: the task is already
+    // Blocked (from run 1), so poll for the send step's approval id
+    // rather than the status.
+    let deadline = Instant::now() + Duration::from_millis(30_000);
+    let mut approval = String::new();
+    loop {
+        if let Some(step) = UnitStore::new(&app.db)
+            .get_step(&id, "send-invite")
+            .unwrap()
+        {
+            if !step.approval_id.is_empty() {
+                approval = step.approval_id;
+                break;
+            }
+        }
+        if Instant::now() >= deadline {
+            panic!("常驻 worker 应把任务跑到发送审批");
+        }
+        let _ = worker.sweep_once();
+        std::thread::sleep(Duration::from_millis(100));
+    }
     // Decide without executing (the P0 #1 drill's crash simulation),
     // then open the ledger entry and never close it — as if the
     // executor crashed mid-flight.
@@ -392,8 +391,29 @@ fn resident_waits_on_needs_review_instead_of_failing() {
         Some("in_progress".to_string()),
         "账本应保持 in_progress，而不是失败"
     );
-    // A second sweep does not spin: NeedsReview is not "decided",
-    // so the task is not ready again.
-    assert!(!worker.sweep_once(), "待核查的任务不应被重复领取");
+    // A second sweep re-claims the task — the executed plan approval
+    // keeps it "ready" (`is_ready` treats Executed as decided) —
+    // but the re-run is a no-op, not a retry: the approval stays
+    // NeedsReview, the ledger stays in_progress, the task stays
+    // Blocked, and no mail is sent.
+    assert!(worker.sweep_once(), "已执行的计划审批会让任务保持可领取");
     assert_eq!(status(&app.db, &id), TaskStatus::Blocked);
+    assert_eq!(
+        q.get(&approval).unwrap().status,
+        ApprovalStatus::NeedsReview,
+        "重跑不得重试待核查的审批"
+    );
+    assert_eq!(
+        ledger.status(&a.idempotency_key).unwrap(),
+        Some("in_progress".to_string()),
+        "账本应保持 in_progress，而不是失败"
+    );
+    let mails = std::fs::read_dir(app.home.join("task-out").join(&id))
+        .map(|r| {
+            r.map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .filter(|n| n.ends_with(".eml"))
+                .count()
+        })
+        .unwrap_or(0);
+    assert_eq!(mails, 0, "待核查的发送不得执行");
 }

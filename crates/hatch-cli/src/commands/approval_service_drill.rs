@@ -27,6 +27,7 @@ use super::task_worker::{run_worker, KillPoint, WorkerOpts};
 use hatch_connectors::MailSender;
 use hatch_core::time::parse_rfc3339;
 use hatch_eval::World;
+use hatch_plan::{latest_plan_approval, PlanStatus, PlanStore};
 use hatch_policy::{ApprovalQueue, ApprovalStatus};
 use hatch_tasks::{EventLog, TaskStatus, TaskStore, UnitStore};
 use std::path::PathBuf;
@@ -312,7 +313,7 @@ fn worker_resume_settles_decided_approval() {
     let out = TempDir::new().unwrap();
     let opts = |task_id: Option<String>| WorkerOpts {
         task_id,
-        kind: None,
+        kind: Some("meeting-invite".into()),
         lease_ttl_secs: 1,
         now_override: Some(now),
         kill: KillPoint::None,
@@ -320,39 +321,68 @@ fn worker_resume_settles_decided_approval() {
         app: Some(Arc::clone(&app)),
         max_model_calls: None,
     };
-    // First run: triage + gather run, then the artifact step blocks
-    // on its write approval.
+    let outbox_mails = || {
+        std::fs::read_dir(out.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(".eml"))
+            .count()
+    };
+    // First run: the worker blocks on the plan approval (the brief
+    // world's write no longer waits under ActNotify, so the settle
+    // drill runs on the invite world's still-Draft plan approval).
     let first = run_worker(&db, &dir, out.path(), opts(None)).unwrap();
-    assert!(first.blocked.is_some(), "第一轮应在审批上暂停");
+    assert!(first.blocked.is_some(), "第一轮应在计划审批上暂停");
+    assert_eq!(first.steps_done, 0, "计划未批前不执行任何步骤");
     let task_id = first.task_id.clone();
-    let approval_id = UnitStore::new(&db)
-        .get_step(&task_id, "artifact")
+    let plan_id = TaskStore::new(&db)
+        .get(&task_id)
         .unwrap()
         .unwrap()
-        .approval_id;
-    assert!(!out.path().join("brief-v1.md").exists(), "批准前不得写文件");
+        .plan_id;
+    let plan = PlanStore::new(&db).get(&plan_id).unwrap().unwrap();
+    let approval_id = latest_plan_approval(&db, &plan).unwrap().unwrap().id;
+    assert_eq!(outbox_mails(), 0, "批准前不得有邮件");
     // Crash after decide: the decision is persisted, the execution
     // never ran.
     let status = ApprovalQueue::new(&db)
         .decide(&approval_id, true, "drill: crash after decide", &now)
         .unwrap();
     assert_eq!(status, ApprovalStatus::Approved);
-    assert!(!out.path().join("brief-v1.md").exists());
+    assert_eq!(outbox_mails(), 0);
     // Second run: the resumed worker settles the decided approval
-    // through the shared service before dispatching, and the task
-    // completes.
+    // through the shared service before dispatching — the plan is
+    // approved, the read steps run, and the worker then blocks on
+    // the send approval with no mail yet.
     let second = run_worker(&db, &dir, out.path(), opts(Some(task_id.clone()))).unwrap();
+    assert_eq!(second.steps_done, 2, "read-calendar + read-mail 已完成");
+    assert!(second.blocked.is_some(), "第二轮应在发送审批上暂停");
     assert_eq!(
         TaskStore::new(&db).get(&task_id).unwrap().unwrap().status,
-        TaskStatus::Done,
-        "resumed worker must finish the task (blocked: {:?})",
+        TaskStatus::Blocked,
+        "resumed worker must reach the send approval (blocked: {:?})",
         second.blocked
     );
-    assert!(out.path().join("brief-v1.md").exists(), "the settled approval wrote the brief");
+    assert_eq!(
+        PlanStore::new(&db).get(&plan_id).unwrap().unwrap().status,
+        PlanStatus::Executing,
+        "the settled plan approval let the run start; the plan is executing, blocked on the send step"
+    );
     assert_eq!(
         ApprovalQueue::new(&db).get(&approval_id).unwrap().status,
         ApprovalStatus::Executed
     );
+    let send_id = UnitStore::new(&db)
+        .get_step(&task_id, "send-invite")
+        .unwrap()
+        .unwrap()
+        .approval_id;
+    assert!(!send_id.is_empty(), "send-invite 步骤应已记录审批 id");
+    assert_eq!(
+        ApprovalQueue::new(&db).get(&send_id).unwrap().status,
+        ApprovalStatus::Pending
+    );
+    assert_eq!(outbox_mails(), 0, "批准发送前不得有邮件");
     let settled = EventLog::new(&db)
         .events_since(&task_id, 0, 1000)
         .unwrap()

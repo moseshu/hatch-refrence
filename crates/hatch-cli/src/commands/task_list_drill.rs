@@ -10,6 +10,7 @@
 #![cfg(test)]
 
 use super::task_edit::edit_step;
+use super::task_steps::artifact_origin;
 use super::task_view::{detail, list_summaries};
 use super::task_worker::{run_worker, KillPoint, WorkerOpts, WorkerReport};
 use hatch_connectors::mail::fixture::FileOutbox;
@@ -19,7 +20,7 @@ use hatch_plan::{latest_plan_approval, PlanApproveExecutor, PlanStatus, PlanStor
 use hatch_policy::{ApprovalQueue, ApprovalStatus};
 use hatch_store::Db;
 use hatch_tasks::{EventLog, StepEdit, TaskCommands, TaskStatus, TaskStore, UnitStore};
-use hatch_tools::{execute_approved, ExecOutcome, ExecutorRegistry, SendEmailExecutor, WriteFileExecutor};
+use hatch_tools::{execute_approved, ExecutorRegistry, SendEmailExecutor};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -51,28 +52,15 @@ pub(crate) fn opts(task_id: Option<String>, kind: Option<&str>, now: Timestamp, 
     }
 }
 
-/// Run a fresh brief task until it blocks on the artifact approval:
-/// triage + gather done, artifact gated.
-pub(crate) fn run_blocked(db: &Arc<Db>, dir: &Path, out: &TempDir, now: Timestamp) -> WorkerReport {
+/// Run a fresh brief task to completion: under ActNotify the
+/// artifact write executes at once (a0d32b4), so one run finishes
+/// all three steps and writes the brief — nothing blocks.
+pub(crate) fn run_completed(db: &Arc<Db>, dir: &Path, out: &TempDir, now: Timestamp) -> WorkerReport {
     let report = run_worker(db, dir, out.path(), opts(None, None, now, KillPoint::None)).unwrap();
-    assert!(report.blocked.is_some(), "第一轮应在审批上暂停");
-    assert_eq!(report.steps_done, 2, "triage + gather 已完成，artifact 待批");
+    assert!(report.blocked.is_none(), "不应在审批上暂停");
+    assert_eq!(report.steps_done, 3, "triage + gather + artifact 一次跑完");
+    assert!(out.path().join("brief-v1.md").exists(), "简报应在同一轮写出");
     report
-}
-
-/// Approve a write approval and execute it (the `hatch approvals
-/// approve` path, in-process): a merely-decided approval leaves the
-/// worker blocked on it, so the execution is part of the approval.
-pub(crate) fn approve_write(db: &Db, id: &str, now: Timestamp) {
-    let q = ApprovalQueue::new(db);
-    let status = q.decide(id, true, "drill approve write", &now).unwrap();
-    assert_eq!(status, ApprovalStatus::Approved);
-    let exec = ExecutorRegistry::new().with(Arc::new(WriteFileExecutor));
-    let outcome = execute_approved(db, &exec, id, &now).unwrap();
-    assert!(
-        matches!(outcome, ExecOutcome::Executed(_)),
-        "审批执行应成功，实际 {outcome:?}"
-    );
 }
 
 /// Run the worker with a kill point: it returns Err (the simulated
@@ -159,10 +147,11 @@ fn list_shows_each_task_once_with_progress_and_approvals() {
     let c = store
         .create("meeting-invite", "发邀请", "daemon", "", 3, None, &now)
         .unwrap();
-    // One brief runs to its approval (a fresh task); the other two
-    // stay fresh.
-    let blocked = run_blocked(&db, &dir, &out, now);
-    let a_id = blocked.task_id.clone();
+    // One brief runs to completion (a fresh task); the other two
+    // stay fresh. Under ActNotify the write executes at once, so
+    // the finished task carries zero pending approvals.
+    let completed = run_completed(&db, &dir, &out, now);
+    let a_id = completed.task_id.clone();
 
     let rows = list_summaries(&db, None, 50).unwrap();
     assert_eq!(rows.len(), 3, "三个任务应各出现一次");
@@ -171,28 +160,39 @@ fn list_shows_each_task_once_with_progress_and_approvals() {
     assert!(ids.contains(a_id.as_str()) && ids.contains(b.id.as_str()));
     assert!(ids.contains(c.id.as_str()));
     let row_a = rows.iter().find(|r| r.id == a_id).unwrap();
-    assert_eq!((row_a.steps_done, row_a.steps_total), (2, 3));
-    assert_eq!(row_a.pending_approvals, 1);
+    assert_eq!((row_a.steps_done, row_a.steps_total), (3, 3));
+    assert_eq!(row_a.pending_approvals, 0);
     assert_eq!(row_a.plan_version, 1);
     let row_b = rows.iter().find(|r| r.id == b.id).unwrap();
     assert_eq!((row_b.steps_done, row_b.steps_total), (0, 0));
     assert_eq!(row_b.pending_approvals, 0);
 
     // The status filter reads the same projection.
-    assert_eq!(list_summaries(&db, Some(TaskStatus::Blocked), 50).unwrap().len(), 1);
-    assert_eq!(list_summaries(&db, Some(TaskStatus::Done), 50).unwrap().len(), 0);
+    assert_eq!(list_summaries(&db, Some(TaskStatus::Blocked), 50).unwrap().len(), 0);
+    assert_eq!(list_summaries(&db, Some(TaskStatus::Done), 50).unwrap().len(), 1);
 
-    // The detail is the plan card: steps with expected, the current
-    // step, and the pending approval.
+    // The detail is the plan card: steps with expected, no current
+    // step (all done), and no linked approvals — under ActNotify the
+    // executed write approval is recorded in the queue but never
+    // linked to the task or the step (the dispatch path only records
+    // Pending/Approved approvals; see the report for the gap).
     let d = detail(&db, &a_id).unwrap();
-    assert_eq!(d.status, "blocked");
+    assert_eq!(d.status, "done");
     assert_eq!(d.steps.len(), 3);
-    assert_eq!(d.current_step, "artifact");
-    assert_eq!(d.steps_done, 2);
+    assert_eq!(d.current_step, "");
+    assert_eq!(d.steps_done, 3);
     assert!(!d.steps[0].expected.is_empty(), "步骤应带 expected");
-    assert_eq!(d.approvals.len(), 1);
-    assert_eq!(d.approvals[0].status, "pending");
-    assert_eq!(d.approvals[0].step_id, "artifact");
+    assert!(d.approvals.is_empty(), "已执行审批未链接到任务，详情里没有审批行");
+    // ...but the queue does hold exactly one executed write approval
+    // for this task's artifact origin.
+    let queued: Vec<_> = ApprovalQueue::new(&db)
+        .list(None)
+        .unwrap()
+        .into_iter()
+        .filter(|a| a.kind == "write_file" && a.origin == artifact_origin(&a_id, 1))
+        .collect();
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0].status, ApprovalStatus::Executed);
 }
 
 /// Two edits racing on the same expected version: the first wins at
@@ -272,7 +272,8 @@ fn edit_executed_step_rejected_and_gated_step_editable() {
     .unwrap();
     assert!(ok.contains("v1 → v2"), "待执行步骤应可编辑，实际 {ok}");
 
-    // Run on: gather executes, artifact dispatches its approval.
+    // Run on: gather executes, and the artifact write executes at
+    // once under ActNotify — the second run completes the task.
     // The clock must advance past the killed run's 1s lease, or the
     // task is still running under a live lease and cannot be taken
     // over.
@@ -284,12 +285,31 @@ fn edit_executed_step_rejected_and_gated_step_editable() {
         opts(Some(task_id.clone()), None, later, KillPoint::None),
     )
     .unwrap();
-    assert!(second.blocked.is_some(), "第二轮应在 artifact 审批上暂停");
-    let old_id = artifact_approval_id(&db, &task_id);
-    assert!(!old_id.is_empty());
+    assert_eq!(second.steps_done, 3, "第二轮应跑完三步");
+    assert!(second.blocked.is_none(), "第二轮不应再暂停");
+    assert!(out.path().join("brief-v1.md").exists(), "简报应在第二轮写出");
+    // Under ActNotify the dispatch path only records Pending /
+    // Approved approvals, so the executed write leaves no approval
+    // id on the step — the approval lives in the queue alone. Find
+    // it by origin (the gather edit bumped the task to v2, so the
+    // write was dispatched at v2).
+    let executed: Vec<_> = ApprovalQueue::new(&db)
+        .list(None)
+        .unwrap()
+        .into_iter()
+        .filter(|a| a.kind == "write_file" && a.origin == artifact_origin(&task_id, 2))
+        .collect();
+    assert_eq!(executed.len(), 1, "应恰好一个已执行写入审批");
+    let old_id = executed[0].id.clone();
+    assert_eq!(executed[0].status, ApprovalStatus::Executed);
 
-    // The gated artifact step is editable; the old approval dies.
-    let ok = edit_step(
+    // The executed artifact step is no longer editable — the task
+    // is terminal, so the edit is refused at the task gate before
+    // it even reaches the step ("已是 done" is what the step gate
+    // says on a live task; triage above already covers that path).
+    // The executed approval stays executed (it is not invalidated
+    // by the refused edit).
+    let done = edit_step(
         &db,
         &task_id,
         "artifact",
@@ -298,38 +318,152 @@ fn edit_executed_step_rejected_and_gated_step_editable() {
         "user",
         &now,
     )
-    .unwrap();
-    assert!(ok.contains("v2 → v3"), "待审批步骤应可编辑，实际 {ok}");
+    .unwrap_err();
+    assert!(
+        done.to_string().contains("终态"),
+        "终态任务的步骤应被拒，实际 {done}"
+    );
     assert_eq!(
         ApprovalQueue::new(&db).get(&old_id).unwrap().status,
+        ApprovalStatus::Executed,
+        "已执行审批不随拒掉的编辑失效"
+    );
+    assert!(
+        artifact_approval_id(&db, &task_id).is_empty(),
+        "步骤本就没记录审批引用，拒掉的编辑不得凭空写一个"
+    );
+
+    // A step gated on a still-pending approval IS editable — the
+    // brief world has none left under ActNotify, so the gated case
+    // runs on an invite task: plan approved, send-invite waiting.
+    let invite = run_worker(
+        &db,
+        &dir,
+        out.path(),
+        opts(None, Some("meeting-invite"), now, KillPoint::None),
+    )
+    .unwrap();
+    assert!(invite.blocked.is_some(), "邀请任务第一轮应在计划审批上暂停");
+    assert_eq!(invite.steps_done, 0);
+    let invite_id = invite.task_id.clone();
+    let plan_id = TaskStore::new(&db)
+        .get(&invite_id)
+        .unwrap()
+        .unwrap()
+        .plan_id;
+    approve_plan(&db, &plan_id, now);
+    let second = run_worker(
+        &db,
+        &dir,
+        out.path(),
+        opts(Some(invite_id.clone()), None, now, KillPoint::None),
+    )
+    .unwrap();
+    assert!(second.blocked.is_some(), "第二轮应在发送审批上暂停");
+    assert_eq!(second.steps_done, 2);
+    let send_id = UnitStore::new(&db)
+        .get_step(&invite_id, "send-invite")
+        .unwrap()
+        .unwrap()
+        .approval_id;
+    assert!(!send_id.is_empty(), "send-invite 步骤应已记录审批 id");
+
+    // The gated send step is editable; the old approval dies. An
+    // executing plan refuses edits ("先取消"), so pause the plan
+    // first — the pause is the product's own edit window for a
+    // running plan; the plan drops back to pending_approval on edit.
+    let plan = PlanStore::new(&db)
+        .block(&plan_id, "drill", "drill pause plan", &now)
+        .unwrap();
+    assert_eq!(plan.status, PlanStatus::Blocked);
+    let ok = edit_step(
+        &db,
+        &invite_id,
+        "send-invite",
+        1,
+        &StepEdit { title: Some("发邀请（已修订）".into()), ..Default::default() },
+        "user",
+        &now,
+    )
+    .unwrap();
+    assert!(ok.contains("v1 → v2"), "待审批步骤应可编辑，实际 {ok}");
+    assert_eq!(
+        ApprovalQueue::new(&db).get(&send_id).unwrap().status,
         ApprovalStatus::Invalidated,
         "旧审批应随版本失效"
     );
     assert!(
-        artifact_approval_id(&db, &task_id).is_empty(),
+        UnitStore::new(&db)
+            .get_step(&invite_id, "send-invite")
+            .unwrap()
+            .unwrap()
+            .approval_id
+            .is_empty(),
         "编辑应清空步骤的审批引用，下次续跑重新排队"
     );
 }
 
-/// The full edit → resume flow: an edited gated step resumes on a
-/// FRESH approval (the old key is dead), with zero extra model
-/// calls, and finishes 3/3 after approval.
+/// The edit → resume flow, on the invite world (the brief world's
+/// write no longer gates under ActNotify): editing the gated send
+/// step invalidates its approval, and the resume then fails the
+/// step visibly on the stale approval instead of re-dispatching —
+/// an invalidated approval never triggers a new action (the same
+/// rule the version-bump drill guards). No mail is sent.
 #[test]
-fn edit_gated_step_then_resume_gets_fresh_approval() {
+fn edit_gated_step_then_resume_fails_visibly_on_stale_approval() {
     let (db, dir, out, now, _) = setup();
-    let first = run_blocked(&db, &dir, &out, now);
+    // Run 1 blocks on the plan approval, before any step runs.
+    let first = run_worker(
+        &db,
+        &dir,
+        out.path(),
+        opts(None, Some("meeting-invite"), now, KillPoint::None),
+    )
+    .unwrap();
+    assert!(first.blocked.is_some(), "第一轮应在计划审批上暂停");
+    assert_eq!(first.steps_done, 0);
+    assert_eq!(first.model_calls, 0, "计划审批前不得调模型");
     let task_id = first.task_id.clone();
-    let old_id = artifact_approval_id(&db, &task_id);
-    assert_eq!(first.model_calls, 9, "第一轮应调 9 次脚本模型");
+    let plan_id = TaskStore::new(&db)
+        .get(&task_id)
+        .unwrap()
+        .unwrap()
+        .plan_id;
+    approve_plan(&db, &plan_id, now);
+    // Run 2 reads the mailbox/calendar, then blocks on the send
+    // approval.
+    let second = run_worker(
+        &db,
+        &dir,
+        out.path(),
+        opts(Some(task_id.clone()), None, now, KillPoint::None),
+    )
+    .unwrap();
+    assert!(second.blocked.is_some(), "第二轮应在发送审批上暂停");
+    assert_eq!(second.steps_done, 2);
+    let old_id = UnitStore::new(&db)
+        .get_step(&task_id, "send-invite")
+        .unwrap()
+        .unwrap()
+        .approval_id;
+    assert!(!old_id.is_empty(), "send-invite 步骤应已记录审批 id");
+
+    // An executing plan refuses edits ("先取消"), so pause the plan
+    // first — the pause is the product's own edit window for a
+    // running plan; the edit drops it back to pending_approval.
+    let plan = PlanStore::new(&db)
+        .block(&plan_id, "drill", "drill pause plan", &now)
+        .unwrap();
+    assert_eq!(plan.status, PlanStatus::Blocked);
 
     let ok = edit_step(
         &db,
         &task_id,
-        "artifact",
+        "send-invite",
         1,
         &StepEdit {
-            title: Some("写简报文件（已修订）".into()),
-            expected: Some("简报已写入（修订版）".into()),
+            title: Some("发邀请（已修订）".into()),
+            expected: Some("邀请已发送（修订版）".into()),
             ..Default::default()
         },
         "user",
@@ -342,25 +476,13 @@ fn edit_gated_step_then_resume_gets_fresh_approval() {
         ApprovalStatus::Invalidated
     );
 
-    // Resume: a new approval is queued (a different id), no model
-    // calls, steps still 2/3.
-    let second = run_worker(
-        &db,
-        &dir,
-        out.path(),
-        opts(Some(task_id.clone()), None, now, KillPoint::None),
-    )
-    .unwrap();
-    assert_eq!(second.model_calls, 0, "续跑不得再调模型");
-    assert_eq!(second.steps_done, 2);
-    assert!(second.blocked.is_some(), "续跑应在新审批上暂停");
-    let new_id = artifact_approval_id(&db, &task_id);
-    assert!(!new_id.is_empty(), "续跑应记录新审批 id");
-    assert_ne!(new_id, old_id, "续跑应排一个新审批，而不是复用已失效的");
-
-    // Approve the fresh approval; the resume finishes 3/3 and
-    // writes exactly one brief.
-    approve_write(&db, &new_id, now);
+    // The edit dropped the plan back to pending_approval with a
+    // fresh plan approval queued; approve it, then resume. The plan
+    // step still carries the old (now invalidated) send approval,
+    // so the resume fails the send step visibly instead of
+    // re-dispatching — no fresh send approval, no mail, no silent
+    // retry.
+    approve_plan(&db, &plan_id, now);
     let third = run_worker(
         &db,
         &dir,
@@ -368,19 +490,37 @@ fn edit_gated_step_then_resume_gets_fresh_approval() {
         opts(Some(task_id.clone()), None, now, KillPoint::None),
     )
     .unwrap();
-    assert_eq!(third.steps_done, 3);
-    assert!(third.blocked.is_none());
-    assert_eq!(third.artifact, Some(out.path().join("brief-v1.md")));
-    assert!(out.path().join("brief-v1.md").exists());
+    assert_eq!(third.model_calls, 0, "续跑不得再调模型");
+    assert_eq!(third.steps_done, 2);
+    assert!(
+        third.blocked.as_deref().is_some_and(|b| b.contains("已随计划版本失效")),
+        "续跑应在失效审批上可见失败，实际 {:?}",
+        third.blocked
+    );
     let task = TaskStore::new(&db).get(&task_id).unwrap().unwrap();
-    assert_eq!(task.status, TaskStatus::Done);
+    assert_eq!(task.status, TaskStatus::Blocked);
     assert_eq!(task.plan_version, 2);
-    let done = EventLog::new(&db)
-        .events_since(&task_id, 0, 1000)
+    let send = UnitStore::new(&db)
+        .get_step(&task_id, "send-invite")
         .unwrap()
-        .into_iter()
-        .filter(|e| e.kind == "step_done")
-        .count();
-    assert_eq!(done, 3, "每步恰好一个 step_done 事件");
+        .unwrap();
+    assert_eq!(send.status, hatch_tasks::ExecStatus::Failed);
+    assert_eq!(send.failure_kind, "needs_human");
+    assert!(send.output.contains("已随计划版本失效"), "失败原因须说明审批已失效，实际 {}", send.output);
+    assert_eq!(send.title, "发邀请（已修订）", "编辑本身应已应用");
+    assert!(send.approval_id.is_empty(), "失效步骤不得再挂审批引用");
+    assert_eq!(
+        ApprovalQueue::new(&db).get(&old_id).unwrap().status,
+        ApprovalStatus::Invalidated,
+        "旧发送审批应随版本失效"
+    );
+    assert!(
+        ApprovalQueue::new(&db)
+            .list(Some(ApprovalStatus::Pending))
+            .unwrap()
+            .is_empty(),
+        "失效后不得再排新审批"
+    );
+    assert!(outbox_mails(&out).is_empty(), "失效审批不得发邮件");
 }
 
