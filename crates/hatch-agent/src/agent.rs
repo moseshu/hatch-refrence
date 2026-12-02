@@ -508,9 +508,7 @@ impl<'a> Agent<'a> {
                         )?;
                         continue;
                     }
-                    report.stop = StopReason::ModelError(format!(
-                        "模型输出被截断，本次响应的工具调用未执行：{}", e.message
-                    ));
+                    report.stop = StopReason::Truncated(e.message);
                     unanswered::annotate(self.db, &sessions, session, &report.approvals, now);
                     return Ok(report);
                 }
@@ -566,7 +564,16 @@ impl<'a> Agent<'a> {
                             if let Some(usage) = e2.usage {
                                 add_usage(&mut report.usage, &usage);
                             }
-                            report.stop = StopReason::ModelError(format!("模型输出被截断：{}", e2.message));
+                            report.stop = StopReason::Truncated(e2.message);
+                            unanswered::annotate(self.db, &sessions, session, &report.approvals, now);
+                            return Ok(report);
+                        }
+                        Err(e2) if e2.is_provider_failure() => {
+                            report.stop = StopReason::ModelError(e2.to_string());
+                            emit(
+                                ProgressKind::Stopped,
+                                format!("模型错误：{}", clip(&e2.message, 80)),
+                            );
                             unanswered::annotate(self.db, &sessions, session, &report.approvals, now);
                             return Ok(report);
                         }

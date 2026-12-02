@@ -148,6 +148,34 @@ fn step_limit_and_model_errors_are_reported() {
 }
 
 #[test]
+fn truncated_outputs_end_the_turn_without_a_provider_failure() {
+    use hatch_llm::LlmError;
+
+    let db = Db::open_in_memory().unwrap();
+    let now = hatch_core::time::now();
+    let exec = ExecutorRegistry::new();
+    let gate = Gatekeeper::new(PolicyConfig::default());
+    let tools = default_registry();
+    for prefix in [vec![], vec![Err(LlmError::backend("empty answer"))]] {
+        let mut responses = prefix;
+        responses.push(Err(LlmError::truncated("max_output_tokens")));
+        let router = Router::single(Arc::new(ScriptedModel::new("m", responses)));
+        let agent = Agent {
+            db: &db,
+            router: &router,
+            tools: &tools,
+            executors: &exec,
+            gate: &gate,
+            config: AgentConfig { max_steps: 1, ..Default::default() },
+        };
+        let session = SessionStore::new(&db).create("t", &now).unwrap();
+        let report = agent.run_turn(&session, "hi", &now).unwrap();
+        assert_eq!(report.stop, StopReason::Truncated("max_output_tokens".into()));
+        assert!(report.answer.is_none());
+    }
+}
+
+#[test]
 fn last_step_disables_tools_and_forces_an_answer() {
     let db = Db::open_in_memory().unwrap();
     let now = hatch_core::time::now();

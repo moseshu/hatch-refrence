@@ -1,5 +1,6 @@
 //! Common run manifest for the different eval world drivers.
 
+use super::eval_heldout::SetupError;
 use anyhow::{bail, Context, Result};
 use hatch_core::{ids, secrets, time};
 use hatch_eval::memory::git_state;
@@ -8,6 +9,14 @@ use hatch_eval::scorecard::{Metadata, Round, RoundOrigin, Run};
 use serde_json::{json, Value};
 use std::io::Write;
 use std::path::Path;
+
+fn setup<T>(heldout: bool, issue: SetupError, result: Result<T>) -> Result<T> {
+    if heldout {
+        result.context(issue)
+    } else {
+        result
+    }
+}
 
 pub(super) const MEMORY_MANIFEST: &str = ".memory-run.json";
 
@@ -88,13 +97,21 @@ impl Recording<'_> {
             round_origin,
         } = self;
         let (world, live, heldout) = (*world, *live, *heldout);
-        if resolve_location(out)?.starts_with(world.canonicalize()?) {
-            bail!("--out 必须位于评估世界目录之外");
-        }
-        std::fs::create_dir_all(out)?;
-        if std::fs::read_dir(out)?.next().is_some() {
-            bail!("--out 必须是新的空目录，避免混用旧运行的报告");
-        }
+        let prepare_output = || -> Result<()> {
+            if resolve_location(out)?.starts_with(world.canonicalize()?) {
+                bail!("--out 必须位于评估世界目录之外");
+            }
+            if heldout {
+                super::eval_heldout::private_dir(out)?;
+            } else {
+                std::fs::create_dir_all(out)?;
+            }
+            if std::fs::read_dir(out)?.next().is_some() {
+                bail!("--out 必须是新的空目录，避免混用旧运行的报告");
+            }
+            Ok(())
+        };
+        setup(heldout, SetupError::Output, prepare_output())?;
         let metadata = Metadata::load(world)?;
         let fixture_fingerprint = hatch_eval::markers::fingerprint(world);
         let (commit, dirty) = git_state(Path::new("."));
@@ -136,11 +153,15 @@ impl Recording<'_> {
         let manifest = out.join("run.json");
         // Reserve this directory before calling any model. A hard stop leaves
         // a "running" manifest with the exact input configuration.
-        std::fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&manifest)?
-            .write_all(&serde_json::to_vec_pretty(&manifest_run)?)?;
+        let reserve_manifest = || -> Result<()> {
+            std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&manifest)?
+                .write_all(&serde_json::to_vec_pretty(&manifest_run)?)?;
+            Ok(())
+        };
+        setup(heldout, SetupError::Output, reserve_manifest())?;
         let capture = Capture::default();
         let result = capture.scope(run);
         if let Some(parent) = hatch_eval::recording::current() {
@@ -201,6 +222,17 @@ impl Recording<'_> {
         if diagnostics.is_file() {
             std::fs::remove_file(diagnostics)?;
         }
+        if heldout {
+            let path = out.join("summary.md");
+            let mut summary = manifest_run.render_heldout_summary();
+            if path.is_file() {
+                summary.push_str(&std::fs::read_to_string(&path)?);
+            }
+            std::fs::write(path, &summary)?;
+            if round_origin.is_none() {
+                print!("{summary}");
+            }
+        }
         result
     }
 }
@@ -218,7 +250,7 @@ pub(super) fn write_atomic(path: &Path, data: &impl serde::Serialize) -> Result<
 
 // Resolve existing ancestors as well, so a symlink above a new directory
 // cannot place a ledger inside the fixture or the reserved output tree.
-fn resolve_location(path: &Path) -> Result<std::path::PathBuf> {
+pub(super) fn resolve_location(path: &Path) -> Result<std::path::PathBuf> {
     match path.canonicalize() {
         Ok(path) => Ok(path),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -234,54 +266,60 @@ fn resolve_location(path: &Path) -> Result<std::path::PathBuf> {
 }
 
 pub(super) fn with_ledger(
+    run_id: &str,
     ledger: Option<&Path>,
     out: &Path,
     world: &Path,
     heldout: bool,
     attempt: Option<&Path>,
-    run: impl FnOnce(String) -> Result<()>,
+    run: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
-    let id = ids::random_id("eval");
     let Some(ledger) = ledger else {
-        return run(id);
+        return run();
     };
-    let output = std::path::absolute(out)?;
-    let ledger = std::path::absolute(ledger)?;
-    let ledger_location = resolve_location(&ledger)?;
-    anyhow::ensure!(
-        !ledger_location.starts_with(resolve_location(&output)?)
-            && !ledger_location.starts_with(resolve_location(world)?),
-        "--ledger 必须位于 --out 和 --world 之外"
-    );
-    std::fs::create_dir_all(&ledger)?;
-    let entry = ledger.join(format!("{id}.json"));
-    let attempt = attempt.map(read_json).transpose()?;
-    if let Some(attempt) = &attempt {
-        for field in ["hypothesis", "change", "expected_impact"] {
-            anyhow::ensure!(
-                attempt[field]
-                    .as_str()
-                    .is_some_and(|text| !text.trim().is_empty()),
-                "尝试记录缺少 {field}"
-            );
+    let prepare_ledger = || -> Result<_> {
+        let output = std::path::absolute(out)?;
+        let ledger = std::path::absolute(ledger)?;
+        let ledger_location = resolve_location(&ledger)?;
+        anyhow::ensure!(
+            !ledger_location.starts_with(resolve_location(&output)?)
+                && !ledger_location.starts_with(resolve_location(world)?),
+            "--ledger 必须位于 --out 和 --world 之外"
+        );
+        if heldout {
+            super::eval_heldout::private_dir(&ledger)?;
+        } else {
+            std::fs::create_dir_all(&ledger)?;
         }
-    }
-    let mut record = json!({
-        "schema_version": 1,
-        "run_id": id,
-        "started_at": time::to_rfc3339(&time::now()),
-        "heldout": heldout,
-        "out": output,
-        "attempt": attempt,
-        "status": "running",
-        "phase": "setup"
-    });
-    write_atomic(&entry, &record)?;
-    let result = run(id.clone());
+        let entry = ledger.join(format!("{run_id}.json"));
+        let attempt = attempt.map(read_json).transpose()?;
+        if let Some(attempt) = &attempt {
+            for field in ["hypothesis", "change", "expected_impact"] {
+                anyhow::ensure!(
+                    attempt[field]
+                        .as_str()
+                        .is_some_and(|text| !text.trim().is_empty()),
+                    "尝试记录缺少 {field}"
+                );
+            }
+        }
+        let record = json!({
+            "schema_version": 1,
+            "run_id": run_id,
+            "started_at": time::to_rfc3339(&time::now()),
+            "heldout": heldout,
+            "out": output,
+            "attempt": attempt,
+            "status": "running",
+            "phase": "setup"
+        });
+        write_atomic(&entry, &record)?;
+        Ok((output, entry, record))
+    };
+    let (output, entry, mut record) = setup(heldout, SetupError::Ledger, prepare_ledger())?;
+    let result = run();
     let manifest = output.join("run.json");
-    let linked = read_json(&manifest)
-        .ok()
-        .filter(|data| data["run_id"].as_str() == Some(id.as_str()));
+    let linked = linked_run(&output, run_id);
     record["finished_at"] = json!(time::to_rfc3339(&time::now()));
     record["manifest"] = if linked.is_some() {
         json!(manifest)
@@ -309,6 +347,12 @@ pub(super) fn with_ledger(
         .map(|err| secrets::redact(&format!("{err:#}"))));
     write_atomic(&entry, &record)?;
     result
+}
+
+pub(super) fn linked_run(out: &Path, run_id: &str) -> Option<Value> {
+    read_json(&out.join("run.json"))
+        .ok()
+        .filter(|data| data["run_id"].as_str() == Some(run_id))
 }
 
 pub(super) fn read_json(path: &Path) -> Result<Value> {

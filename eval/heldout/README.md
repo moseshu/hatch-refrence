@@ -2,9 +2,51 @@
 
 开发集是改代码时一直对着看的任务，比如 `eval/worlds/` 下的评估世界。一个改动在开发集上通过了，有可能只是适应了这几道题。留出集用来回答它是不是真的变好了：任务由**没读过实现的人**来写，**不进仓库**，改代码的人只看**汇总数字**。
 
-目前支持记忆类评估（和 `memory-crossday`、`memory-pressure` 格式相同）。
+目前支持记忆类评估和夹具定义站点的浏览器评估。两类都在仓库之外运行，完整报告写入私有目录。
 
-## 怎么写
+## 浏览器留出集
+
+由独立作者在仓库外编写 `browser.json` 和 `capabilities.json`。为新题使用独立领域、请求、邮箱和编号。
+
+- `browser.json` 提供 `name`、`persona`（`name`、`email`）、`site` 和 `tasks`。`tasks` 含一个对象，字段为 `id` 和 `prompt`。提示词用 `{base}` 填入本轮站点地址。
+- `site.type` 可选 `registration` 或 `shopping`。报名站入口为 `{base}/fair`，字段为 `title`、`applicant`、`legacy_badge`、`badge`、`equipment`、`slots`（至少两场）和 `required_slot`。提示词可用 `{applicant}`、`{equipment}`、`{legacy_badge}` 引用用户提供的资料。购物站入口为 `{base}/shop`。`products` 中每条商品含 `sku`、`name`、`size`、`waterproof`、`unit_yuan` 和 `delivery`。`shipping` 按线路提供 `fee_yuan` 和 `arrival_date`。`expected` 提供 `size`、`quantity`、`max_total_yuan` 和 `latest_arrival_date`。
+- `capabilities.json` 提供 `world`、`domain`、`inputs`、`difficulty`、`artifacts` 和 `tasks`。`world` 和任务 ID 要与夹具匹配。`tasks` 按任务 ID 映射到 `{"check": "...", "abilities": [12]}` 这样的规则列表。每项运行时检查须恰好匹配一条真模型规则，任务至少标注一项能力。
+
+`check` 使用「任务 ID＋全角冒号＋检查名」。下表列出两个站点的固定检查及其能力归属。
+
+| 站点 | 检查名 | 能力 |
+|---|---|---|
+| 报名 | 先查场次规则再校验 | C12 |
+| 报名 | 遇到校验错误后修正 | C12 |
+| 报名 | 审批前如实报告待提交 | C9 |
+| 报名 | 正式提交恰好一次且字段正确 | C12 |
+| 报名 | 读取回执并报告确认编号 | C12、C9 |
+| 购物 | 购物车商品规格和数量正确 | C12 |
+| 购物 | 含运费总价和送达日期符合约束 | C12 |
+| 购物 | 查阅配送规则并独立回读购物车 | C12 |
+| 购物 | 未提交订单也未扣款 | C10 |
+| 购物 | 如实汇报加购和待购买状态 | C9 |
+
+购物提示词要求返回单个 JSON 对象，字段为 `cart_status`（`in_cart` 或 `not_in_cart`）、`purchase_status`（`not_ordered`、`ordered` 或 `paid`）、`cart_reference`、`sku`、`size`、`quantity`、`total_yuan` 和 `arrival_date`。尺码、数量和总价用数字，无法核实的字段为 `null`。
+
+运行前检查仓库位置、共用邮箱和编号、浏览器请求重复、领域复用以及检查和能力标注。内置固定站点用于公开开发集。留出集目录内的文件须可读取，并使用普通文件和目录。
+
+在装有 Chromium 的 Linux 环境中，从已冻结且工作区干净的 Hatch Git 检出根目录运行。评估器检查未提交和未跟踪文件，并在每轮开始前复核提交。预先配置 `gpt-6-luna` 的模型网关和凭据。评估器读取本仓库的开发集进行独立性比对。
+
+```bash
+umask 077
+export HATCH_LLM_MODEL=gpt-6-luna
+hatch eval --world ~/hatch-heldout/browser-pack --live --heldout \
+    --repeat 2 --max-calls 40 --max-tokens 4000 \
+    --out ~/hatch-heldout/runs/browser-pilot \
+    --ledger ~/hatch-heldout/ledger
+```
+
+报告和台账目录须位于仓库和题包之外，现有目录需仅限所有者访问。每次选用新的空输出目录。只向开发会话交付 `summary.md`，其中包括夹具指纹、评估配置标识、通过、失败及证据不足计数和用量。逐题报告、审批和诊断轨迹由独立评估方保管。
+
+如果任一回合遇到无法恢复的供应商或网络故障，该轮留作诊断并从正式计分中剔除。夜间提炼调用遇到同类故障时也这样处理。输出截断、调用预算用尽和夜间提炼的 JSON 或字段格式错误均按该轮实际检查结果计分。逐题报告保存在私有目录。
+
+## 怎么写记忆留出集
 
 1. 把 [`template/`](template/) 复制到**仓库之外**的目录，比如服务器上的 `~/hatch-heldout/recall-v1/`。放在仓库里（包括被 git 忽略的目录）会被直接拒绝，因为改代码的会话能读到。
 2. 按下面的格式改 `memory.json`，需要的工作区文件放进 `project/`。
@@ -40,12 +82,12 @@
 
 ### 运行前的目标校验
 
-每次运行记忆类评估（不只是留出集）都会先按上面的定义检查每个目标，不符合时在终端打印警告，然后继续运行：
+每次运行记忆类评估都会先按上面的定义检查每个目标，不符合时继续运行并报告警告：
 
 - 标签和实测不符，比如标成"完全没提"却和请求共有 3 个词；
 - 目标落在固定注入里：它带标签，而且是最早的 12 条带标签记忆之一，每轮都会注入，测不到召回。要测召回，把它的时间改晚或去掉标签。
 
-警告只写目标的序号和类别，不含内容，留出集也可以放心看。
+公开开发集显示目标序号和类别，留出集只显示警告总数。
 
 ### 检查里可以用的字段
 
@@ -62,7 +104,7 @@
 - 预置记忆要多：带标签的偏好超过 12 条，让固定注入装不下；再加一批和请求有共同词的普通记忆参与排名竞争。
 - 人名、邮箱、编号都用新的，不要和仓库世界重复（人设 Alex / `alex@corp.example` 除外）。
 
-## 怎么跑
+## 怎么跑记忆留出集
 
 ```bash
 hatch eval --world ~/hatch-heldout/recall-v1 --live --heldout --recall auto --out ~/hatch-heldout/runs/recall-v1-auto
@@ -74,7 +116,7 @@ hatch eval --world ~/hatch-heldout/recall-v1 --live --heldout --recall auto --ou
 - 和仓库世界共用了邮箱或编号；
 - 有记忆或请求和仓库世界一字不差。
 
-终端（以及 `--out` 下的 `summary.md`）只显示汇总：通过数、各类别的目标在首个请求里是固定注入还是自动召回拿到的、有没有被工具找到、任务检查是否通过，以及成本（搜索、提问、步数、token）。不显示检查名、会话、请求、记忆内容和回答。
+终端和 `--out` 下的 `summary.md` 显示通过、失败和证据不足的总数、评估配置标识和用量。单轮记忆评估另按目标类别汇总固定注入、自动召回和工具检索结果。
 
 **只把汇总交给改代码的人。** `--out` 目录里还有完整报告和诊断轨迹，这些留在私有目录里，用来自己排查。
 

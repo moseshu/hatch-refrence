@@ -13,6 +13,8 @@ pub enum StopReason {
     AwaitingApproval,
     CallReserve,
     Budget(String),
+    /// The model used its output allowance before finishing its response.
+    Truncated(String),
     ModelError(String),
     /// Stopped on request (Ctrl-C, parent cancelled). A third terminal state:
     /// not a failure, not "ran out of steps". Effects already applied stay.
@@ -112,6 +114,7 @@ impl TurnReport {
             StopReason::AwaitingApproval => "已提交审批，等待结果后继续".into(),
             StopReason::CallReserve => "剩余调用已留给核验和汇报".into(),
             StopReason::Budget(m) => format!("模型调用预算用尽（{m}），任务没有完成"),
+            StopReason::Truncated(m) => format!("模型输出被截断（{m}），本次响应的工具调用未执行"),
             StopReason::ModelError(m) => format!("模型调用失败（{m}），任务没有完成"),
             StopReason::Cancelled(r) => format!("已按你的要求停止（{r}），停在第 {} 步", self.steps),
             StopReason::PlanDeviation(m) => format!("偏离计划，已停下等你决定（{m}），任务没有完成"),

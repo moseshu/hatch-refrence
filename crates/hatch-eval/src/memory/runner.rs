@@ -8,7 +8,7 @@ use super::report::{
 use super::trace::{Diagnostics, SessionTrace, TraceEvent, TraceTurn};
 use super::MemoryWorld;
 use crate::report::Usage;
-use hatch_agent::{Agent, AgentConfig, RecallMode, RunOptions, SessionStore, StepEvent};
+use hatch_agent::{Agent, AgentConfig, RecallMode, RunOptions, SessionStore, StepEvent, StopReason};
 use hatch_core::time::{parse_rfc3339, Timestamp};
 use hatch_core::{CancelToken, Error, Result};
 use hatch_llm::{ChatRequest, Role, Router, Workload};
@@ -310,6 +310,7 @@ pub fn run_memory_eval(world: &MemoryWorld, mode: MemMode, recall: RecallMode) -
     let mut nights = Vec::new();
     let mut diagnostics = Diagnostics::default();
     let mut extract_usage = Usage::default();
+    let mut model_interrupted = false;
     let mut clock = ts(&world.spec.days[0].at)?;
     let n_days = world.spec.days.len();
     for (i, day) in world.spec.days.iter().enumerate() {
@@ -352,6 +353,7 @@ pub fn run_memory_eval(world: &MemoryWorld, mode: MemMode, recall: RecallMode) -
                             ..Default::default()
                         },
                     )?;
+                    model_interrupted |= matches!(r.stop, StopReason::ModelError(_));
                     let turn_contexts = std::mem::take(&mut *lock(&requests));
                     trace.turns.push(TraceTurn {
                         input: hatch_core::secrets::redact(&input),
@@ -398,6 +400,7 @@ pub fn run_memory_eval(world: &MemoryWorld, mode: MemMode, recall: RecallMode) -
             };
             match worker.extract_all(&db, &clock, &CancelToken::new()) {
                 Ok(rep) => {
+                    model_interrupted |= rep.model_failed;
                     n.sessions = rep.sessions;
                     n.added = rep.added.iter().map(|(id, text)| format!("[{id}] {text}")).collect();
                     n.proposals = rep
@@ -440,6 +443,7 @@ pub fn run_memory_eval(world: &MemoryWorld, mode: MemMode, recall: RecallMode) -
         targets,
         diagnostics,
         model_errors,
+        model_interrupted,
         usage: Usage {
             calls: totals.calls,
             max_calls: None,

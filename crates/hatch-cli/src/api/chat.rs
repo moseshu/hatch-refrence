@@ -38,6 +38,7 @@ pub fn report_json(r: &TurnReport) -> Value {
         StopReason::AwaitingApproval => ("awaiting_approval", None),
         StopReason::CallReserve => ("call_reserve", None),
         StopReason::Budget(m) => ("budget", Some(m.clone())),
+        StopReason::Truncated(m) => ("truncated", Some(m.clone())),
         StopReason::ModelError(m) => ("model_error", Some(m.clone())),
         StopReason::Cancelled(m) => ("cancelled", Some(m.clone())),
         StopReason::VerificationBlocked(m) => ("verification_blocked", Some(m.clone())),

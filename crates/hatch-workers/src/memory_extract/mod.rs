@@ -52,6 +52,8 @@ pub struct ExtractReport {
     pub proposals: Vec<Proposal>,
     pub skipped_secrets: usize,
     pub skipped_long: usize,
+    /// At least one session lost its extraction call to a provider or transport failure.
+    pub model_failed: bool,
     /// e.g. "没有配置模型" — work skipped, not failed.
     pub note: Option<String>,
 }
@@ -152,6 +154,10 @@ impl MemoryExtractWorker {
                 Ok(claims) => claims,
                 Err(e) => {
                     // Leave the watermark alone so the next run retries this session.
+                    report.model_failed |= matches!(
+                        &e,
+                        extract::ExtractionError::Call(error) if error.is_provider_failure()
+                    );
                     report.note = Some(format!("会话 {session} 提炼失败：{e}"));
                     return Ok(());
                 }
@@ -340,6 +346,32 @@ mod tests {
     const BODY: &str = "{\"claims\":[\
         {\"subject\":\"preference:reply\",\"text\":\"回复邮件请用中文，语气简洁\",\"tags\":[\"preference\"],\"confidence\":0.8,\"salience\":0.8,\"source_seq\":1,\"evidence\":\"以后回复邮件请用中文，语气简洁\"},\
         {\"subject\":\"preference:meeting\",\"text\":\"周三下午不安排会议\",\"tags\":[\"preference\"],\"confidence\":0.9,\"source_seq\":3,\"evidence\":\"周三下午别给我排会\"}]}";
+
+    #[test]
+    fn invalid_or_truncated_extraction_output_is_not_a_provider_failure() {
+        use hatch_llm::LlmError;
+
+        for (response, provider_failed) in [
+            (Ok(ChatResponse::text("not JSON")), false),
+            (Ok(ChatResponse::text(r#"{"claims":"wrong shape"}"#)), false),
+            (Err(LlmError::truncated("max_output_tokens")), false),
+            (Err(LlmError::backend("empty answer")), false),
+            (Err(LlmError::budget("call budget exhausted")), false),
+            (Err(LlmError::permanent("provider auth failed")), true),
+        ] {
+            let (db, id) = seed_db();
+            let model = Arc::new(ScriptedModel::new("m", vec![response]));
+            let worker = MemoryExtractWorker {
+                router: Some(Arc::new(move || Ok(Router::single(model.clone())))),
+                attention: AttentionPolicy::default(),
+            };
+            let report = worker.extract_all(&db, &now(), &CancelToken::new()).unwrap();
+            assert_eq!(report.model_failed, provider_failed, "{report:?}");
+            assert!(report.note.is_some());
+            assert!(report.added.is_empty());
+            assert_eq!(db.meta(&watermark_key(&id)).unwrap(), None);
+        }
+    }
 
     #[test]
     fn extracts_writes_and_is_idempotent() {

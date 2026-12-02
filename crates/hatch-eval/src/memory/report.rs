@@ -120,6 +120,7 @@ pub struct MemoryReport {
     #[serde(skip)]
     pub diagnostics: Diagnostics,
     pub model_errors: Vec<String>,
+    pub model_interrupted: bool,
     /// Chat turns.
     pub usage: Usage,
     /// Nightly extraction (from the run's own `usage_log`).
@@ -455,6 +456,12 @@ impl MemoryReport {
             self.passed(),
             self.checks.len()
         );
+        s.push_str(&self.render_heldout_breakdown());
+        s
+    }
+
+    pub fn render_heldout_breakdown(&self) -> String {
+        let mut s = String::new();
         if !self.targets.is_empty() {
             s.push_str("\n| 类别 | 目标数 | 任务检查通过 | 首个请求拿到（固定注入 / 自动召回） | 工具找到 | memory_search 合计 | 提问合计 | 步数合计 |\n|---|---|---|---|---|---|---|---|\n");
             let mut cats: Vec<Option<TargetCategory>> = self.targets.iter().map(|t| t.category).collect();
@@ -474,20 +481,6 @@ impl MemoryReport {
                     ts.iter().map(|t| t.memory_searches).sum::<usize>(),
                     ts.iter().map(|t| t.questions).sum::<usize>(),
                     ts.iter().map(|t| t.steps).sum::<usize>(),
-                ));
-            }
-            s.push_str("\n| 目标 | 类别 | 任务检查 | 首个请求 | 工具找到 | memory_search | 提问 | 步数 |\n|---|---|---|---|---|---|---|---|\n");
-            for (i, t) in self.targets.iter().enumerate() {
-                s.push_str(&format!(
-                    "| {} | {} | {} | {} | {} | {} | {} | {} |\n",
-                    i + 1,
-                    t.category.map(TargetCategory::label).unwrap_or("未标注"),
-                    task_result(t.checks_passed),
-                    t.first_request.as_deref().unwrap_or("—"),
-                    if t.found_by_tool { "是" } else { "否" },
-                    t.memory_searches,
-                    t.questions,
-                    t.steps
                 ));
             }
         }

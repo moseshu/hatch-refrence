@@ -67,6 +67,13 @@ impl LlmError {
     pub fn is_truncated(&self) -> bool {
         self.kind == LlmErrorKind::Truncated
     }
+    /// The provider or transport failed before a usable model result was returned.
+    pub fn is_provider_failure(&self) -> bool {
+        matches!(
+            self.kind,
+            LlmErrorKind::Transient | LlmErrorKind::Permanent | LlmErrorKind::StreamRejected
+        )
+    }
     /// Empty answer: the backend produced no text and no tool calls.
     pub fn is_backend(&self) -> bool {
         self.kind == LlmErrorKind::Backend

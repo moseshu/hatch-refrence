@@ -331,7 +331,7 @@ fn turn(
         | StopReason::VerificationBlocked(_) => {
             println!("{}", r.receipt())
         }
-        StopReason::Budget(_) | StopReason::ModelError(_) => {}
+        StopReason::Budget(_) | StopReason::Truncated(_) | StopReason::ModelError(_) => {}
     }
     if !r.approvals.is_empty() {
         println!(
@@ -345,7 +345,7 @@ fn turn(
             r.subagents.len()
         );
     }
-    if matches!(r.stop, StopReason::Budget(_) | StopReason::ModelError(_)) {
+    if matches!(r.stop, StopReason::Budget(_) | StopReason::Truncated(_) | StopReason::ModelError(_)) {
         anyhow::bail!("{}", r.receipt().trim_end());
     }
     Ok(())

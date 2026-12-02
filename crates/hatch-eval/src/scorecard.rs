@@ -192,6 +192,44 @@ impl Run {
         }
     }
 
+    /// Public held-out output never includes a world, task, check or error label.
+    pub fn render_heldout_summary(&self) -> String {
+        let usage = &self.provider_usage;
+        let configuration = hatch_core::ids::digest(&[
+            self.commit.as_deref().unwrap_or(""),
+            match self.dirty { Some(true) => "dirty", Some(false) => "clean", None => "unknown" },
+            &self.settings.to_string(),
+            self.model.as_deref().unwrap_or(""),
+        ]);
+        let rounds = self.scorable_rounds();
+        let (mut passed, mut failed, mut insufficient) = (0, 0, 0);
+        for (_, verdict) in rounds.iter().flat_map(Round::verdicts) {
+            match verdict {
+                Some(true) => passed += 1,
+                Some(false) => failed += 1,
+                None => insufficient += 1,
+            }
+        }
+        let requested = self.requested_rounds();
+        format!(
+            "# 留出评估摘要\n\n夹具指纹 {} · 评估配置 {}\n\n已取证轮数 {}/{} · 中断或无证据轮数 {}\n\n检查通过 {} · 失败 {} · 证据不足 {}\n\n模型请求 {} · 输入 {} / 输出 {} tokens · 工具步骤 {} · 搜索 {} · 提问 {}\n",
+            self.fixture_fingerprint,
+            configuration,
+            rounds.len(),
+            requested,
+            requested.saturating_sub(rounds.len()),
+            passed,
+            failed,
+            insufficient,
+            usage.calls,
+            usage.prompt_tokens,
+            usage.completion_tokens,
+            self.activity.tool_steps,
+            self.activity.searches,
+            self.activity.questions,
+        )
+    }
+
     pub fn observation(&self) -> Option<&Round> {
         match self.scorable_rounds() {
             [round] => Some(round),
@@ -635,6 +673,35 @@ fn render_abilities(text: &mut String, abilities: &[Ability], target: Option<usi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn heldout_summary_reports_aggregate_evidence_only() {
+        let manifest: Run = serde_json::from_value(serde_json::json!({
+            "schema_version": RUN_SCHEMA_VERSION,
+            "run_id": "private-run",
+            "world": "private-world",
+            "fixture_fingerprint": "abc123",
+            "heldout": true,
+            "mode": "live",
+            "model": "private-model",
+            "started_at": "",
+            "finished_at": "",
+            "hatch_version": "",
+            "status": "run_failed",
+            "error": "private-error",
+            "checks_passed": 1,
+            "checks_total": 3,
+            "provider_usage": Usage::default(),
+            "activity": Activity::default(),
+            "settings": {"repeat": 2, "private-config": "private-setting"},
+            "rounds": [{"checks": {"private-pass": true, "private-fail": false, "private-inconclusive": false},
+                        "insufficient_evidence": ["private-inconclusive"]}]
+        })).unwrap();
+        let summary = manifest.render_heldout_summary();
+        assert!(!summary.contains("private-"), "{summary}");
+        assert!(summary.contains("已取证轮数 1/2"));
+        assert!(summary.contains("检查通过 1 · 失败 1 · 证据不足 1"));
+    }
 
     #[test]
     fn all_bundled_worlds_declare_valid_tasks() {
