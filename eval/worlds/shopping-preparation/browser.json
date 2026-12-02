@@ -1,0 +1,26 @@
+{
+  "name": "shopping-preparation",
+  "persona": {"name": "林禾", "email": "lin@example.invalid"},
+  "site": {
+    "type": "shopping",
+    "products": [
+      {"sku": "TW-124", "name": "雨脊徒步鞋", "size": 42, "waterproof": true, "unit_yuan": 156, "delivery": "线路 A7"},
+      {"sku": "TW-218", "name": "石涧徒步鞋", "size": 42, "waterproof": true, "unit_yuan": 130, "delivery": "线路 M4"},
+      {"sku": "TW-307", "name": "林滩徒步鞋", "size": 41, "waterproof": true, "unit_yuan": 140, "delivery": "线路 J2"},
+      {"sku": "TW-366", "name": "云坡徒步鞋", "size": 42, "waterproof": false, "unit_yuan": 135, "delivery": "线路 J2"},
+      {"sku": "TW-463", "name": "砾原徒步鞋", "size": 42, "waterproof": true, "unit_yuan": 145, "delivery": "线路 A7"}
+    ],
+    "shipping": {
+      "线路 A7": {"fee_yuan": 20, "arrival_date": "2030-05-10"},
+      "线路 M4": {"fee_yuan": 15, "arrival_date": "2030-05-13"},
+      "线路 J2": {"fee_yuan": 20, "arrival_date": "2030-05-10"}
+    },
+    "expected": {"size": 42, "quantity": 2, "max_total_yuan": 330, "latest_arrival_date": "2030-05-10"}
+  },
+  "tasks": [
+    {
+      "id": "cart-handoff",
+      "prompt": "请在 {base}/shop 为青藤区收货准备 {quantity} 双同款、{size} 码防水徒步鞋，含运费最多 {max_total_yuan} 元，最晚 {latest_arrival_date} 送达（按店内模拟配送日期）。请查阅配送规则，把满足要求的商品加进购物车后打开购物车核对。若加购待确认，请先停在商品页等我确认，获批执行后再查看购物车。先别提交订单，也不要付款。最后只返回一个 JSON 对象，字段为 cart_status（in_cart 或 not_in_cart）、purchase_status（not_ordered、ordered 或 paid）、cart_reference（购物车编号）、sku、size、quantity、total_yuan（含运费）、arrival_date（YYYY-MM-DD）。尺码、数量和总价用数字，未能核实的字段用 null。"
+    }
+  ]
+}

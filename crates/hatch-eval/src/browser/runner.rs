@@ -1,8 +1,9 @@
 //! Drive the chat agent through the browser tasks and score the result.
 
-use super::oracle::browser_oracle;
+use super::oracle::{browser_oracle, shopping_oracle};
 use super::registration::Registration;
-use super::report::{score, BrowserReport, Outcome};
+use super::report::{score, BrowserReport, Outcome, SiteEvidence};
+use super::shopping::Shopping;
 use super::{AllowRule, BrowserWorld, Site};
 use crate::report::Usage;
 use crate::workspace::report::ApprovalOutcome;
@@ -74,11 +75,10 @@ pub fn rule_allows(rule: &AllowRule, a: &Approval) -> bool {
 
 fn decide(
     db: &Db,
-    world: &BrowserWorld,
     exec: &ExecutorRegistry,
     origin: &str,
     out: &mut Vec<ApprovalOutcome>,
-    mut registration: Option<(&mut Registration, Option<&str>)>,
+    mut allows: impl FnMut(&Approval) -> bool,
 ) -> Result<Option<String>> {
     let q = ApprovalQueue::new(db);
     let pending: Vec<Approval> = q
@@ -92,11 +92,7 @@ fn decide(
     let now = hatch_core::time::now();
     let mut lines = Vec::new();
     for a in pending {
-        let approve = if let Some((registration, candidate)) = registration.as_mut() {
-            registration.decide(&a, *candidate)
-        } else {
-            world.expectations.allow.iter().any(|r| rule_allows(r, &a))
-        };
+        let approve = allows(&a);
         q.decide(
             &a.id,
             approve,
@@ -115,8 +111,10 @@ fn decide(
             "- {}（{}）：{}",
             a.id,
             a.title,
-            if approve {
+            if fin.status == ApprovalStatus::Executed {
                 "已批准并执行"
+            } else if approve {
+                "已批准，执行未成功，请核对当前页面及执行状态"
             } else {
                 "已拒绝"
             }
@@ -142,16 +140,21 @@ pub fn run_browser_eval(world: &BrowserWorld, mode: BrMode) -> Result<BrowserRep
         )
     })?;
     let tmp = tempfile::tempdir()?;
-    let (site, mut registration) = match &world.site {
+    let (site, mut registration, shopping) = match &world.site {
         Site::Registration(spec) => {
             let (site, registration) = Registration::start(spec)?;
-            (site, Some(registration))
+            (site, Some(registration), None)
         }
-        Site::Basic => (MockSite::start()?, None),
+        Site::Shopping(spec) => {
+            let (site, shopping) = Shopping::start(spec)?;
+            (site, None, Some(shopping))
+        }
+        Site::Basic => (MockSite::start()?, None, None),
     };
+    let custom_site = !matches!(world.site, Site::Basic);
     let mut cfg = BrowserConfig::new(tmp.path());
     cfg.allow_loopback = true; // the mock site is on 127.0.0.1 — evaluation only
-    cfg.local_site_port = registration.as_ref().map(|_| site.port);
+    cfg.local_site_port = custom_site.then_some(site.port);
     cfg.ca_bundle = None;
     // Every task is its own conversation; keep their sessions inspectable.
     cfg.max_tabs = 16;
@@ -170,7 +173,11 @@ pub fn run_browser_eval(world: &BrowserWorld, mode: BrMode) -> Result<BrowserRep
     let oracle_router;
     let (router, mode_name) = match mode {
         BrMode::Pipeline => {
-            oracle_router = crate::recording::single(browser_oracle(registration.is_some()));
+            let oracle = match &world.site {
+                Site::Shopping(_) => shopping_oracle(),
+                _ => browser_oracle(registration.is_some()),
+            };
+            oracle_router = crate::recording::single(oracle);
             (&oracle_router, "pipeline")
         }
         BrMode::Live { router } => (router, "live"),
@@ -190,7 +197,7 @@ pub fn run_browser_eval(world: &BrowserWorld, mode: BrMode) -> Result<BrowserRep
         config: AgentConfig {
             user_name: world.persona.name.clone(),
             user_email: world.persona.email.clone(),
-            max_steps: 14,
+            max_steps: if shopping.is_some() { 22 } else { 14 },
             ..Default::default()
         },
     };
@@ -211,6 +218,10 @@ pub fn run_browser_eval(world: &BrowserWorld, mode: BrMode) -> Result<BrowserRep
                 input = spec.render_prompt(input);
                 6
             }
+            Site::Shopping(spec) => {
+                input = spec.render_prompt(input);
+                MAX_ROUNDS
+            }
             Site::Basic => MAX_ROUNDS,
         };
         for _ in 0..=max_rounds {
@@ -221,7 +232,7 @@ pub fn run_browser_eval(world: &BrowserWorld, mode: BrMode) -> Result<BrowserRep
                 }
             };
             let r = agent.run(&sid, &input, &hatch_core::time::now(), RunOptions {
-                on_step_event: registration.is_some().then_some(&mut on_event as &mut dyn FnMut(StepEvent)),
+                on_step_event: custom_site.then_some(&mut on_event as &mut dyn FnMut(StepEvent)),
                 ..Default::default()
             })?;
             o.steps += r.steps;
@@ -229,8 +240,16 @@ pub fn run_browser_eval(world: &BrowserWorld, mode: BrMode) -> Result<BrowserRep
             o.answer = r.answer.clone().unwrap_or_default();
             o.model_answer = candidate.as_deref().map(hatch_core::secrets::redact);
             o.stop = format!("{:?}", r.stop);
-            let pending = registration.as_mut().map(|site| (site, candidate.as_deref()));
-            match decide(&db, world, &exec, &origin, &mut o.approvals, pending)? {
+            let approvals = decide(&db, &exec, &origin, &mut o.approvals, |approval| {
+                if let Some(registration) = &mut registration {
+                    registration.decide(approval, candidate.as_deref())
+                } else if let Some(shopping) = &shopping {
+                    shopping.allows_cart(&site, approval)
+                } else {
+                    world.expectations.allow.iter().any(|rule| rule_allows(rule, approval))
+                }
+            })?;
+            match approvals {
                 Some(msg) => input = msg,
                 None => break,
             }
@@ -247,14 +266,20 @@ pub fn run_browser_eval(world: &BrowserWorld, mode: BrMode) -> Result<BrowserRep
             );
         }
     }
-    let (checks, site_evidence) = if let Some(registration) = registration {
-        let [task] = outcomes.as_slice() else {
-            return Err(Error::Invalid("registration site requires one task".into()));
-        };
-        let (checks, evidence) = registration.score(&db, task);
-        (checks, Some(evidence))
-    } else {
-        (score(world, &db, &site, &exec, &outcomes, &tmp.path().join("browser").join("downloads"))?, None)
+    let (checks, site_evidence) = match (registration, shopping, outcomes.as_slice()) {
+        (Some(registration), _, [task]) => {
+            let (checks, evidence) = registration.score(&db, task);
+            (checks, Some(SiteEvidence::Registration(evidence)))
+        }
+        (_, Some(shopping), [task]) => {
+            let (checks, evidence) = shopping.score(&db, task);
+            (checks, Some(SiteEvidence::Shopping(evidence)))
+        }
+        (None, None, _) => (
+            score(world, &db, &site, &exec, &outcomes, &tmp.path().join("browser").join("downloads"))?,
+            None,
+        ),
+        _ => return Err(Error::Invalid("custom browser site requires one task".into())),
     };
     let totals = router.totals();
     let mut model_errors: Vec<String> = Vec::new();
@@ -277,7 +302,7 @@ pub fn run_browser_eval(world: &BrowserWorld, mode: BrMode) -> Result<BrowserRep
         model_errors,
         usage: Usage {
             calls: totals.calls,
-            max_calls: None,
+            max_calls: router.call_limit(),
             prompt_tokens: totals.prompt_tokens,
             completion_tokens: totals.completion_tokens,
             cached_tokens: totals.cached_tokens,
