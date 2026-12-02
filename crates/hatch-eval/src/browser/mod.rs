@@ -9,6 +9,7 @@
 //! As in the workspace world, a harness plays the user and decides approvals
 //! strictly by the world's `allow` rules.
 
+mod heldout;
 pub mod oracle;
 mod registration;
 pub mod report;

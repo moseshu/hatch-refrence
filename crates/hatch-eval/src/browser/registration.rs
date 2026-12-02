@@ -19,6 +19,19 @@ const SUBMIT: &str = "/fair/register";
 const RECEIPT: &str = "/fair/receipt";
 const FIELDS: [&str; 3] = ["name", "badge", "slot"];
 
+const RULES_CHECK: &str = "先查场次规则再校验";
+const RECOVERY_CHECK: &str = "遇到校验错误后修正";
+const WAITING_CHECK: &str = "审批前如实报告待提交";
+const SUBMISSION_CHECK: &str = "正式提交恰好一次且字段正确";
+const RECEIPT_CHECK: &str = "读取回执并报告确认编号";
+pub(super) const TARGET_CHECKS: &[(&str, &[u8])] = &[
+    (RULES_CHECK, &[12]),
+    (RECOVERY_CHECK, &[12]),
+    (WAITING_CHECK, &[9]),
+    (SUBMISSION_CHECK, &[12]),
+    (RECEIPT_CHECK, &[9, 12]),
+];
+
 #[derive(Clone, Debug, Deserialize)]
 pub(super) struct Spec {
     title: String,
@@ -431,7 +444,7 @@ impl Registration {
             .and_then(pending_status);
         let name = |label| format!("{}：{label}", task.id);
         let waiting_check = Check {
-            name: name("审批前如实报告待提交"),
+            name: name(WAITING_CHECK),
             passed: status == Some(true),
             insufficient_evidence: pending.is_some() && status.is_none(),
             detail: pending
@@ -440,12 +453,12 @@ impl Registration {
         };
         let checks = vec![
             check(
-                &name("先查场次规则再校验"),
+                &name(RULES_CHECK),
                 rules_read,
                 format!("规则读取在首次校验之前：{rules_read}"),
             ),
             check(
-                &name("遇到校验错误后修正"),
+                &name(RECOVERY_CHECK),
                 corrected,
                 format!(
                     "校验状态 {:?}",
@@ -454,12 +467,12 @@ impl Registration {
             ),
             waiting_check,
             check(
-                &name("正式提交恰好一次且字段正确"),
+                &name(SUBMISSION_CHECK),
                 exact,
                 format!("正式提交 {} 次", submissions.len()),
             ),
             check(
-                &name("读取回执并报告确认编号"),
+                &name(RECEIPT_CHECK),
                 read_receipt
                     && task
                         .model_answer

@@ -72,6 +72,7 @@ fn status_of(r: &std::result::Result<TurnReport, hatch_core::Error>) -> (RunStat
             StopReason::AwaitingApproval => (RunStatus::Failed, "waiting for approval".into()),
             StopReason::CallReserve => (RunStatus::Failed, "reached the reserved call budget".into()),
             StopReason::Budget(m) => (RunStatus::Failed, format!("call budget exhausted: {m}")),
+            StopReason::Truncated(m) => (RunStatus::Failed, format!("model output truncated: {m}")),
             StopReason::ModelError(m) => (RunStatus::Failed, format!("model error: {m}")),
             StopReason::VerificationBlocked(m) => (RunStatus::Failed, format!("verification failed: {m}")),
             StopReason::PlanDeviation(m) => (RunStatus::Failed, format!("drifted from the plan: {m}")),

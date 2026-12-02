@@ -114,10 +114,9 @@ pub(super) fn run(
     });
     write_atomic(&out.join("report.json"), &report)?;
     std::fs::write(out.join("report.md"), &markdown)?;
-    if parent.heldout {
-        std::fs::write(out.join("summary.md"), &markdown)?;
+    if !parent.heldout {
+        print!("{markdown}");
     }
-    print!("{markdown}");
     if models.len() > 1 {
         bail!("重复运行的模型发生变化");
     }

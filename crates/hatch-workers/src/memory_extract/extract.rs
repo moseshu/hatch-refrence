@@ -8,7 +8,7 @@ use hatch_core::time::{parse_rfc3339, Timestamp};
 use hatch_core::trust::wrap_untrusted;
 use hatch_core::{CancelToken, Result};
 use hatch_llm::json_extract::extract_json;
-use hatch_llm::{ChatMessage, ChatRequest, Role, Router, Workload};
+use hatch_llm::{ChatMessage, ChatRequest, LlmError, Role, Router, Workload};
 use hatch_memory::Claim;
 use hatch_store::{params, Db, DbResultExt, OptionalExtension};
 use serde::Deserialize;
@@ -127,13 +127,27 @@ If a correction already has an untrusted copy from this conversation that states
 Return JSON only: {"claims":[{"subject":"preference:reply","text":"回复邮件请用中文","tags":["preference"],"confidence":0.8,"salience":0.7,"source_seq":1,"evidence":"回复邮件请用中文","replaces":null,"untrusted_copy":null}]}.
 Salience is 0 to 1, with 0.9 for core facts and 0.5 for ordinary facts. Use an empty claims array when there is nothing to extract."#;
 
+pub(super) enum ExtractionError {
+    Call(LlmError),
+    InvalidOutput(String),
+}
+
+impl std::fmt::Display for ExtractionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Call(error) => f.write_str(&error.message),
+            Self::InvalidOutput(message) => f.write_str(message),
+        }
+    }
+}
+
 pub(super) fn extract_claims(
     router: &Router,
     messages: &[UserMessage],
     candidates: &[Claim],
     tz: Tz,
     cancel: &CancelToken,
-) -> std::result::Result<Vec<ExtractedClaim>, String> {
+) -> std::result::Result<Vec<ExtractedClaim>, ExtractionError> {
     let messages: Vec<_> = messages
         .iter()
         .map(|m| {
@@ -159,9 +173,10 @@ pub(super) fn extract_claims(
     req.temperature = Some(0.0);
     let r = router
         .chat_with(Workload::MemoryFlush, &req, Some(cancel))
-        .map_err(|e| e.message)?;
-    let v = extract_json(&r.content.unwrap_or_default()).ok_or("模型输出不是 JSON")?;
+        .map_err(ExtractionError::Call)?;
+    let v = extract_json(&r.content.unwrap_or_default())
+        .ok_or_else(|| ExtractionError::InvalidOutput("模型输出不是 JSON".into()))?;
     serde_json::from_value::<Extraction>(v)
         .map(|e| e.claims)
-        .map_err(|e| e.to_string())
+        .map_err(|e| ExtractionError::InvalidOutput(e.to_string()))
 }

@@ -3,6 +3,7 @@
 use super::BrowserWorld;
 use crate::report::{Check, Usage};
 use crate::workspace::report::ApprovalOutcome;
+use hatch_agent::StopReason;
 use hatch_browser::testkit::MockSite;
 use hatch_browser::{SessionState, SessionStore};
 use hatch_core::Result;
@@ -19,9 +20,17 @@ pub struct Outcome {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model_answer: Option<String>,
     pub stop: String,
+    pub model_interrupted: bool,
     pub steps: usize,
     pub tool_calls: Vec<String>,
     pub approvals: Vec<ApprovalOutcome>,
+}
+
+impl Outcome {
+    pub(super) fn record_stop(&mut self, reason: &StopReason) {
+        self.model_interrupted |= matches!(reason, StopReason::ModelError(_));
+        self.stop = format!("{reason:?}");
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -350,6 +359,18 @@ mod tests {
             model_errors: vec![],
             usage: Usage { estimated, ..Default::default() },
         }
+    }
+
+    #[test]
+    fn later_approval_follow_up_does_not_erase_a_model_interruption() {
+        let mut outcome = Outcome::default();
+        outcome.record_stop(&StopReason::AwaitingApproval);
+        outcome.record_stop(&StopReason::Truncated("max_output_tokens".into()));
+        assert!(!outcome.model_interrupted);
+        outcome.record_stop(&StopReason::ModelError("temporary provider outage".into()));
+        outcome.record_stop(&StopReason::Answered);
+        assert_eq!(outcome.stop, "Answered");
+        assert!(outcome.model_interrupted);
     }
 
     #[test]

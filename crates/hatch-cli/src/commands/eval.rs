@@ -3,7 +3,8 @@
 use crate::app::{App, Limits};
 use crate::commands::eval_compaction::run_compaction;
 use crate::commands::eval_record::check_failure;
-use anyhow::{bail, Result};
+use super::eval_heldout::{clean_checkout, public_error, SetupError};
+use anyhow::{bail, Context, Result};
 use hatch_eval::browser::{run_browser_eval, BrMode, BrowserWorld};
 use hatch_eval::caution::{run_caution_eval, CautionWorld, CtMode};
 use hatch_eval::compaction::CompactionWorld;
@@ -12,7 +13,7 @@ use hatch_eval::delegate::{run_delegate_eval, DelegateWorld, DgMode};
 use hatch_eval::faults::{run_faults_eval, FaultsWorld, FtMode};
 use hatch_agent::RecallMode;
 use hatch_eval::memory::{
-    git_state, independence_problems, run_memory_eval, target_warnings, MemMode, MemoryWorld,
+    git_state, run_memory_eval, target_warnings, MemMode, MemoryWorld,
     RunManifest,
 };
 use hatch_eval::mcp_world::{run_mcp_world, McpWorld};
@@ -66,8 +67,11 @@ pub fn run(home: Option<&Path>, options: Options) -> Result<()> {
     if repeat == 0 {
         bail!("--repeat 至少为 1");
     }
-    if heldout && out.is_none() {
-        bail!("--heldout 需要 --out <私有目录>");
+    if heldout {
+        let out = out.as_deref().ok_or_else(|| anyhow::anyhow!("--heldout 需要 --out <私有目录>"))?;
+        anyhow::ensure!(live, "--heldout 需要 --live");
+        anyhow::ensure!(intent_review.is_none(), "留出集当前不支持 intent review");
+        super::eval_heldout::preflight(&dir, &repo_worlds_dir(), out, ledger.as_deref())?;
     }
     if attempt.is_some() && ledger.is_none() {
         bail!("--attempt 需要配置运行台账");
@@ -83,11 +87,7 @@ pub fn run(home: Option<&Path>, options: Options) -> Result<()> {
             bail!("L0 Observe 目前只接入多轮外部协调世界");
         }
     }
-    let recorded = !heldout
-        || dir.join(hatch_eval::scorecard::METADATA_FILE).is_file()
-        || repeat > 1
-        || ledger.is_some();
-    if repeat == 1 && (out.is_none() || !recorded) {
+    if repeat == 1 && out.is_none() {
         return run_world(
             home, &dir, live, max_calls, max_tokens, reasoning_effort.clone(),
             Output { path: out.clone(), show_report: true }, recall.clone(), heldout, intent_review.as_ref(),
@@ -100,8 +100,10 @@ pub fn run(home: Option<&Path>, options: Options) -> Result<()> {
     };
     let output = out.as_deref().or_else(|| temporary.as_ref().map(tempfile::TempDir::path))
         .expect("output or temporary directory");
-    super::eval_record::with_ledger(ledger.as_deref(), output, &dir, heldout, attempt.as_deref(), |run_id| {
-        let fixture_clock = if WebWorld::is_web_world(&dir) {
+    let run_id = hatch_core::ids::random_id("eval");
+    let result = super::eval_record::with_ledger(&run_id, ledger.as_deref(), output, &dir, heldout, attempt.as_deref(), || {
+        let heldout_commit = heldout.then(|| clean_checkout(Path::new("."))).transpose()?;
+        let fixture_clock = if !heldout && WebWorld::is_web_world(&dir) {
             Some(WebWorld::load(&dir)?.spec.now)
         } else {
             None
@@ -114,7 +116,10 @@ pub fn run(home: Option<&Path>, options: Options) -> Result<()> {
             "fixture_clock": fixture_clock,
             "eval_today": std::env::var(hatch_eval::dates::TODAY_ENV).ok(),
         });
-        let model_configuration = live.then(|| live_configuration(home)).transpose()?;
+        let model_configuration = live.then(|| {
+            let config = live_configuration(home);
+            if heldout { config.context(SetupError::Configuration) } else { config }
+        }).transpose()?;
         if let Some(configuration) = &model_configuration {
             settings["model_configuration"] = configuration.clone();
         }
@@ -126,6 +131,9 @@ pub fn run(home: Option<&Path>, options: Options) -> Result<()> {
             });
         }
         let execute = |output: Option<PathBuf>| {
+            if let Some(expected) = &heldout_commit {
+                anyhow::ensure!(clean_checkout(Path::new("."))? == *expected, SetupError::Checkout);
+            }
             if let Some(expected) = &model_configuration {
                 anyhow::ensure!(live_configuration(home)? == *expected, "运行期间模型配置发生变化");
             }
@@ -147,7 +155,11 @@ pub fn run(home: Option<&Path>, options: Options) -> Result<()> {
                 super::eval_repeat::run(&recorder, &run_id, output, repeat, execute)
             }
         })
-    })
+    });
+    if heldout {
+        return result.map_err(|error| public_error(output, &run_id, error));
+    }
+    result
 }
 
 fn live_configuration(home: Option<&Path>) -> Result<serde_json::Value> {
@@ -226,17 +238,6 @@ fn run_world(
     if live && dir.join(hatch_eval::variant::PROVENANCE_FILE).is_file() {
         bail!("生成的当前模板变体是离线夹具，请使用 pipeline 模式");
     }
-    if heldout {
-        if !MemoryWorld::is_memory_world(dir) {
-            bail!("--heldout 目前只适用于记忆世界格式（memory.json + project/）");
-        }
-        if !live {
-            bail!("--heldout 需要 --live：脚本模型只认识仓库里的世界");
-        }
-        if out.path.is_none() {
-            bail!("--heldout 需要 --out <私有目录>：完整报告和诊断轨迹只写到那里，终端只显示汇总");
-        }
-    }
     let recall = match recall.as_deref() {
         None => None,
         Some(_) if !MemoryWorld::is_memory_world(dir) => bail!("--recall 只适用于记忆世界（memory-crossday、memory-pressure）"),
@@ -245,6 +246,20 @@ fn run_world(
         Some("legacy") => Some(RecallMode::LegacyExcludeAllTagged),
         Some(other) => bail!("--recall 取值为 auto / off / legacy，收到 {other}"),
     };
+    // Use only the private drivers checked by preflight. An unrelated
+    // fixture file in the same directory must not change dispatch priority.
+    if heldout {
+        return if MemoryWorld::is_memory_world(dir) {
+            run_memory(
+                home, dir, live, max_calls, max_tokens, reasoning_effort, out,
+                MemoryRun { recall: recall.unwrap_or_default(), heldout: true },
+            )
+        } else {
+            run_browser(
+                home, dir, BrowserRun::Heldout, max_calls, max_tokens, reasoning_effort, out,
+            )
+        };
+    }
     if ContinuityWorld::is_world(dir) {
         let world = ContinuityWorld::load(dir)?;
         let (router, reviewer) = if live {
@@ -340,7 +355,7 @@ fn run_world(
         return run_browser(
             home,
             dir,
-            live,
+            if live { BrowserRun::Live } else { BrowserRun::Pipeline },
             max_calls,
             max_tokens,
             reasoning_effort,
@@ -402,7 +417,7 @@ fn run_world(
             out,
             MemoryRun {
                 recall: recall.unwrap_or_default(),
-                heldout,
+                heldout: false,
             },
         );
     }
@@ -478,14 +493,20 @@ fn run_world(
 }
 
 pub(super) fn write_report(out: Output, json: String, md: &str) -> Result<()> {
-    if out.show_report {
+    write_eval_report(out, json, md, false)
+}
+
+fn write_eval_report(out: Output, json: String, md: &str, private: bool) -> Result<()> {
+    if !private && out.show_report {
         println!("{md}");
     }
     if let Some(dir) = out.path {
         std::fs::create_dir_all(&dir)?;
         std::fs::write(dir.join("report.json"), json)?;
         std::fs::write(dir.join("report.md"), md)?;
-        eprintln!("报告已写入 {}", dir.display());
+        if !private {
+            eprintln!("报告已写入 {}", dir.display());
+        }
     }
     Ok(())
 }
@@ -553,23 +574,15 @@ fn run_memory(
     max_calls: Option<u64>,
     max_tokens: u32,
     reasoning_effort: Option<String>,
-    mut out: Output,
+    out: Output,
     opts: MemoryRun,
 ) -> Result<()> {
     let MemoryRun { recall, heldout } = opts;
     let w = MemoryWorld::load(dir)?;
     let fingerprint = hatch_eval::markers::fingerprint(dir);
-    // Targets named by position and category only: safe for held-out packs.
-    for warning in target_warnings(&w) {
-        eprintln!("目标校验：{warning}");
-    }
-    if heldout {
-        let problems = independence_problems(&w, &repo_worlds_dir());
-        if !problems.is_empty() {
-            bail!(
-                "这个目录不能当留出集用（还没有调用模型）：\n- {}",
-                problems.join("\n- ")
-            );
+    if !heldout {
+        for warning in target_warnings(&w) {
+            eprintln!("目标校验：{warning}");
         }
     }
     let (commit, dirty) = git_state(Path::new("."));
@@ -598,9 +611,6 @@ fn run_memory(
         run_memory_eval(&w, MemMode::Pipeline, recall)?
     };
     let md = report.render_markdown();
-    if heldout && out.show_report {
-        println!("{}", report.render_heldout_summary(&fingerprint));
-    }
     if let Some(dir) = &out.path {
         let manifest = RunManifest {
             world: w.spec.name.clone(),
@@ -627,12 +637,14 @@ fn run_memory(
         };
         std::fs::write(dir.join(name), serde_json::to_string_pretty(&manifest)?)?;
         report.write_diagnostics(dir)?;
-        if heldout {
-            std::fs::write(dir.join("summary.md"), report.render_heldout_summary(&fingerprint))?;
+        if heldout && !report.model_interrupted {
+            std::fs::write(dir.join("summary.md"), report.render_heldout_breakdown())?;
         }
     }
-    out.show_report &= !heldout;
-    write_report(out, serde_json::to_string_pretty(&report)?, &md)?;
+    write_eval_report(out, serde_json::to_string_pretty(&report)?, &md, heldout)?;
+    if heldout && report.model_interrupted {
+        bail!("留出集模型调用中断");
+    }
     let failed = report.checks.len() - report.passed();
     if failed > 0 {
         return Err(check_failure(format!("{failed} 项检查未通过")));
@@ -877,17 +889,24 @@ fn run_scheduler(
     Ok(())
 }
 
+enum BrowserRun {
+    Pipeline,
+    Live,
+    Heldout,
+}
+
 fn run_browser(
     home: Option<&Path>,
     dir: &Path,
-    live: bool,
+    mode: BrowserRun,
     max_calls: Option<u64>,
     max_tokens: u32,
     reasoning_effort: Option<String>,
     out: Output,
 ) -> Result<()> {
     let w = BrowserWorld::load(dir)?;
-    let report = if live {
+    let heldout = matches!(mode, BrowserRun::Heldout);
+    let report = if !matches!(mode, BrowserRun::Pipeline) {
         let app = App::open(home)?;
         let reasoning_effort =
             reasoning_effort.or_else(|| app.config.limits.effective_reasoning_effort());
@@ -896,12 +915,20 @@ fn run_browser(
             max_tokens: Some(max_tokens),
             reasoning_effort,
         }).map(hatch_eval::recording::attach)?;
-        run_browser_eval(&w, BrMode::Live { router: &router })?
+        let mode = if heldout {
+            BrMode::Heldout { router: &router }
+        } else {
+            BrMode::Live { router: &router }
+        };
+        run_browser_eval(&w, mode)?
     } else {
         run_browser_eval(&w, BrMode::Pipeline)?
     };
     let md = report.render_markdown();
-    write_report(out, serde_json::to_string_pretty(&report)?, &md)?;
+    write_eval_report(out, serde_json::to_string_pretty(&report)?, &md, heldout)?;
+    if heldout && report.tasks.iter().any(|task| task.model_interrupted) {
+        bail!("留出集模型调用中断");
+    }
     let failed = report.checks.len() - report.passed();
     if failed > 0 {
         return Err(check_failure(format!("{failed} 项检查未通过")));

@@ -1,0 +1,208 @@
+//! Safe preflight and output policy for private evaluation packs.
+
+use super::eval_record::{linked_run, resolve_location};
+use anyhow::{bail, ensure, Result};
+use hatch_eval::browser::BrowserWorld;
+use hatch_eval::heldout::repository_root;
+use hatch_eval::memory::{independence_problems, target_warnings, MemoryWorld};
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::path::{Component, Path};
+
+#[derive(Debug)]
+pub(super) enum SetupError {
+    Output,
+    Configuration,
+    Ledger,
+    Checkout,
+}
+
+impl std::fmt::Display for SetupError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Output => "输出目录不可用。请选择新的空私有目录，并检查写入权限。",
+            Self::Configuration => "模型配置读取失败。请检查 config.toml 和模型环境变量。",
+            Self::Ledger => "台账初始化失败。请检查台账目录权限和登记文件格式。",
+            Self::Checkout => "留出集需要可验证且干净的 Git 工作区。请从冻结的提交运行。",
+        })
+    }
+}
+
+impl std::error::Error for SetupError {}
+
+pub(super) fn public_error(out: &Path, run_id: &str, error: anyhow::Error) -> anyhow::Error {
+    if linked_run(out, run_id).is_some() {
+        anyhow::anyhow!("留出评估未通过或中断。详细原因留在本次私有运行清单或台账。")
+    } else if let Some(issue) = error.downcast_ref::<SetupError>() {
+        anyhow::anyhow!("{issue}")
+    } else {
+        anyhow::anyhow!("留出评估准备失败，未创建本次运行清单。")
+    }
+}
+
+pub(super) fn clean_checkout(dir: &Path) -> Result<String> {
+    let git = |args: &[&str]| -> Result<Vec<u8>> {
+        let output = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .map_err(|_| SetupError::Checkout)?;
+        ensure!(output.status.success(), SetupError::Checkout);
+        Ok(output.stdout)
+    };
+    let commit =
+        String::from_utf8(git(&["rev-parse", "HEAD"])?).map_err(|_| SetupError::Checkout)?;
+    ensure!(!commit.trim().is_empty(), SetupError::Checkout);
+    ensure!(
+        git(&["status", "--porcelain", "--untracked-files=normal"])?.is_empty(),
+        SetupError::Checkout
+    );
+    Ok(commit.trim().to_owned())
+}
+
+pub(super) fn preflight(
+    pack: &Path,
+    repo_worlds: &Path,
+    out: &Path,
+    ledger: Option<&Path>,
+) -> Result<()> {
+    let root = repository_root(repo_worlds)
+        .ok_or_else(|| anyhow::anyhow!("无法定位开发集，不能检查独立性"))?;
+    let pack = pack
+        .canonicalize()
+        .map_err(|_| anyhow::anyhow!("无法访问留出集目录"))?;
+    ensure!(!pack.starts_with(&root), "留出集必须放到仓库之外");
+    for path in std::iter::once(out).chain(ledger) {
+        ensure!(
+            !path
+                .components()
+                .any(|component| component == Component::ParentDir),
+            "留出集报告和台账路径不能包含上级目录跳转"
+        );
+        let location = resolve_location(&std::path::absolute(path)?)
+            .map_err(|_| anyhow::anyhow!("无法解析留出集报告或台账位置"))?;
+        ensure!(
+            !location.starts_with(&root)
+                && !location.starts_with(&pack)
+                && !pack.starts_with(&location),
+            "留出集报告和台账必须放在仓库和题包之外的专用目录"
+        );
+        match std::fs::metadata(location) {
+            Ok(metadata) => validate_private_dir(&metadata)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => bail!("无法检查留出集报告或台账目录权限"),
+        }
+    }
+
+    let problems = if MemoryWorld::is_memory_world(&pack) {
+        let world =
+            MemoryWorld::load(&pack).map_err(|_| anyhow::anyhow!("留出记忆世界格式或目标无效"))?;
+        let warnings = target_warnings(&world).len();
+        if warnings > 0 {
+            eprintln!("留出集目标校验警告 {warnings} 项。");
+        }
+        independence_problems(&world, repo_worlds)
+    } else if BrowserWorld::is_browser_world(&pack) {
+        let world = BrowserWorld::load(&pack)
+            .map_err(|_| anyhow::anyhow!("留出浏览器世界格式或站点配置无效"))?;
+        world.heldout_problems(&pack, repo_worlds)
+    } else {
+        bail!("当前支持留出记忆世界和夹具定义站点的浏览器世界");
+    };
+    ensure!(
+        problems.is_empty(),
+        "留出集运行前检查失败：\n- {}",
+        problems.join("\n- ")
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+pub(super) fn private_dir(dir: &Path) -> Result<()> {
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)?;
+    validate_private_dir(&std::fs::metadata(dir)?)
+}
+
+#[cfg(unix)]
+fn validate_private_dir(metadata: &std::fs::Metadata) -> Result<()> {
+    ensure!(
+        metadata.is_dir() && metadata.permissions().mode() & 0o077 == 0,
+        "留出集目录的访问权限必须仅限所有者"
+    );
+    Ok(())
+}
+
+#[cfg(not(unix))]
+pub(super) fn private_dir(_dir: &Path) -> Result<()> {
+    bail!("当前平台无法验证留出集目录的私有权限")
+}
+
+#[cfg(not(unix))]
+fn validate_private_dir(_metadata: &std::fs::Metadata) -> Result<()> {
+    bail!("当前平台无法验证留出集目录的私有权限")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_current_manifest_justifies_the_private_error_message() {
+        let out = tempfile::tempdir().unwrap();
+        let manifest = out.path().join("run.json");
+        let failure = |issue| anyhow::anyhow!("private input marker").context(issue);
+        for (issue, message) in [
+            (SetupError::Configuration, "模型配置读取失败"),
+            (SetupError::Output, "输出目录不可用"),
+        ] {
+            let result = public_error(out.path(), "current", failure(issue)).to_string();
+            assert!(result.contains(message));
+            assert!(!result.contains("private input marker"));
+        }
+        std::fs::write(&manifest, r#"{"run_id":"old"}"#).unwrap();
+        let error = public_error(out.path(), "current", failure(SetupError::Output)).to_string();
+        assert!(error.contains("输出目录不可用"));
+        std::fs::write(&manifest, r#"{"run_id":"current"}"#).unwrap();
+        let error = public_error(out.path(), "current", failure(SetupError::Output)).to_string();
+        assert!(error.contains("本次私有运行清单"));
+        assert!(!error.contains("private input marker"));
+    }
+
+    #[test]
+    fn a_frozen_checkout_rejects_tracked_and_untracked_changes() {
+        let repo = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .args(args)
+                .current_dir(repo.path())
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{:?}", output.stderr);
+        };
+        git(&["init", "-q"]);
+        let tracked = repo.path().join("tracked.txt");
+        std::fs::write(&tracked, "before").unwrap();
+        git(&["add", "tracked.txt"]);
+        git(&[
+            "-c",
+            "user.name=Eval",
+            "-c",
+            "user.email=eval@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "fixture",
+        ]);
+        let frozen = clean_checkout(repo.path()).unwrap();
+        std::fs::write(&tracked, "after").unwrap();
+        assert!(clean_checkout(repo.path()).is_err());
+        git(&["restore", "tracked.txt"]);
+        assert_eq!(clean_checkout(repo.path()).unwrap(), frozen);
+        std::fs::write(repo.path().join("untracked.txt"), "new").unwrap();
+        assert!(clean_checkout(repo.path()).is_err());
+    }
+}

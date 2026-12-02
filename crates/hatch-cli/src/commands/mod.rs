@@ -24,6 +24,7 @@ pub mod digest;
 pub mod doctor;
 pub mod eval;
 pub mod eval_compaction;
+mod eval_heldout;
 mod eval_record;
 mod eval_repeat;
 pub mod eval_p3;

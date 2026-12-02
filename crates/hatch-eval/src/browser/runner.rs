@@ -28,6 +28,9 @@ pub enum BrMode<'a> {
     Live {
         router: &'a Router,
     },
+    Heldout {
+        router: &'a Router,
+    },
 }
 
 const MAX_ROUNDS: usize = 3;
@@ -170,6 +173,7 @@ pub fn run_browser_eval(world: &BrowserWorld, mode: BrMode) -> Result<BrowserRep
     let tools =
         add_browser_tools(Registry::new(), broker.clone()).with(Arc::new(ApprovalStatusTool));
     let gate = Gatekeeper::new(PolicyConfig::default());
+    let private = matches!(mode, BrMode::Heldout { .. });
     let oracle_router;
     let (router, mode_name) = match mode {
         BrMode::Pipeline => {
@@ -180,7 +184,7 @@ pub fn run_browser_eval(world: &BrowserWorld, mode: BrMode) -> Result<BrowserRep
             oracle_router = crate::recording::single(oracle);
             (&oracle_router, "pipeline")
         }
-        BrMode::Live { router } => (router, "live"),
+        BrMode::Live { router } | BrMode::Heldout { router } => (router, "live"),
     };
     let model_name = router
         .chain(Workload::Main)
@@ -239,7 +243,7 @@ pub fn run_browser_eval(world: &BrowserWorld, mode: BrMode) -> Result<BrowserRep
             o.tool_calls.extend(r.tool_calls.clone());
             o.answer = r.answer.clone().unwrap_or_default();
             o.model_answer = candidate.as_deref().map(hatch_core::secrets::redact);
-            o.stop = format!("{:?}", r.stop);
+            o.record_stop(&r.stop);
             let approvals = decide(&db, &exec, &origin, &mut o.approvals, |approval| {
                 if let Some(registration) = &mut registration {
                     registration.decide(approval, candidate.as_deref())
@@ -256,7 +260,7 @@ pub fn run_browser_eval(world: &BrowserWorld, mode: BrMode) -> Result<BrowserRep
         }
         outcomes.push(o);
     }
-    if std::env::var_os("HATCH_EVAL_DEBUG").is_some() {
+    if !private && std::env::var_os("HATCH_EVAL_DEBUG").is_some() {
         for o in &outcomes {
             eprintln!(
                 "=== {} ({})\n{}",
