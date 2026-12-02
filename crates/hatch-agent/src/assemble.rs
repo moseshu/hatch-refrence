@@ -3,7 +3,7 @@
 //! Order (stable layers first, so provider prefix caches hit):
 //! 1. behaviour spec, 1b. nightly synthesis ("current understanding"),
 //! 2. user profile (preference claims),
-//! 3. memory recalled for this turn, 4. loaded skill instructions,
+//! 3. memory recalled for this turn, 4. skill catalog and loaded instructions,
 //! 5. summary of compacted turns — these form the *stable prefix*:
 //!    they only change when memory, skills or the summary change, so
 //!    consecutive turns share them byte-for-byte.
@@ -35,6 +35,8 @@ pub struct Layers {
     pub now_line: String,
     pub profile: Vec<String>,
     pub recalled: Vec<String>,
+    /// Names and descriptions of available skills and the selection rule.
+    pub skill_catalog: Option<String>,
     /// Bodies of skills loaded for this turn (name + instructions). Skills
     /// are user-owned instructions: they may shape how the agent works, but
     /// they never grant tools and never bypass the gatekeeper — see the
@@ -179,6 +181,7 @@ mod tests {
             now_line: "2026-11-03".into(),
             profile: vec!["喜欢简洁".into()],
             recalled: vec!["老板是王总".into()],
+            skill_catalog: Some("## Skills\n- example-brief: 写简报".into()),
             skills: vec!["技能 example-brief：\n写简报要简洁。".into()],
             background: vec!["每日简报：王经理要预算".into()],
             handoffs: vec!["[子代理 sa_1 · 类型 explore · 状态 completed]\n结论：\n没有预算信息。".into()],
@@ -197,7 +200,8 @@ mod tests {
                 && pos("进行中的计划") < pos("当前理解")
                 && pos("当前理解") < pos("User profile and preferences")
                 && pos("User profile and preferences") < pos("Memory relevant to this turn")
-                && pos("Memory relevant to this turn") < pos("Loaded skills")
+                && pos("Memory relevant to this turn") < pos("## Skills")
+                && pos("## Skills") < pos("Loaded skills")
                 && pos("Loaded skills") < pos("Summary of the earlier conversation")
         );
         assert!(pos("Summary of the earlier conversation") < pos("Current time"));
@@ -219,6 +223,7 @@ mod tests {
             now_line: "2026-11-05 10:00".into(),
             profile: vec![],
             recalled: vec![],
+            skill_catalog: None,
             skills: vec![],
             background: vec![],
             handoffs: vec!["[子代理 sa_1 · 状态 completed]\n结论：x".into()],
@@ -238,6 +243,7 @@ mod tests {
             now_line: "2026-11-05 10:00".into(),
             profile: vec![],
             recalled: vec![],
+            skill_catalog: None,
             skills: vec![],
             background: vec![],
             handoffs: vec![],
@@ -260,6 +266,7 @@ mod tests {
             now_line: "2026-11-05 10:00".into(),
             profile: vec!["喜欢简洁".into()],
             recalled: vec!["老板是王总".into()],
+            skill_catalog: Some("## Skills\n- example-brief: 写简报".into()),
             skills: vec!["技能 example-brief：\n写简报要简洁。".into()],
             background: vec!["每日简报：王经理要预算".into()],
             handoffs: vec!["[子代理 sa_1 · 状态 completed]\n结论：x".into()],
@@ -301,6 +308,7 @@ mod tests {
             now_line: "2026-11-07".into(),
             profile: vec!["AB".into()],
             recalled: vec!["CD".into()],
+            skill_catalog: None,
             skills: vec!["EF".into()],
             background: vec![],
             handoffs: vec![],

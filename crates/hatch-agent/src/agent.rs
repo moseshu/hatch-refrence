@@ -54,6 +54,7 @@ impl<'a> Agent<'a> {
         now: &Timestamp,
         handoffs: &[PendingHandoff],
         synthesis: Option<&SynthesisDoc>,
+        skill_catalog: Option<&str>,
     ) -> Result<Layers> {
         let mem = MemoryStore::with_ranking(
             self.db,
@@ -90,6 +91,7 @@ impl<'a> Agent<'a> {
             now_line: format!("{}, timezone {}", fmt_local(now, &self.config.tz), self.config.tz.name()),
             profile,
             recalled,
+            skill_catalog: skill_catalog.map(str::to_owned),
             skills: self.config.skills.clone(),
             background: self.config.background.clone(),
             handoffs: handoffs.iter().map(|h| h.handoff.clone()).collect(),
@@ -279,6 +281,18 @@ impl<'a> Agent<'a> {
         // loop, so the stable prefix cannot change mid-turn. A read
         // failure means "no synthesis", never a failed turn.
         let synthesis = hatch_memory::load_synthesis(self.db).ok().flatten();
+        let budget = self.config.effective_budget();
+        let skill_catalog = self
+            .tools
+            .skill_registry()
+            .and_then(|registry| registry.scan().ok())
+            .and_then(|skills| {
+                hatch_tools::builtin::skills::render_skill_catalog(
+                    &skills,
+                    (budget / 50).min(1024),
+                    self.tools.get("list_skills").is_some(),
+                )
+            });
         // D2: bind this turn to a plan when configured (unbound turns run as before).
         let mut turn_plan = self.config.plan_id.as_deref().and_then(|id| {
             crate::turn_plan::TurnPlan::bind(self.db, id, self.config.reanchor_every)
@@ -288,13 +302,19 @@ impl<'a> Agent<'a> {
         // tail, so they are left out of the measurement. Use the
         // anchor for the next step, including on resumed turns.
         let (summary0, _) = sessions.active(session)?;
-        let mut probe = self.layers(input, summary0, now, &[], synthesis.as_ref())?;
+        let mut probe = self.layers(
+            input,
+            summary0,
+            now,
+            &[],
+            synthesis.as_ref(),
+            skill_catalog.as_deref(),
+        )?;
         if let Some(p) = &turn_plan {
             probe.plan_anchor = p.anchor_for_step(start_step);
         }
         // 4 = the system-message overhead `assemble` charges to the spec.
         let prefix_tokens = 4 + estimate_tokens(&stable_prefix(&probe));
-        let budget = self.config.effective_budget();
         let (compacted, requested) = self.maybe_compact(&sessions, session, now, prefix_tokens)?;
         report.compacted = compacted;
         report.compaction_requested = requested;
@@ -390,7 +410,14 @@ impl<'a> Agent<'a> {
             }
             emit(ProgressKind::Step, format!("第 {} 步", step + 1));
             let (summary, history) = sessions.active(session)?;
-            let mut layers = self.layers(input, summary, now, &handoffs, synthesis.as_ref())?;
+            let mut layers = self.layers(
+                input,
+                summary,
+                now,
+                &handoffs,
+                synthesis.as_ref(),
+                skill_catalog.as_deref(),
+            )?;
             layers.approval_statuses = unanswered::current_statuses(self.db, &origin)?;
             if let Some(p) = &turn_plan {
                 layers.plan_anchor = p.anchor_for_step(step);
@@ -406,6 +433,9 @@ impl<'a> Agent<'a> {
             // text-only, but with the block-report instruction.
             let wrapup = streaks.force_wrapup();
             let tools_off = last_step || wrapup;
+            if tools_off {
+                layers.skill_catalog = None;
+            }
             if wrapup {
                 layers.step_note = Some(crate::streak::WRAPUP_NOTE.into());
             } else if last_step {

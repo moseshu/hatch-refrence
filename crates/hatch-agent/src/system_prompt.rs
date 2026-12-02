@@ -36,7 +36,7 @@ pub struct LayerTokens {
     pub profile: usize,
     /// Memory recalled for this turn.
     pub recalled: usize,
-    /// Loaded skill instructions.
+    /// Skill catalog and loaded instructions.
     pub skills: usize,
     /// Summary of compacted turns.
     pub summary: usize,
@@ -116,6 +116,9 @@ pub(crate) fn system_segments(l: &Layers) -> Vec<(Segment, String)> {
                 l.recalled.iter().map(|p| format!("- {p}")).collect::<Vec<_>>().join("\n")
             ),
         ));
+    }
+    if let Some(catalog) = &l.skill_catalog {
+        segs.push((Segment::Skills, format!("\n\n{catalog}")));
     }
     if !l.skills.is_empty() {
         segs.push((

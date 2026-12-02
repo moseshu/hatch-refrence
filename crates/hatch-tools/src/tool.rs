@@ -131,6 +131,7 @@ pub trait Tool: Send + Sync {
 #[derive(Default, Clone)]
 pub struct Registry {
     tools: Vec<Arc<dyn Tool>>,
+    pub(crate) skill_registry: Option<Arc<hatch_skills::SkillRegistry>>,
 }
 
 impl Registry {
@@ -160,10 +161,17 @@ impl Registry {
         self.tools.iter().map(|t| t.name()).collect()
     }
 
+    pub fn skill_registry(&self) -> Option<&hatch_skills::SkillRegistry> {
+        self.skill_registry.as_deref()
+    }
+
     /// A registry with only the named tools (order preserved). Used to give a
     /// sub-agent a narrowed tool set; it can never add tools.
     pub fn filtered(&self, names: &[&str]) -> Registry {
-        Registry { tools: self.tools.iter().filter(|t| names.contains(&t.name().as_str())).cloned().collect() }
+        Registry {
+            tools: self.tools.iter().filter(|t| names.contains(&t.name().as_str())).cloned().collect(),
+            skill_registry: self.skill_registry.clone().filter(|_| names.contains(&"load_skill")),
+        }
     }
 }
 

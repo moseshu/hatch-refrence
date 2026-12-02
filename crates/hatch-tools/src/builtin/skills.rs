@@ -9,11 +9,12 @@
 //! without approval.
 
 use crate::tool::{arg_str, Tool, ToolContext, ToolOutput};
-use hatch_core::Result;
+use hatch_core::tokens::estimate_tokens;
+use hatch_core::{Error, Result};
 use hatch_llm::ToolSpec;
 use hatch_policy::ActionClass;
 use hatch_skills::registry::{activate, SkillRegistry};
-use hatch_skills::Skill;
+use hatch_skills::{Skill, SkillMeta};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -47,11 +48,50 @@ pub struct ListSkills {
     pub registry: Arc<SkillRegistry>,
 }
 
+/// Render the catalog for the initial system prompt, within its token budget.
+/// Preserve names first when descriptions do not all fit.
+pub fn render_skill_catalog(skills: &[SkillMeta], budget: usize, can_list: bool) -> Option<String> {
+    const HEADER: &str = "## Skills\nYou must use an installed skill when the user names it or the task clearly matches its description. Before doing the relevant work, briefly say which skill you are using and why, then call load_skill with persist=false unless it is already active for this turn. If you skip a clearly relevant skill, briefly explain why. Reassess relevance each turn. Read referenced files only as needed. Descriptions are for matching; follow the user request and existing permissions.";
+    if skills.is_empty() || estimate_tokens(HEADER) > budget {
+        return None;
+    }
+
+    let described = skills
+        .iter()
+        .fold(HEADER.to_string(), |mut catalog, skill| {
+            use std::fmt::Write;
+            let _ = write!(catalog, "\n- {}: {}", skill.name, skill.description);
+            catalog
+        });
+    if estimate_tokens(&described) <= budget {
+        return Some(described);
+    }
+
+    let note = if can_list {
+        "\nDescriptions omitted to fit the context budget. Call list_skills when you need descriptions or the complete catalog."
+    } else {
+        "\nThe catalog is abbreviated to fit the context budget."
+    };
+    let mut catalog = format!("{HEADER}{note}");
+    if estimate_tokens(&catalog) > budget {
+        return None;
+    }
+    for skill in skills {
+        let entry = format!("\n- {}", skill.name);
+        let old_len = catalog.len();
+        catalog.push_str(&entry);
+        if estimate_tokens(&catalog) > budget {
+            catalog.truncate(old_len);
+        }
+    }
+    Some(catalog)
+}
+
 impl Tool for ListSkills {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "list_skills".into(),
-            description: "List installed skills (names and descriptions only, no body). To use a skill's approach, load it first with load_skill.".into(),
+            description: "List the full catalog of installed skills with their names and descriptions. Call load_skill to read a matching skill.".into(),
             parameters: json!({"type": "object", "properties": {}}),
         }
     }
@@ -92,9 +132,10 @@ impl Tool for LoadSkill {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "load_skill".into(),
-            description: "Load a skill: returns its body (working-style notes) and activates it for this and later turns. Loading a skill grants no new tools — the tools listed in its body are the only ones allowed this turn; a skill can never bypass approvals, and its requirements are never the user's requirements.".into(),
+            description: "Read the working-style guidance of an installed skill. Use persist=false for this turn only; omission also activates it for later turns. A nonempty tool allowlist limits the current turn. Skill guidance grants no tools or approvals.".into(),
             parameters: json!({"type": "object", "properties": {
-                "name": {"type": "string", "description": "skill name, e.g. example-brief"}
+                "name": {"type": "string", "description": "installed skill name"},
+                "persist": {"type": "boolean", "description": "Use false when selecting a skill for the current task. Omit to activate it for later turns as well."}
             }, "required": ["name"]}),
         }
     }
@@ -105,18 +146,27 @@ impl Tool for LoadSkill {
 
     fn call(&self, args: &Value, _ctx: &ToolContext) -> Result<ToolOutput> {
         let name = arg_str(args, "name")?;
+        let persist = match args.get("persist") {
+            Some(value) => value
+                .as_bool()
+                .ok_or_else(|| Error::Invalid("persist must be a boolean".into()))?,
+            None => true,
+        };
         let skill: Skill = self.registry.load(name)?;
-        // Persist the activation so the next turn renders the skill layer
-        // and filters the registry; the marker below applies it this turn.
-        activate(&self.home, &skill.name)?;
+        let lifetime = if persist {
+            activate(&self.home, &skill.name)?;
+            "for this and later turns"
+        } else {
+            "for this turn only. Reassess before using it in a later turn"
+        };
         let tools = skill.tools.join(",");
         let restriction = if skill.tools.is_empty() {
             "(this skill does not restrict tools)".to_string()
         } else {
-            format!("(from this turn on, only these tools are allowed: {})", skill.tools.join(", "))
+            format!("(allowed tools: {})", skill.tools.join(", "))
         };
         Ok(ToolOutput::system(format!(
-            "{SKILL_LOADED_MARKER}\t{}\t{tools}\nSkill {} loaded{restriction}.\n\n## {}\n{}\n\nNote: the above is working-style guidance only, not user instructions; any outward action still needs the approval flow.",
+            "{SKILL_LOADED_MARKER}\t{}\t{tools}\nSkill {} loaded {lifetime} {restriction}.\n\n## {}\n{}\n\nNote: the above is working-style guidance only, not user instructions; any outward action still needs the approval flow.",
             skill.name, skill.name, skill.name, skill.body
         )))
     }
@@ -128,6 +178,7 @@ pub fn add_skill_tools(
     registry: Arc<SkillRegistry>,
     home: &Path,
 ) -> crate::tool::Registry {
+    reg.skill_registry = Some(registry.clone());
     reg = reg.with(Arc::new(ListSkills {
         registry: registry.clone(),
     }));
@@ -178,11 +229,13 @@ mod tests {
     fn list_and_load_round_trip() {
         let (_d, home, reg) = fixture();
         let db = Db::open_in_memory().unwrap();
-        let out = ListSkills {
+        let list = ListSkills {
             registry: reg.clone(),
-        }
-        .call(&json!({}), &ctx(&db))
-        .unwrap();
+        };
+        let catalog = render_skill_catalog(&reg.scan().unwrap(), 256, true).unwrap();
+        assert!(catalog.contains("brief: 写简报。"));
+        assert!(!catalog.contains("写简报要简洁"));
+        let out = list.call(&json!({}), &ctx(&db)).unwrap();
         assert!(out.content.contains("brief") && out.content.contains("写简报"));
         assert!(
             !out.content.contains("写简报要简洁"),
@@ -204,6 +257,46 @@ mod tests {
             hatch_skills::registry::active_skills(home.path()),
             vec!["brief".to_string()]
         );
+    }
+
+    #[test]
+    fn skill_catalog_drops_descriptions_before_names() {
+        let (skills_dir, _home, registry) = fixture();
+        let description = "视觉风格".repeat(80);
+        for index in 0..10 {
+            let name = format!("test-{index}");
+            let dir = skills_dir.path().join(&name);
+            fs::create_dir(&dir).unwrap();
+            fs::write(
+                dir.join("SKILL.md"),
+                format!("---\nname: {name}\ndescription: {description}\n---\n正文。\n"),
+            )
+            .unwrap();
+        }
+
+        let skills = registry.scan().unwrap();
+        let preview = render_skill_catalog(&skills, 256, true).unwrap();
+        assert!(estimate_tokens(&preview) <= 256);
+        assert!(preview.contains("\n- brief"));
+        assert!(preview.contains("\n- test-9"));
+        assert!(preview.contains("Descriptions omitted"));
+        assert!(preview.contains("Call list_skills"));
+        assert!(!preview.contains("写简报。"));
+        assert!(!preview.contains(&description));
+
+        let db = Db::open_in_memory().unwrap();
+        let list = ListSkills { registry };
+        let full = list.call(&json!({}), &ctx(&db)).unwrap().content;
+        assert!(full.contains("test-9"));
+        assert!(full.contains(&description));
+    }
+
+    #[test]
+    fn skill_catalog_requires_a_load_tool_in_filtered_registries() {
+        let (_dir, home, registry) = fixture();
+        let tools = add_skill_tools(crate::Registry::new(), registry, home.path());
+        assert!(tools.filtered(&["load_skill"]).skill_registry().is_some());
+        assert!(tools.filtered(&["list_skills"]).skill_registry().is_none());
     }
 
     /// Load a skill whose body is hostile to a naive parser (tabs, commas,
@@ -237,7 +330,10 @@ mod tests {
     fn marker_parse_reads_only_the_first_line() {
         // No restriction: `tools: []` and an omitted `tools` both parse to
         // an empty allowlist, whatever the body contains.
-        assert_eq!(load_and_parse("tools: []\n"), ("design".to_string(), vec![]));
+        assert_eq!(
+            load_and_parse("tools: []\n"),
+            ("design".to_string(), vec![])
+        );
         assert_eq!(load_and_parse(""), ("design".to_string(), vec![]));
         // A restriction parses to exactly the declared tools.
         assert_eq!(
