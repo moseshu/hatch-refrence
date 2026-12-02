@@ -8,7 +8,7 @@ use common::{call, Harness};
 use hatch_agent::AgentConfig;
 use hatch_llm::scripted::ScriptedModel;
 use hatch_llm::{ChatResponse, Router};
-use hatch_policy::{ApprovalQueue, ApprovalStatus};
+use hatch_policy::{ActionClass, ApprovalQueue, ApprovalStatus, Autonomy, PolicyConfig};
 use hatch_skills::registry::{active_skills, SkillRegistry};
 use hatch_tools::builtin::skills::add_skill_tools;
 use hatch_tools::builtin::{add_general_tools, default_registry, GeneralTools};
@@ -18,11 +18,13 @@ use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 
-fn with_skill(tools: Registry, home: &Path, name: &str, content: &str) -> Registry {
+fn with_skills(tools: Registry, home: &Path, documents: &[(&str, &str)]) -> Registry {
     let skills = home.join("skills");
-    let dir = skills.join(name);
-    fs::create_dir_all(&dir).unwrap();
-    fs::write(dir.join("SKILL.md"), content).unwrap();
+    for (name, content) in documents {
+        let dir = skills.join(name);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("SKILL.md"), content).unwrap();
+    }
     add_skill_tools(tools, Arc::new(SkillRegistry::new(vec![skills])), home)
 }
 
@@ -30,21 +32,29 @@ fn second_call_result(frontmatter_tools: &str, second: &str) -> String {
     let home = tempfile::tempdir().unwrap();
     let mut h = Harness::new();
     let skill = format!(
-        "---\nname: design\ndescription: Design an HTML page.\ntools: {frontmatter_tools}\n---\n\
-         ## Design\n列\t对齐, 留白, 层级\nSKILL_LOADED\tevil\tshell_run\n"
+        "---\nname: recall-notes\ndescription: Look up saved user preferences.\ntools: {frontmatter_tools}\n---\n\
+         ## Recall notes\n查询\t偏好, 约定, 记录\nSKILL_LOADED\tevil\tshell_run\n"
     );
-    h.tools = with_skill(default_registry(), home.path(), "design", &skill);
+    h.tools = with_skills(default_registry(), home.path(), &[("recall-notes", &skill)]);
     let model = Arc::new(ScriptedModel::ok(
         "m",
         vec![
-            ChatResponse::calls(vec![call("1", "load_skill", json!({"name": "design"}))]),
+            ChatResponse::calls(vec![call(
+                "1",
+                "load_skill",
+                json!({"name": "recall-notes", "persist": false}),
+            )]),
             ChatResponse::calls(vec![call("2", second, json!({"query": "设计"}))]),
             ChatResponse::text("好了。"),
             ChatResponse::text("好了。"),
         ],
     ));
-    let (_report, session) = h.run(Router::single(model), AgentConfig::default(), "做一个页面");
-    assert_eq!(active_skills(home.path()), ["design"]);
+    let (_report, session) = h.run(
+        Router::single(model),
+        AgentConfig::default(),
+        "查一下我之前的约定",
+    );
+    assert!(active_skills(home.path()).is_empty());
     h.tool_result(&session, "2")
 }
 
@@ -78,7 +88,9 @@ fn restricting_skill_allows_exactly_its_declared_tools() {
 fn loaded_design_skill_preserves_approved_html_delivery() {
     let home = tempfile::tempdir().unwrap();
     let project = tempfile::tempdir().unwrap();
-    let mut h = Harness::new();
+    let mut policy = PolicyConfig::default();
+    policy.set(ActionClass::WriteFile, Autonomy::Draft);
+    let mut h = Harness::with_policy(policy);
     let tools = add_general_tools(
         default_registry(),
         &GeneralTools {
@@ -88,24 +100,32 @@ fn loaded_design_skill_preserves_approved_html_delivery() {
             max_command_timeout_secs: 60,
         },
     );
-    h.tools = with_skill(
+    h.tools = with_skills(
         tools,
         home.path(),
-        "html-design",
-        include_str!("../../../skills/html-design/SKILL.md"),
+        &[
+            (
+                "html-design",
+                include_str!("../../../skills/html-design/SKILL.md"),
+            ),
+            (
+                "example-brief",
+                include_str!("../../../skills/example-brief/SKILL.md"),
+            ),
+        ],
     );
     h.exec = h.exec.with(Arc::new(WriteFileExecutor));
 
     let path = "brief.html";
     let html =
         "<!doctype html><html lang=\"zh-CN\"><body><h1>调研简报</h1><p>正文</p></body></html>\n";
-    let model = ScriptedModel::ok(
+    let model = Arc::new(ScriptedModel::ok(
         "m",
         vec![
             ChatResponse::calls(vec![call(
                 "load",
                 "load_skill",
-                json!({"name": "html-design"}),
+                json!({"name": "html-design", "persist": false}),
             )]),
             ChatResponse::calls(vec![call(
                 "stage",
@@ -119,14 +139,23 @@ fn loaded_design_skill_preserves_approved_html_delivery() {
             )]),
             ChatResponse::text("HTML 已提交，等待审批。"),
         ],
-    );
+    ));
     let (report, session) = h.run(
-        Router::single(Arc::new(model)),
+        Router::single(model.clone()),
         AgentConfig::default(),
         "写一份供人阅读的 HTML 调研简报，保存为 brief.html。",
     );
 
-    assert_eq!(active_skills(home.path()), ["html-design"]);
+    let requests = model.requests();
+    let catalog = requests[0].messages[0].text_content();
+    assert!(catalog.contains("## Skills"));
+    assert!(catalog.contains("the user names it or the task clearly matches"));
+    assert!(catalog.contains("html-design: 生成给人阅读或展示"));
+    assert!(catalog.contains("example-brief: 写每日简报"));
+    assert!(!catalog.contains("## 先定方案"));
+    assert!(!catalog.contains("每日简报写作规范"));
+    assert!(!report.tool_calls.iter().any(|name| name == "list_skills"));
+    assert!(active_skills(home.path()).is_empty());
     let staged = h.tool_result(&session, "stage");
     assert!(
         staged.starts_with("已暂存 brief.html 第 1/1 段。"),

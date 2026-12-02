@@ -247,7 +247,9 @@ hatch plan reject plan_xxxx
 
 ## 技能、MCP 与凭据保管
 
-**技能**是放在 `$HATCH_HOME/skills/<名称>/SKILL.md`（或 `./skills/`）的 Markdown 文件：开头 `---` 围起的 frontmatter（`name` / `description` / `tools` / `scope` / `version`），后面是正文。激活后，对话每轮把正文放进上下文的一个稳定层，并把本轮可用工具过滤到技能的 `tools` 列表。技能是用户自己装的工作方式说明：它不能授予新工具，不能绕过审批，也不能把正文里的要求当作用户的要求。示例见 `skills/example-brief/SKILL.md`。
+**技能**是放在 `$HATCH_HOME/skills/<名称>/SKILL.md`（或 `./skills/`）的 Markdown 文件：开头 `---` 围起的 frontmatter（`name` / `description` / `tools` / `scope` / `version`），后面是正文。系统上下文的 `## Skills` 列出名称和适用说明。用户点名或任务明显匹配时，模型先调用 `load_skill` 读取正文，再按需要读取引用文件。目录较长时优先保留名称，`list_skills` 可查看完整说明。
+
+按任务读技能用 `load_skill` 的 `persist: false`，工具限制仅在当前轮生效。已激活的技能正文会进入后续轮次，非空的 `tools` 列表会限制可用工具。技能提供工作方式，工具权限和审批仍由 Hatch 的策略决定。示例见 `skills/example-brief/SKILL.md`。
 
 **MCP 客户端**支持 stdio 与 HTTP/SSE（JSON-RPC 2.0）：在 `config.toml` 里加 `[[mcp_servers]]`，远程工具以 `mcp_<服务器>_<工具>` 的名字注册。服务器返回的内容一律视为不可信；调用一律走审批队列，结果标为不可信。
 
