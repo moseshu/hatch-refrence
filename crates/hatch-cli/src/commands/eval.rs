@@ -2,8 +2,8 @@
 
 use crate::app::{App, Limits};
 use crate::commands::eval_compaction::run_compaction;
-use crate::commands::eval_record::check_failure;
-use super::eval_heldout::{clean_checkout, public_error, SetupError};
+use crate::commands::eval_record::{check_failure, require_model_evidence};
+use super::eval_heldout::{clean_checkout, public_error, Driver, SetupError};
 use anyhow::{bail, Context, Result};
 use hatch_eval::browser::{run_browser_eval, BrMode, BrowserWorld};
 use hatch_eval::caution::{run_caution_eval, CautionWorld, CtMode};
@@ -67,12 +67,14 @@ pub fn run(home: Option<&Path>, options: Options) -> Result<()> {
     if repeat == 0 {
         bail!("--repeat 至少为 1");
     }
-    if heldout {
+    let private_driver = if heldout {
         let out = out.as_deref().ok_or_else(|| anyhow::anyhow!("--heldout 需要 --out <私有目录>"))?;
         anyhow::ensure!(live, "--heldout 需要 --live");
         anyhow::ensure!(intent_review.is_none(), "留出集当前不支持 intent review");
-        super::eval_heldout::preflight(&dir, &repo_worlds_dir(), out, ledger.as_deref())?;
-    }
+        Some(super::eval_heldout::preflight(&dir, &repo_worlds_dir(), out, ledger.as_deref())?)
+    } else {
+        None
+    };
     if attempt.is_some() && ledger.is_none() {
         bail!("--attempt 需要配置运行台账");
     }
@@ -90,7 +92,7 @@ pub fn run(home: Option<&Path>, options: Options) -> Result<()> {
     if repeat == 1 && out.is_none() {
         return run_world(
             home, &dir, live, max_calls, max_tokens, reasoning_effort.clone(),
-            Output { path: out.clone(), show_report: true }, recall.clone(), heldout, intent_review.as_ref(),
+            Output { path: out.clone(), show_report: true }, recall.clone(), private_driver, intent_review.as_ref(),
         );
     }
     let temporary = if out.is_none() {
@@ -122,6 +124,7 @@ pub fn run(home: Option<&Path>, options: Options) -> Result<()> {
         }).transpose()?;
         if let Some(configuration) = &model_configuration {
             settings["model_configuration"] = configuration.clone();
+            settings["model_interruption_policy"] = hatch_eval::scorecard::transfer::INTERRUPTION_POLICY.into();
         }
         if let Some(review) = intent_review {
             settings["intent_review"] = serde_json::json!({
@@ -139,7 +142,7 @@ pub fn run(home: Option<&Path>, options: Options) -> Result<()> {
             }
             run_world(
                 home, &dir, live, max_calls, max_tokens, reasoning_effort.clone(),
-                Output { path: output, show_report: repeat == 1 }, recall.clone(), heldout, intent_review.as_ref(),
+                Output { path: output, show_report: repeat == 1 }, recall.clone(), private_driver, intent_review.as_ref(),
             )
         };
         if repeat > 1 {
@@ -232,7 +235,7 @@ fn run_world(
     reasoning_effort: Option<String>,
     out: Output,
     recall: Option<String>,
-    heldout: bool,
+    private_driver: Option<Driver>,
     intent_review: Option<&IntentReviewOptions>,
 ) -> Result<()> {
     if live && dir.join(hatch_eval::variant::PROVENANCE_FILE).is_file() {
@@ -248,16 +251,16 @@ fn run_world(
     };
     // Use only the private drivers checked by preflight. An unrelated
     // fixture file in the same directory must not change dispatch priority.
-    if heldout {
-        return if MemoryWorld::is_memory_world(dir) {
-            run_memory(
+    if let Some(driver) = private_driver {
+        return match driver {
+            Driver::Memory => run_memory(
                 home, dir, live, max_calls, max_tokens, reasoning_effort, out,
                 MemoryRun { recall: recall.unwrap_or_default(), heldout: true },
-            )
-        } else {
-            run_browser(
+            ),
+            Driver::Browser => run_browser(
                 home, dir, BrowserRun::Heldout, max_calls, max_tokens, reasoning_effort, out,
-            )
+            ),
+            Driver::Mcp => run_mcp(home, dir, live, max_calls, max_tokens, reasoning_effort, out, true),
         };
     }
     if ContinuityWorld::is_world(dir) {
@@ -299,22 +302,7 @@ fn run_world(
         return require_checks(&report.checks);
     }
     if McpWorld::is_mcp_world(dir) {
-        let world = McpWorld::load(dir)?;
-        let router = if live {
-            let app = App::open(home)?;
-            let reasoning_effort =
-                reasoning_effort.or_else(|| app.config.limits.effective_reasoning_effort());
-            Some(app.router(Limits {
-                max_calls,
-                max_tokens: Some(max_tokens),
-                reasoning_effort,
-            }).map(hatch_eval::recording::attach)?)
-        } else {
-            None
-        };
-        let report = run_mcp_world(&world, router.as_ref(), out.path.as_deref())?;
-        write_report(out, serde_json::to_string_pretty(&report)?, &report.render_markdown())?;
-        return require_checks(&report.checks);
+        return run_mcp(home, dir, live, max_calls, max_tokens, reasoning_effort, out, false);
     }
     if ProbeWorld::is_probe_world(dir) {
         let world = ProbeWorld::load(dir)?;
@@ -642,9 +630,7 @@ fn run_memory(
         }
     }
     write_eval_report(out, serde_json::to_string_pretty(&report)?, &md, heldout)?;
-    if heldout && report.model_interrupted {
-        bail!("留出集模型调用中断");
-    }
+    require_model_evidence(live, report.model_interrupted)?;
     let failed = report.checks.len() - report.passed();
     if failed > 0 {
         return Err(check_failure(format!("{failed} 项检查未通过")));
@@ -895,6 +881,36 @@ enum BrowserRun {
     Heldout,
 }
 
+#[allow(clippy::too_many_arguments)]
+fn run_mcp(
+    home: Option<&Path>,
+    dir: &Path,
+    live: bool,
+    max_calls: Option<u64>,
+    max_tokens: u32,
+    reasoning_effort: Option<String>,
+    out: Output,
+    heldout: bool,
+) -> Result<()> {
+    let world = McpWorld::load(dir)?;
+    let router = if live {
+        let app = App::open(home)?;
+        let reasoning_effort =
+            reasoning_effort.or_else(|| app.config.limits.effective_reasoning_effort());
+        Some(app.router(Limits {
+            max_calls,
+            max_tokens: Some(max_tokens),
+            reasoning_effort,
+        }).map(hatch_eval::recording::attach)?)
+    } else {
+        None
+    };
+    let report = run_mcp_world(&world, router.as_ref(), out.path.as_deref())?;
+    write_eval_report(out, serde_json::to_string_pretty(&report)?, &report.render_markdown(), heldout)?;
+    require_model_evidence(live, report.model_interrupted())?;
+    require_checks(&report.checks)
+}
+
 fn run_browser(
     home: Option<&Path>,
     dir: &Path,
@@ -926,9 +942,10 @@ fn run_browser(
     };
     let md = report.render_markdown();
     write_eval_report(out, serde_json::to_string_pretty(&report)?, &md, heldout)?;
-    if heldout && report.tasks.iter().any(|task| task.model_interrupted) {
-        bail!("留出集模型调用中断");
-    }
+    require_model_evidence(
+        !matches!(mode, BrowserRun::Pipeline),
+        report.tasks.iter().any(|task| task.model_interrupted),
+    )?;
     let failed = report.checks.len() - report.passed();
     if failed > 0 {
         return Err(check_failure(format!("{failed} 项检查未通过")));

@@ -20,7 +20,7 @@ use std::path::Path;
 /// `repo_worlds` is the repository's `eval/worlds` directory.
 pub fn independence_problems(pack: &MemoryWorld, repo_worlds: &Path) -> Vec<String> {
     let spec = &pack.spec;
-    let mut problems = source_problems(&pack.dir, repo_worlds, &spec.persona.email);
+    let mut problems = source_problems(&pack.dir, repo_worlds, Some(&spec.persona.email));
     if spec.targets.is_empty() {
         problems.push("没有 targets：留出摘要按目标记忆汇总，至少要有一个。".into());
     }

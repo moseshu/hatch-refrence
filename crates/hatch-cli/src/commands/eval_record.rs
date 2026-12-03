@@ -39,6 +39,29 @@ pub(super) fn is_check_failure(error: &anyhow::Error) -> bool {
     error.is::<CheckFailure>()
 }
 
+pub(super) fn require_model_evidence(live: bool, interrupted: bool) -> Result<()> {
+    anyhow::ensure!(!live || !interrupted, "模型调用中断，本轮作废");
+    Ok(())
+}
+
+fn report_model_interrupted(report: &Value) -> bool {
+    let stopped = |stop: &Value| stop.as_str().is_some_and(|stop| {
+        stop == "ModelError" || stop.starts_with("ModelError(")
+    });
+    let interrupted = |entry: &Value| {
+        entry["model_interrupted"].as_bool() == Some(true)
+            || stopped(&entry["stop"])
+            || stopped(&entry["follow_up_stop"])
+            || entry["turns"].as_array().into_iter().flatten().any(|turn| stopped(&turn["stop"]))
+    };
+    interrupted(report)
+        || report["tasks"].as_array().into_iter().flatten().any(interrupted)
+        || report["days"].as_array().into_iter().flatten().any(|day| {
+            day["sessions"].as_array().into_iter().flatten().any(interrupted)
+        })
+        || report["reports"].as_array().into_iter().flatten().any(interrupted)
+}
+
 fn run_status(rounds: &[Round], result: &Result<()>) -> &'static str {
     let verdicts = || {
         rounds
@@ -173,6 +196,7 @@ impl Recording<'_> {
         let evidence = (|| -> Result<()> {
             if report_path.try_exists()? {
                 report = read_json(&report_path)?;
+                require_model_evidence(live, report_model_interrupted(&report))?;
                 rounds =
                     report_rounds(&report, manifest_run.metadata.as_ref(), &manifest_run.mode)?;
             }
@@ -397,8 +421,24 @@ fn report_rounds(report: &Value, metadata: Option<&Metadata>, mode: &str) -> Res
 
 #[cfg(test)]
 mod tests {
-    use super::{check_failure, report_rounds, run_status};
+    use super::{check_failure, report_model_interrupted, report_rounds, require_model_evidence, run_status};
     use serde_json::json;
+
+    #[test]
+    fn only_terminal_model_errors_void_live_evidence() {
+        for report in [
+            json!({"model_interrupted": true}),
+            json!({"tasks": [{"stop":"ModelError(temporary outage)"}]}),
+            json!({"tasks": [{"turns": [{"stop":"ModelError(temporary outage)"}, {"stop":"Answered"}]}]}),
+            json!({"days": [{"sessions": [{"stop":"ModelError"}]}]}),
+        ] {
+            assert!(require_model_evidence(true, report_model_interrupted(&report)).is_err());
+            assert!(require_model_evidence(false, report_model_interrupted(&report)).is_ok());
+        }
+        let report = json!({"tasks": [{"stop":"Budget(exhausted)"}, {"stop":"Truncated(limit)"},
+                                    {"stop":"Answered", "answer":"ModelError(example)"}]});
+        assert!(!report_model_interrupted(&report));
+    }
 
     #[test]
     fn converts_report_checks_without_erasing_insufficient_evidence() {

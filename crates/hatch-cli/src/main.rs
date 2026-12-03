@@ -184,6 +184,21 @@ enum Cmd {
         #[arg(long)]
         out: Option<PathBuf>,
     },
+    /// 按预登记门槛对比同一版本的开发集与留出集
+    EvalTransfer {
+        /// 开发集顶层运行目录，可重复传入
+        #[arg(long, required = true)]
+        development: Vec<PathBuf>,
+        /// 留出集顶层运行目录，可重复传入
+        #[arg(long, required = true)]
+        heldout: Vec<PathBuf>,
+        /// 预登记判定规则 JSON 文件
+        #[arg(long)]
+        criteria: PathBuf,
+        /// 将汇总写入 Markdown 文件
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
     /// 将评分组件输出与人工锚点及退化对照比较
     EvalCalibrate {
         #[arg(long)]
@@ -400,6 +415,9 @@ fn main() {
         }
         Cmd::EvalCompare { baseline, candidate, out } => {
             commands::eval_p3::compare(&baseline, &candidate, out.as_deref())
+        }
+        Cmd::EvalTransfer { development, heldout, criteria, out } => {
+            commands::eval_p1::transfer(&development, &heldout, &criteria, out.as_deref())
         }
         Cmd::EvalCalibrate { anchors, out } => {
             commands::eval_p3::calibrate(&anchors, out.as_deref())

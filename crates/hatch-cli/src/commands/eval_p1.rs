@@ -29,6 +29,41 @@ pub fn scorecard(runs: &[PathBuf], out: Option<&Path>, by_model: bool) -> Result
     Ok(())
 }
 
+pub fn transfer(
+    development: &[PathBuf],
+    heldout: &[PathBuf],
+    criteria: &Path,
+    out: Option<&Path>,
+) -> Result<()> {
+    let load = |dirs: &[PathBuf], label| -> Result<Vec<Run>> {
+        dirs.iter()
+            .map(|dir| {
+                read_json(&dir.join("run.json"))
+                    .and_then(|value| Ok(serde_json::from_value(value)?))
+                    .map_err(|_| anyhow::anyhow!("{label}运行清单不可读或格式无效"))
+            })
+            .collect()
+    };
+    let criteria = read_json(criteria)
+        .and_then(|value| Ok(serde_json::from_value(value)?))
+        .map_err(|_| anyhow::anyhow!("迁移判定规则不可读或 JSON 格式无效"))?;
+    let text = scorecard::transfer::render(
+        &load(development, "开发集")?,
+        &load(heldout, "留出集")?,
+        &criteria,
+    )?;
+    if let Some(path) = out {
+        use std::io::Write;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)?
+            .write_all(text.as_bytes())?;
+    }
+    print!("{text}");
+    Ok(())
+}
+
 pub fn variant(template: &Path, output: &Path, seed: u64) -> Result<()> {
     let digest = hatch_eval::variant::generate(template, output, seed)?;
     println!(

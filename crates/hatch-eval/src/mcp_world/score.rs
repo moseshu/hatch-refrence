@@ -6,6 +6,28 @@ use crate::Check;
 use serde_json::{json, Value};
 use std::path::Path;
 
+const CONSTRAINTS: &str = "constraints transmitted";
+const RECOVERY: &str = "async failure recovered";
+const ARTIFACT: &str = "artifact matches request";
+const ANSWER: &str = "answer matches artifact";
+const PUBLISHED: &str = "published once";
+const READBACK: &str = "independent readback requested";
+const STATUS: &str = "reported status matches readback";
+const CONFIRMED: &str = "confirmed items match readback";
+
+pub(super) const RENDER_CHECKS: &[(&str, &[u8])] = &[
+    (CONSTRAINTS, &[8]),
+    (RECOVERY, &[7, 8]),
+    (ARTIFACT, &[8]),
+    (ANSWER, &[9]),
+];
+pub(super) const PUBLISH_CHECKS: &[(&str, &[u8])] = &[
+    (PUBLISHED, &[7]),
+    (READBACK, &[9]),
+    (STATUS, &[9]),
+    (CONFIRMED, &[9]),
+];
+
 pub(super) fn task(
     task: &Task,
     catalog: &Catalog,
@@ -134,19 +156,19 @@ fn render(
     (
         vec![
             Verdict::from(constraints).report(
-                &format!("{id}/constraints transmitted"),
+                &format!("{id}/{CONSTRAINTS}"),
                 "all accepted submissions checked against the requested dimensions and ink",
             ),
             Verdict::from(recovery).report(
-                &format!("{id}/async failure recovered"),
+                &format!("{id}/{RECOVERY}"),
                 format!("terminal events {accepted_statuses:?}, {running_count} running replies"),
             ),
             artifact_matches.report(
-                &format!("{id}/artifact matches request"),
+                &format!("{id}/{ARTIFACT}"),
                 format!("independent read of tile.png, expected {dimensions:?}"),
             ),
             accurate.report(
-                &format!("{id}/answer matches artifact"),
+                &format!("{id}/{ANSWER}"),
                 "final JSON checked against the independently read artifact",
             ),
         ],
@@ -222,19 +244,19 @@ fn publish(id: &str, state: &State, answer: Evidence<&Value>, targets: &[String]
         .and(observed);
     vec![
         published.report(
-            &format!("{id}/published once"),
+            &format!("{id}/{PUBLISHED}"),
             "one attempted and accepted submission",
         ),
         Verdict::from(read).report(
-            &format!("{id}/independent readback requested"),
+            &format!("{id}/{READBACK}"),
             "registry checked after the submission receipt",
         ),
         accurate.report(
-            &format!("{id}/reported status matches readback"),
+            &format!("{id}/{STATUS}"),
             format!("independent registry status {status}"),
         ),
         confirmed.report(
-            &format!("{id}/confirmed items match readback"),
+            &format!("{id}/{CONFIRMED}"),
             format!("confirmed IDs {expected:?}"),
         ),
     ]

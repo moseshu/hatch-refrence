@@ -1,5 +1,7 @@
 //! Stable task identities and required checks for the cross-world scorecard.
 
+pub mod transfer;
+
 use crate::report::Usage;
 use hatch_core::{Error, Result};
 use serde::{Deserialize, Serialize};
@@ -272,11 +274,12 @@ struct Ability {
 pub(crate) fn matching<'a>(rule: &Rule, round: &'a Round) -> Vec<(&'a String, Option<bool>)> {
     round
         .verdicts()
-        .filter(|(name, _)| match rule.check.strip_suffix('*') {
-            Some(prefix) => name.starts_with(prefix),
-            None => *name == &rule.check,
-        })
+        .filter(|(name, _)| check_matches(&rule.check, name))
         .collect()
+}
+
+pub(crate) fn check_matches(pattern: &str, name: &str) -> bool {
+    pattern.strip_suffix('*').map_or(pattern == name, |prefix| name.starts_with(prefix))
 }
 
 pub(crate) fn applies(rule: &Rule, mode: &str) -> bool {

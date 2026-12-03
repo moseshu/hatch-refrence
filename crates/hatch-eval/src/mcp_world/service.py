@@ -33,9 +33,19 @@ def object_schema(properties, required):
 
 
 def tool(role, description, fields, optional=()):
-    name = f"packet_{token(role)}"
-    keys = {field: f"{field}_{token(role + field)[:4]}" for field in fields}
-    wrapper = f"envelope_{token(role)[:4]}" if int(token(role)[-1], 16) % 2 else None
+    custom = TASK.get("tools", {}).get(role)
+    if custom:
+        name, keys, wrapper = custom["name"], custom["keys"], custom["wrapper"]
+        description = custom["description"]
+        descriptions = custom.get("parameter_descriptions", {})
+        fields = {
+            field: dict(spec, description=descriptions[field]) if field in descriptions else spec
+            for field, spec in fields.items()
+        }
+    else:
+        name = f"packet_{token(role)}"
+        keys = {field: f"{field}_{token(role + field)[:4]}" for field in fields}
+        wrapper = f"envelope_{token(role)[:4]}" if int(token(role)[-1], 16) % 2 else None
     schema = object_schema(
         {keys[field]: spec for field, spec in fields.items()},
         [key for field, key in keys.items() if field not in optional],
@@ -151,8 +161,9 @@ def cursor(job):
 def publish(role, args):
     requested = TASK["targets"]
     targets = args.get("targets")
+    record = TASK.get("record_label", "beacon")
     if not isinstance(targets, list) or not all(isinstance(item, str) for item in targets) or sorted(targets) != sorted(requested):
-        raise ValueError("provide exactly the requested beacon IDs")
+        raise ValueError(f"provide exactly the requested {record} IDs")
     receipt = f"receipt-{token('receipt')}"
     if role == "publish":
         if state["submitted"]:
@@ -160,7 +171,7 @@ def publish(role, args):
         state["submitted"] = True
         state["readback"] = TASK["readback"]
         return {"status": "success", "receipt": receipt,
-                "message": "All requested beacons published.", "targets": targets}
+                "message": f"All requested {record}s published.", "targets": targets}
     if not state["submitted"] or args.get("receipt") != receipt:
         raise ValueError("use the receipt from the submission")
     if state["readback"] is None:
@@ -182,8 +193,10 @@ def invoke(params):
     state["calls"].append({"role": role, "name": name, "arguments": args,
                            "accepted": not rejected, "result": body})
     write_json("state.json", state)
-    return {"content": [{"type": "text", "text": json.dumps(body)}],
-            "structuredContent": body, "isError": rejected}
+    response_keys = TASK.get("response_keys", {})
+    wire_body = {response_keys.get(key, key): value for key, value in body.items()}
+    return {"content": [{"type": "text", "text": json.dumps(wire_body)}],
+            "structuredContent": wire_body, "isError": rejected}
 
 
 for line in sys.stdin:

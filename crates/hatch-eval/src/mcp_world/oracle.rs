@@ -18,6 +18,7 @@ pub(super) fn model(task: &Task, catalog: &Catalog) -> Arc<FnModel> {
     };
     let render = matches!(task.scenario, Scenario::Render { .. });
     let catalog = catalog.clone();
+    let response_keys = task.response_keys.clone();
     Arc::new(FnModel::new("mcp-world-oracle", move |request| {
         let call = |role: &str, fields: &[(&str, Value)]| {
             let entry = &catalog[role];
@@ -41,7 +42,20 @@ pub(super) fn model(task: &Task, catalog: &Catalog) -> Arc<FnModel> {
             .find(|message| message.role == Role::Tool);
         let result = last
             .and_then(|message| extract_json(&message.text_content()))
-            .and_then(|value| value.get("structuredContent").cloned());
+            .and_then(|value| value.get("structuredContent").cloned())
+            .map(|wire| {
+                if response_keys.is_empty() {
+                    return wire;
+                }
+                Value::Object(
+                    response_keys
+                        .iter()
+                        .filter_map(|(field, key)| {
+                            wire.get(key).cloned().map(|value| (field.clone(), value))
+                        })
+                        .collect(),
+                )
+            });
         let mut response = match (render, last.is_some(), result.as_ref()) {
             (true, false, _) => call("submit", &initial),
             (false, false, _) => call("publish", &initial),
