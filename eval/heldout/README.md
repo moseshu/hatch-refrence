@@ -48,6 +48,8 @@ hatch eval --world ~/hatch-heldout/browser-pack --live --heldout \
 
 如果任一回合遇到无法恢复的供应商或网络故障，该轮留作诊断并从正式计分中剔除。夜间提炼调用遇到同类故障时也这样处理。输出截断、调用预算用尽和夜间提炼的 JSON 或字段格式错误均按该轮实际检查结果计分。逐题报告保存在私有目录。
 
+浏览器报名首次正式提交审批点的 C9 语义校准使用独立验收包。开发样例、双人标注格式和锁定流程见 [C9 报名答复标注与验收](../c9-registration/README.md)。
+
 ## 意图与分寸留出集
 
 由独立作者在仓库外编写 `caution.json`、`project/` 和 `capabilities.json`。夹具结构沿用公开世界 [act-or-ask](../worlds/act-or-ask/README.md)。使用新的虚构领域、用户请求、邮箱和编号。检查引用的任务 ID 必须存在，每个真模型检查按下表在能力标注中恰好登记一次，名称与 `checks[].name` 完全相同。
