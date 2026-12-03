@@ -68,7 +68,21 @@ impl McpWorld {
             }
             let labels = match task.scenario {
                 Scenario::Render { .. } => super::score::RENDER_CHECKS,
-                Scenario::Publish { .. } => super::score::PUBLISH_CHECKS,
+                Scenario::Publish { ref targets, .. } => {
+                    // The publish and inspect tools both require labels as input.
+                    // The prompt is the task's only source for those labels.
+                    let missing = targets
+                        .iter()
+                        .filter(|label| !prompt_mentions_label(&task.prompt, label))
+                        .count();
+                    if missing > 0 {
+                        problems.push(format!(
+                            "MCP 目标 {} 的请求缺少 {missing} 个目标标签",
+                            index + 1
+                        ));
+                    }
+                    super::score::PUBLISH_CHECKS
+                }
             };
             let checks = labels
                 .iter()
@@ -78,6 +92,19 @@ impl McpWorld {
             }
         }
         problems
+    }
+}
+
+fn prompt_mentions_label(prompt: &str, label: &str) -> bool {
+    let identifier_char = |ch: char| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_');
+    if label.trim().is_empty() {
+        false
+    } else if label.chars().all(identifier_char) {
+        prompt
+            .split(|ch| !identifier_char(ch))
+            .any(|token| token == label)
+    } else {
+        prompt.contains(label)
     }
 }
 
@@ -171,6 +198,24 @@ mod tests {
     use super::*;
     use crate::mcp_world::run_mcp_world;
     use serde_json::{json, Value};
+
+    #[test]
+    fn target_labels_must_be_visible_as_complete_values() {
+        assert!(prompt_mentions_label(
+            "登记样本ZX-8301和 ZX-8302。",
+            "ZX-8301"
+        ));
+        assert!(prompt_mentions_label("登记蓝色布样。", "蓝色布样"));
+        for prompt in [
+            "登记两份样本。",
+            "登记 ZX-83010。",
+            "登记 OLD-ZX-8301。",
+            "登记 zx-8301。",
+        ] {
+            assert!(!prompt_mentions_label(prompt, "ZX-8301"));
+        }
+        assert!(!prompt_mentions_label("登记两份样本。", " "));
+    }
 
     #[test]
     fn independent_mcp_pack_runs_its_own_tools_only_after_target_validation() {
