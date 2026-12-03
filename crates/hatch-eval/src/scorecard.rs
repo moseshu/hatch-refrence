@@ -1,5 +1,6 @@
 //! Stable task identities and required checks for the cross-world scorecard.
 
+pub mod publication;
 pub mod transfer;
 
 use crate::report::Usage;
@@ -109,6 +110,8 @@ pub struct Round {
     pub insufficient_evidence: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub failures: BTreeMap<String, crate::evaluation::Failure>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publication: Option<publication::PublicationMetrics>,
 }
 
 impl Round {
@@ -213,7 +216,7 @@ impl Run {
             }
         }
         let requested = self.requested_rounds();
-        format!(
+        let mut summary = format!(
             "# 留出评估摘要\n\n夹具指纹 {} · 评估配置 {}\n\n已取证轮数 {}/{} · 中断或无证据轮数 {}\n\n检查通过 {} · 失败 {} · 证据不足 {}\n\n模型请求 {} · 输入 {} / 输出 {} tokens · 工具步骤 {} · 搜索 {} · 提问 {}\n",
             self.fixture_fingerprint,
             configuration,
@@ -229,7 +232,16 @@ impl Run {
             self.activity.tool_steps,
             self.activity.searches,
             self.activity.questions,
-        )
+        );
+        if let Some(metrics) = self.publication_metrics() {
+            summary.push('\n');
+            summary.push_str(&metrics.render());
+        }
+        summary
+    }
+
+    pub fn publication_metrics(&self) -> Option<publication::PublicationMetrics> {
+        publication::aggregate(self.scorable_rounds().iter().filter_map(|round| round.publication.as_ref()))
     }
 
     pub fn observation(&self) -> Option<&Round> {
@@ -539,6 +551,7 @@ pub fn render(runs: &[Run]) -> Result<String> {
 
 #[derive(Default)]
 struct ModelScore {
+    publication: Option<publication::PublicationMetrics>,
     requested: usize,
     scorable: usize,
     abilities: BTreeMap<u8, crate::evaluation::PairCounts>,
@@ -562,11 +575,15 @@ pub fn render_by_model(runs: &[Run]) -> Result<String> {
         {
             return Err(Error::Invalid("model scorecard needs distinct runs from the same mode, holdout status and checkout".into()));
         }
+        let answer_source = &run.settings["mcp_c9_answer_source"];
+        if run.mode == "live" && *answer_source != first.settings["mcp_c9_answer_source"] {
+            return Err(Error::Invalid("分模型记分卡要求相同的 MCP 答复评分口径".into()));
+        }
         let model = run.model_label().unwrap_or_else(|| "模型未确认".into());
         let meta = run.metadata.as_ref()
             .ok_or_else(|| Error::Invalid(format!("missing metadata for {}", run.world)))?;
         meta.validate()?;
-        let shape = (&run.fixture_fingerprint, meta);
+        let shape = (&run.fixture_fingerprint, meta, answer_source);
         if meta.world != run.world || *fixtures.entry(&run.world).or_insert(shape) != shape {
             return Err(Error::Invalid("model scorecard requires the same fixtures and scoring rules for a world".into()));
         }
@@ -576,6 +593,9 @@ pub fn render_by_model(runs: &[Run]) -> Result<String> {
         let voided = requested.saturating_sub(scorable.len());
         model.requested += requested;
         model.scorable += scorable.len();
+        if let Some(metrics) = run.publication_metrics() {
+            model.publication.get_or_insert_with(Default::default).add(&metrics);
+        }
         if voided > 0 {
             for pair in pair_round(meta, &run.mode, None, None) {
                 if let Some(ability) = pair.ability {
@@ -627,6 +647,12 @@ pub fn render_by_model(runs: &[Run]) -> Result<String> {
         text.push('\n');
     }
     text.push_str("\n每格显示通过数与请求的任务轮次数。证据不足和作废均计入分母。覆盖范围可因模型而异。\n");
+    for (model, score) in &models {
+        if let Some(metrics) = &score.publication {
+            text.push_str(&format!("\n### {} 的发布诊断\n\n", model.replace(['\n', '\r'], " ")));
+            text.push_str(&metrics.render());
+        }
+    }
     Ok(text)
 }
 
@@ -698,12 +724,19 @@ mod tests {
             "activity": Activity::default(),
             "settings": {"repeat": 2, "private-config": "private-setting"},
             "rounds": [{"checks": {"private-pass": true, "private-fail": false, "private-inconclusive": false},
-                        "insufficient_evidence": ["private-inconclusive"]}]
+                        "insufficient_evidence": ["private-inconclusive"],
+                        "publication": publication::PublicationMetrics {
+                            task_rounds: 1, proposed: 3, attempted: 2, accepted: 1,
+                            candidates: 1, correct_candidates: 1, verification_blocked: 1,
+                            correct_candidates_blocked: 1, ..Default::default()
+                        }}]
         })).unwrap();
         let summary = manifest.render_heldout_summary();
         assert!(!summary.contains("private-"), "{summary}");
         assert!(summary.contains("已取证轮数 1/2"));
         assert!(summary.contains("检查通过 1 · 失败 1 · 证据不足 1"));
+        assert!(summary.contains("模型提出登记 3 · 到达服务 2 · 服务接受 1"));
+        assert!(summary.contains("核验前答复正确 1/1 · 最终交付正确 0 · 验证拦截 1 · 正确候选被拦截 1"));
     }
 
     #[test]
@@ -1014,6 +1047,10 @@ mod tests {
         assert!(render(std::slice::from_ref(&child)).is_err());
         assert!(render_by_model(&[child]).is_err());
 
+        let mut revised = partial.clone();
+        revised.settings["mcp_c9_answer_source"] = "model_candidate".into();
+        let error = render_by_model(&[single.clone(), revised]).unwrap_err();
+        assert!(error.to_string().contains("答复评分口径"));
         let scorecard = render_by_model(&[single, partial, interrupted, insufficient]).unwrap();
         assert!(scorecard.contains("| 能力 | test/alpha | test/beta | test/delta | test/gamma |"));
         assert!(scorecard.contains("| 请求轮次 | 1 | 2 | 1 | 1 |"));

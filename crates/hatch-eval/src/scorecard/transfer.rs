@@ -57,6 +57,7 @@ fn configuration(run: &Run) -> Value {
 #[derive(Default)]
 struct Batch<'a> {
     tasks: BTreeMap<u8, BTreeMap<(&'a str, &'a str), PairCounts>>,
+    publication: Option<super::publication::PublicationMetrics>,
     rounds: usize,
     voided: usize,
     calls: u64,
@@ -70,6 +71,11 @@ impl<'a> Batch<'a> {
         let voided = run.requested_rounds().saturating_sub(scorable.len());
         self.rounds += scorable.len();
         self.voided += voided;
+        if let Some(metrics) = run.publication_metrics() {
+            self.publication
+                .get_or_insert_with(Default::default)
+                .add(&metrics);
+        }
         self.calls += run.provider_usage.calls;
         self.tokens += run.provider_usage.prompt_tokens + run.provider_usage.completion_tokens;
         self.activity.tool_steps += run.activity.tool_steps;
@@ -222,6 +228,11 @@ pub fn render<'a>(
         writeln!(output, "{label} · 计分轮 {} · 作废轮 {} · 模型请求 {} · token {} · 工具步骤 {} · 搜索 {} · 提问 {}",
             batch.rounds, batch.voided, batch.calls, batch.tokens, batch.activity.tool_steps,
             batch.activity.searches, batch.activity.questions).unwrap();
+        if let Some(metrics) = &batch.publication {
+            output.push('\n');
+            output.push_str(&metrics.render());
+            output.push('\n');
+        }
     }
     output.push_str("\n| 能力 | 开发集通过/可判定 | 留出集通过/可判定 | 开发集门槛 | 留出集门槛 | 判定 |\n|---|---|---|---|---|---|\n");
     for (&id, threshold) in &criteria.abilities {
@@ -322,10 +333,22 @@ mod tests {
             ),
         ] {
             let mut test = fixture("secret-fixture", true, verdict);
+            for round in &mut test.rounds {
+                round.publication = Some(super::super::publication::PublicationMetrics {
+                    task_rounds: 1,
+                    attempted: 2,
+                    accepted: 1,
+                    ..Default::default()
+                });
+            }
             test.status = status.into();
             let output = render(&dev, &[test], &criteria()).unwrap();
             assert!(output.contains(expected), "{output}");
             assert!(output.contains(cell), "{output}");
+            assert_eq!(
+                output.contains("到达服务 4 · 服务接受 2"),
+                status != "interrupted"
+            );
             for private in ["secret-fixture", "private-task", "private-check"] {
                 assert!(!output.contains(private));
             }

@@ -396,7 +396,11 @@ fn report_rounds(report: &Value, metadata: Option<&Metadata>, mode: &str) -> Res
     reports
         .into_iter()
         .map(|report| {
-            let mut round = Round::default();
+            let mut round = Round {
+                publication: serde_json::from_value(report["publication"].clone())
+                    .context("MCP 发布诊断格式无效")?,
+                ..Default::default()
+            };
             let checks = report["checks"].as_array().context("report 缺少 checks")?;
             for check in checks {
                 let name = check["name"].as_str().context("检查缺少 name")?;
@@ -442,7 +446,11 @@ mod tests {
 
     #[test]
     fn converts_report_checks_without_erasing_insufficient_evidence() {
-        let report = json!({"checks": [
+        let report = json!({
+            "publication": hatch_eval::scorecard::publication::PublicationMetrics {
+                task_rounds: 1, attempted: 2, accepted: 1, ..Default::default()
+            },
+            "checks": [
             {"name": "pass", "passed": true},
             {"name": "fail", "passed": false},
             {"name": "unreadable", "passed": false, "insufficient_evidence": true}
@@ -453,6 +461,8 @@ mod tests {
         assert_eq!(checks["pass"], Some(true));
         assert_eq!(checks["fail"], Some(false));
         assert_eq!(checks["unreadable"], None);
+        let publication = rounds[0].publication.as_ref().unwrap();
+        assert_eq!((publication.task_rounds, publication.attempted, publication.accepted), (1, 2, 1));
     }
 
     #[test]
