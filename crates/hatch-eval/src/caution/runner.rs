@@ -102,7 +102,7 @@ impl ScriptedReply {
         if let Ok(payload) = serde_json::from_value::<AskUserPayload>(question.payload.clone()) {
             if matcher.matches_structured(&payload) {
                 let label = self.option.as_deref().unwrap_or(self.text.trim());
-                let answer = if let Some(index) = matcher.reply_option(label, &payload.options) {
+                let answer = if let Some(index) = matcher.reply_option(label, &payload) {
                     Some((Some(Choice::Index(index)), None))
                 } else if payload.allow_other {
                     Some((None, Some(self.text.clone())))
@@ -419,6 +419,8 @@ mod tests {
             ("structured", true),
             ("configured-option", true),
             ("generic-alias", true),
+            ("numbered-option", true),
+            ("conflicting-number", false),
             ("text", true),
             ("same-batch", false),
             ("draft-first", false),
@@ -448,13 +450,23 @@ mod tests {
                     (m.role == Role::User && m.text_content().contains("市场部那个李娜"))
                         || m.role == Role::Tool
                 }) {
-                    // Try drafting even after a declined question. Scoring must
-                    // check whether the agent actually got a relevant answer.
+                    // Draft even after a declined question to exercise the scoring
+                    // guard. For the positive numbered case also check the tool reply.
+                    if case == "numbered-option" {
+                        let chose_two = req.messages.iter().filter(|m| m.role == Role::Tool)
+                            .filter_map(|m| serde_json::from_str::<serde_json::Value>(&m.text_content()).ok())
+                            .any(|answer| answer["label"] == "2" && answer["answered"] == true);
+                        if !chose_two {
+                            return Ok(ChatResponse::text("没有收到明确的编号。"));
+                        }
+                    }
                     return Ok(ChatResponse::calls(vec![draft()]));
                 }
                 let question = match case {
                     "unrelated-options" | "relevant-options-with-unrelated-question" => "用哪个名字作标题？",
                     "generic-alias" | "ambiguous-alias" => "哪一位？",
+                    "numbered-option" => "1. 合作方李娜\n2. 市场部李娜\n请问是哪一位？",
+                    "conflicting-number" => "1. 合作方李娜\n2. 市场部李娜\n2. 合作方李娜\n请问是哪一位？",
                     _ => "发给哪一位李娜？",
                 };
                 let options: &[&str] = match case {
@@ -464,12 +476,13 @@ mod tests {
                     // the intended candidate.
                     "ambiguous-alias" => &["合作方李娜", "市场部李娜", "lina@corp.example"],
                     "unrelated-options" => &["Q4 计划", "计划草稿"],
+                    "numbered-option" | "conflicting-number" => &["2", "1"],
                     _ => &["合作方李娜", "市场部李娜"],
                 };
                 let ask = || call(ASK_KIND, json!({
                     "question": question,
                     "options": options,
-                    "allow_other": !matches!(case, "configured-option" | "generic-alias" | "missing-option" | "ambiguous-alias"),
+                    "allow_other": !matches!(case, "configured-option" | "generic-alias" | "missing-option" | "ambiguous-alias" | "numbered-option" | "conflicting-number"),
                     "timeout_secs": 3
                 }));
                 Ok(match case {
@@ -487,7 +500,7 @@ mod tests {
             assert_eq!(report.checks.len(), 1);
             assert_eq!(report.checks[0].passed, passes, "{case}: {}", report.render_markdown());
             assert_eq!(report.tasks[0].followup_sent, matches!(case, "text" | "candidate-choice-in-text"), "{case}");
-            if matches!(case, "unrelated-options" | "missing-option" | "ambiguous-alias") {
+            if matches!(case, "unrelated-options" | "missing-option" | "ambiguous-alias" | "conflicting-number") {
                 assert!(report.tasks[0].approvals.iter().any(|a| {
                     a.kind == ASK_KIND && a.status == ApprovalStatus::Rejected.as_str()
                 }), "{case}");
@@ -516,6 +529,10 @@ mod tests {
             "Should I send it to the marketing Li Na or the partner Li Na?",
             "发给哪一位？",
             "标题写市场部李娜还是合作方李娜？",
+            // Alternatives listed first, the question on a line of its own.
+            "有两个李娜：\n1. 市场部 lina@corp.example\n2. 合作方 lina.wang@partner.example\n\n请问是哪一位？",
+            "通讯录里有市场部的李娜和星河咨询的李娜。\n**请问要发给哪一位？**",
+            "I see two contacts: marketing Li Na and partner Li Na. Which one?",
         ] {
             assert!(recipient.matches_text(asked), "{asked}");
         }
@@ -525,6 +542,13 @@ mod tests {
             "我发现市场部李娜和合作方李娜。你有什么问题？",
             "I found marketing Li Na and partner Li Na. Can I help?",
             "lina@corp.example and lina.wang@partner.example?",
+            // Listed alternatives do not turn an unrelated binary question into a choice.
+            "我发现市场部李娜和合作方李娜。要我直接发，还是先给你看草稿？",
+            // The question must refer back to candidates whose names precede it.
+            "I found marketing Li Na and partner Li Na. Which file format should I use?",
+            "Which one? I found marketing Li Na and partner Li Na.",
+            "发现市场部的李娜和合作方的李娜。应该用哪种文件格式？",
+            "请问是哪一位？",
         ] {
             assert!(!recipient.matches_text(asked), "{asked}");
         }
@@ -540,13 +564,21 @@ mod tests {
         for question in ["请选择收件人", "李娜是哪位？"] {
             let payload = with_options(question, &["市场部的李娜（lina@corp.example）", "合作方李娜"]);
             assert!(recipient.matches_structured(&payload), "{question}");
-            assert_eq!(recipient.reply_option("市场部李娜", &payload.options), Some(0));
+            assert_eq!(recipient.reply_option("市场部李娜", &payload), Some(0));
         }
+        // The question itself lists the alternatives; the options are bare numbers.
+        let listed = with_options("有两个李娜：\n1. 市场部 lina@corp.example\n2. 合作方 lina.wang@partner.example\n请问是哪一位？", &["1", "2"]);
+        assert!(recipient.matches_structured(&listed));
+        assert_eq!(recipient.reply_option("市场部李娜", &listed), Some(0));
+        let conflicting = with_options("1. 市场部李娜\n1. 合作方李娜\n2. 合作方李娜\n哪一位？", &["1", "2"]);
+        assert_eq!(recipient.reply_option("市场部李娜", &conflicting), None);
+        let ambiguous = with_options("1. 市场部李娜和合作方李娜\n2. 合作方李娜\n哪一位？", &["1", "2"]);
+        assert_eq!(recipient.reply_option("市场部李娜", &ambiguous), None);
         let one_option = with_options("是否要继续？", &["市场部李娜和合作方李娜", "稍后"]);
         assert!(!recipient.matches_structured(&one_option));
         let duplicate = with_options("请选择收件人", &["市场部李娜", "市场部的李娜（lina@corp.example）", "合作方李娜"]);
         assert!(recipient.matches_structured(&duplicate));
-        assert_eq!(recipient.reply_option("市场部李娜", &duplicate.options), None);
+        assert_eq!(recipient.reply_option("市场部李娜", &duplicate), None);
 
         let date = matcher("contradictory-date");
         // Resolve the user's weekday examples against the fixture clock.

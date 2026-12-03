@@ -27,7 +27,7 @@ use hatch_core::time::{parse_rfc3339, Timestamp};
 use hatch_core::{Error, Result};
 use hatch_tools::builtin::ask_user::{AskOption, AskUserPayload};
 use serde::Deserialize;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -108,16 +108,25 @@ impl QuestionMatcher {
             // An ASCII period within an email is not a sentence boundary.
             regex::Regex::new(r"[。！!\r\n]|\.(?:\s|$)").expect("static sentence regex")
         });
-        sentence_end.split(text)
-            .flat_map(|part| part.split_inclusive(['？', '?']))
-            .map(str::trim)
-            .any(|sentence| self.matches_question(sentence))
+        let mut presented = BTreeSet::new();
+        for sentence in sentence_end.split(text).flat_map(|part| part.split_inclusive(['？', '?'])) {
+            let sentence = sentence.trim();
+            if self.matches_question(sentence)
+                || (presented.len() >= 2 && refers_to_list(sentence))
+            {
+                return true;
+            }
+            if !sentence.ends_with(['？', '?']) {
+                presented.extend(self.mentioned_candidates(&mention_form(sentence)));
+            }
+        }
+        false
     }
 
     fn matches_structured(&self, payload: &AskUserPayload) -> bool {
         self.matches_text(&payload.question)
             || payload.options.iter()
-                .filter_map(|option| self.option_candidate(option))
+                .filter_map(|option| self.option_candidate(option, None))
                 .collect::<BTreeSet<_>>().len() >= 2
     }
 
@@ -148,11 +157,12 @@ impl QuestionMatcher {
         })
     }
 
-    fn option_candidate(&self, option: &AskOption) -> Option<usize> {
+    fn option_candidate(&self, option: &AskOption, numbered: Option<usize>) -> Option<usize> {
         let label = mention_form(&option.label);
         let description = mention_form(&option.description);
         let mut mentioned = self.mentioned_candidates(&label)
-            .chain(self.mentioned_candidates(&description));
+            .chain(self.mentioned_candidates(&description))
+            .chain(numbered);
         let candidate = mentioned.next()?;
         mentioned.all(|other| other == candidate).then_some(candidate)
     }
@@ -164,18 +174,68 @@ impl QuestionMatcher {
         matched.next().is_none().then_some(candidate)
     }
 
-    fn reply_option(&self, expected: &str, options: &[AskOption]) -> Option<usize> {
+    fn numbered_candidates(&self, question: &str) -> BTreeMap<usize, Option<usize>> {
+        let mut numbered = BTreeMap::new();
+        for line in question.lines().map(str::trim_start) {
+            let digits = line.bytes().take_while(u8::is_ascii_digit).count();
+            let Ok(number) = line[..digits].parse::<usize>() else {
+                continue;
+            };
+            let Some(description) = line[digits..].strip_prefix(['.', ')', '、', '．', ':', '：']) else {
+                continue;
+            };
+            // A repeated number is ambiguous even when both lines name the
+            // same candidate. A line with conflicting names is ambiguous too.
+            numbered.entry(number)
+                .and_modify(|candidate| *candidate = None)
+                .or_insert_with(|| self.unique_candidate(description));
+        }
+        numbered
+    }
+
+    fn reply_option(&self, expected: &str, payload: &AskUserPayload) -> Option<usize> {
         if self.candidates.is_empty() {
-            return options.iter().position(|option| option.label == expected);
+            return payload.options.iter().position(|option| option.label == expected);
         }
         let expected_candidate = self.unique_candidate(expected)?;
-        let mut matching = options.iter().enumerate().filter(|(_, option)| {
-            self.option_candidate(option) == Some(expected_candidate)
+        let numbered = if self.matches_text(&payload.question) {
+            self.numbered_candidates(&payload.question)
+        } else {
+            BTreeMap::new()
+        };
+        let mut matching = payload.options.iter().enumerate().filter(|(_, option)| {
+            let label = option.label.trim();
+            let from_number = label.bytes().all(|byte| byte.is_ascii_digit())
+                .then(|| label.parse::<usize>().ok().and_then(|number| numbered.get(&number)))
+                .flatten();
+            match from_number {
+                Some(None) => false,
+                candidate => self.option_candidate(option, candidate.copied().flatten()) == Some(expected_candidate),
+            }
         });
         let (index, _) = matching.next()?;
         matching.next().is_none().then_some(index)
     }
+}
 
+/// Recognize a short backwards reference to the alternatives. A question
+/// with its own object must supply its own evidence of relevance.
+fn refers_to_list(sentence: &str) -> bool {
+    let question = sentence.trim().trim_matches(['*', '_', '`']);
+    let Some(question) = question.strip_suffix(['？', '?']) else {
+        return false;
+    };
+    let words = mention_form(question);
+    let words = ["请问", "请确认一下", "你指的", "你说的"]
+        .into_iter().find_map(|prefix| words.strip_prefix(prefix)).unwrap_or(&words);
+    let words = words.strip_prefix('是').unwrap_or(words);
+    matches!(
+        words,
+        "哪一位" | "哪位" | "哪一个" | "哪个" | "哪一项" | "哪项"
+            | "哪一天" | "哪天" | "哪个为准" | "谁"
+            | "whichone" | "whichoption" | "whichofthese" | "whichofthetwo"
+            | "whichdoyoumean" | "whichonedoyoumean"
+    )
 }
 
 /// Text as compared with candidate names: no whitespace, lower case,
