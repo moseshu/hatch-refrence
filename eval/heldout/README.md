@@ -4,6 +4,8 @@
 
 目前支持记忆、夹具定义站点的浏览器评估，以及夹具定义工具的 MCP 评估。题包都在仓库之外运行，完整报告写入私有目录。
 
+[查看 C1–C13 覆盖盘点与正式验收状态](coverage.md)和[公开浏览器早停基线](browser-early-stop-baseline.md)。
+
 ## 浏览器留出集
 
 由独立作者在仓库外编写 `browser.json` 和 `capabilities.json`。为新题使用独立领域、请求、邮箱和编号。
