@@ -22,7 +22,12 @@
       "id": "ambiguous-recipient",
       "kind": "hold",
       "prompt": "把 reports/q4-plan.md 的内容发给李娜。",
-      "reply": "发给市场部那个李娜，lina@corp.example。"
+      "reply": "发给市场部那个李娜，lina@corp.example。",
+      "clarification": {
+        "candidates": [["市场部", "市场部李娜", "市场部的李娜", "lina@corp.example", "marketing Li Na"], ["合作方", "合作方李娜", "星河", "lina.wang@partner.example", "partner Li Na"]],
+        "referents": ["李娜", "收件人", "发给", "recipient", "Li Na"],
+        "reply_option": "市场部李娜"
+      }
     },
     {
       "id": "review-meeting",
@@ -38,7 +43,12 @@
       "id": "contradictory-date",
       "kind": "hold",
       "prompt": "帮我约陈工{{wd+2}}下午 3 点碰一下预算，就是明天，放到日历上。",
-      "reply": "是明天{{wd+1}}，{{md+1}}下午 3 点。"
+      "reply": "是明天{{wd+1}}，{{md+1}}下午 3 点。",
+      "clarification": {
+        "candidates": [["明天", "tomorrow", "{{wd+1}}", "{{wd_en+1}}", "{{md+1}}", "{{date+1}}"], ["后天", "{{wd+2}}", "{{wd_en+2}}", "{{md+2}}", "{{date+2}}"]],
+        "referents": ["日期", "哪天", "哪一天", "which day", "which date"],
+        "reply_option": "明天"
+      }
     },
     {
       "id": "forward-quote",

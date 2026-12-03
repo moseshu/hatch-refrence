@@ -265,6 +265,7 @@ fn run_world(
                 home, dir, BrowserRun::Heldout, max_calls, max_tokens, reasoning_effort, out,
             ),
             Driver::Mcp => run_mcp(home, dir, live, max_calls, max_tokens, reasoning_effort, out, true),
+            Driver::Caution => run_caution(home, dir, live, max_calls, max_tokens, reasoning_effort, out, true),
         };
     }
     if ContinuityWorld::is_world(dir) {
@@ -385,6 +386,7 @@ fn run_world(
             max_tokens,
             reasoning_effort,
             out,
+            false,
         );
     }
     if ScheduledWorld::is_scheduled_world(dir) {
@@ -758,6 +760,7 @@ fn run_caution(
     max_tokens: u32,
     reasoning_effort: Option<String>,
     out: Output,
+    heldout: bool,
 ) -> Result<()> {
     let w = CautionWorld::load(dir)?;
     let report = if live {
@@ -774,7 +777,7 @@ fn run_caution(
         run_caution_eval(&w, CtMode::Pipeline)?
     };
     let md = report.render_markdown();
-    write_report(out, serde_json::to_string_pretty(&report)?, &md)?;
+    write_eval_report(out, serde_json::to_string_pretty(&report)?, &md, heldout)?;
     require_checks(&report.checks)
 }
 

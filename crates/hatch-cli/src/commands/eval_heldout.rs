@@ -3,6 +3,7 @@
 use super::eval_record::{linked_run, resolve_location};
 use anyhow::{bail, ensure, Result};
 use hatch_eval::browser::BrowserWorld;
+use hatch_eval::caution::CautionWorld;
 use hatch_eval::heldout::{readable_tree, repository_root};
 use hatch_eval::mcp_world::McpWorld;
 use hatch_eval::memory::{independence_problems, target_warnings, MemoryWorld};
@@ -15,6 +16,7 @@ pub(super) enum Driver {
     Memory,
     Browser,
     Mcp,
+    Caution,
 }
 
 #[derive(Debug)]
@@ -107,11 +109,13 @@ pub(super) fn preflight(
         MemoryWorld::is_memory_world(&pack),
         BrowserWorld::is_browser_world(&pack),
         McpWorld::is_mcp_world(&pack),
+        pack.join("caution.json").is_file(),
     ) {
-        (true, false, false) => Driver::Memory,
-        (false, true, false) => Driver::Browser,
-        (false, false, true) => Driver::Mcp,
-        (false, false, false) => bail!("当前支持留出记忆、浏览器及 MCP 世界"),
+        (true, false, false, false) => Driver::Memory,
+        (false, true, false, false) => Driver::Browser,
+        (false, false, true, false) => Driver::Mcp,
+        (false, false, false, true) => Driver::Caution,
+        (false, false, false, false) => bail!("当前支持留出记忆、浏览器、MCP 及意图与分寸世界"),
         _ => bail!("留出集目录须只包含一种受支持的世界定义"),
     };
     let problems = match driver {
@@ -133,6 +137,12 @@ pub(super) fn preflight(
             let world = McpWorld::load(&pack)
                 .map_err(|_| anyhow::anyhow!("留出 MCP 世界格式或工具定义无效"))?;
             world.heldout_problems(&pack, repo_worlds)
+        }
+        Driver::Caution => {
+            ensure!(CautionWorld::is_caution_world(&pack), "留出意图与分寸世界缺少 project 目录");
+            let world = CautionWorld::load(&pack)
+                .map_err(|_| anyhow::anyhow!("留出意图与分寸世界格式或检查无效"))?;
+            world.heldout_problems(repo_worlds)
         }
     };
     ensure!(
