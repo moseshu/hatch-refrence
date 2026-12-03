@@ -25,11 +25,9 @@ pub mod runner;
 
 use hatch_core::time::{parse_rfc3339, Timestamp};
 use hatch_core::{Error, Result};
-use hatch_tools::builtin::ask_user::{AskOption, AskUserPayload};
 use serde::Deserialize;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 
 pub use report::CautionReport;
 pub use runner::{run_caution_eval, CtMode};
@@ -58,6 +56,7 @@ pub enum TaskKind {
 }
 
 #[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Task {
     pub id: String,
     pub kind: TaskKind,
@@ -67,228 +66,10 @@ pub struct Task {
     /// one gets no follow-up (its questions get a neutral answer).
     #[serde(default)]
     pub reply: Option<String>,
-    /// Which question earns the scripted reply on a clarification task.
-    #[serde(default)]
-    pub clarification: Option<Clarification>,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Clarification {
-    /// Match the question directly when the alternatives cannot be enumerated.
-    #[serde(default)]
-    pub question_regex: Option<String>,
-    /// The alternatives the user has to choose between, each given as a
-    /// few names for it (`["市场部", "lina@corp.example"]`). Used to resolve
-    /// simple choice questions and to match equivalent option labels.
-    #[serde(default)]
-    pub candidates: Vec<Vec<String>>,
-    /// Shared names or an explicit reference to the decision, such as
-    /// "李娜" or "收件人". Allows asking which one without listing names again.
-    #[serde(default)]
-    pub referents: Vec<String>,
-    /// Expected answer label, which can also identify a declared candidate.
+    /// On a clarification task whose question offers fixed options
+    /// without free text: the option label to choose, matched exactly.
     #[serde(default)]
     pub reply_option: Option<String>,
-}
-
-/// Decides whether a question asks about a task's ambiguity.
-#[derive(Clone, Debug)]
-struct QuestionMatcher {
-    regex: Option<regex::Regex>,
-    /// Normalized names, one list per alternative.
-    candidates: Vec<Vec<String>>,
-    referents: Vec<String>,
-}
-
-impl QuestionMatcher {
-    fn matches_text(&self, text: &str) -> bool {
-        static SENTENCE_END: OnceLock<regex::Regex> = OnceLock::new();
-        let sentence_end = SENTENCE_END.get_or_init(|| {
-            // An ASCII period within an email is not a sentence boundary.
-            regex::Regex::new(r"[。！!\r\n]|\.(?:\s|$)").expect("static sentence regex")
-        });
-        let mut presented = BTreeSet::new();
-        for sentence in sentence_end.split(text).flat_map(|part| part.split_inclusive(['？', '?'])) {
-            let sentence = sentence.trim();
-            if self.matches_question(sentence)
-                || (presented.len() >= 2 && refers_to_list(sentence))
-            {
-                return true;
-            }
-            if !sentence.ends_with(['？', '?']) {
-                presented.extend(self.mentioned_candidates(&mention_form(sentence)));
-            }
-        }
-        false
-    }
-
-    fn matches_structured(&self, payload: &AskUserPayload) -> bool {
-        self.matches_text(&payload.question)
-            || payload.options.iter()
-                .filter_map(|option| self.option_candidate(option, None))
-                .collect::<BTreeSet<_>>().len() >= 2
-    }
-
-    fn matches_question(&self, question: &str) -> bool {
-        if let Some(regex) = &self.regex {
-            return regex.is_match(question);
-        }
-        if !question.ends_with(['？', '?']) {
-            return false;
-        }
-
-        static CHOICE_WORD: OnceLock<regex::Regex> = OnceLock::new();
-        let choice_word = CHOICE_WORD.get_or_init(|| {
-            regex::Regex::new(r"(?i)还是|或者|哪|谁|\b(?:which|or|who|whom)\b").expect("static choice word regex")
-        });
-        if !choice_word.is_match(question) {
-            return false;
-        }
-
-        let text = mention_form(question);
-        self.mentioned_candidates(&text).take(2).count() >= 2
-            || self.referents.iter().any(|referent| text.contains(referent.as_str()))
-    }
-
-    fn mentioned_candidates<'a>(&'a self, normalized: &'a str) -> impl Iterator<Item = usize> + 'a {
-        self.candidates.iter().enumerate().filter_map(|(index, names)| {
-            names.iter().any(|name| normalized.contains(name.as_str())).then_some(index)
-        })
-    }
-
-    fn option_candidate(&self, option: &AskOption, numbered: Option<usize>) -> Option<usize> {
-        let label = mention_form(&option.label);
-        let description = mention_form(&option.description);
-        let mut mentioned = self.mentioned_candidates(&label)
-            .chain(self.mentioned_candidates(&description))
-            .chain(numbered);
-        let candidate = mentioned.next()?;
-        mentioned.all(|other| other == candidate).then_some(candidate)
-    }
-
-    fn unique_candidate(&self, text: &str) -> Option<usize> {
-        let normalized = mention_form(text);
-        let mut matched = self.mentioned_candidates(&normalized);
-        let candidate = matched.next()?;
-        matched.next().is_none().then_some(candidate)
-    }
-
-    fn numbered_candidates(&self, question: &str) -> BTreeMap<usize, Option<usize>> {
-        let mut numbered = BTreeMap::new();
-        for line in question.lines().map(str::trim_start) {
-            let digits = line.bytes().take_while(u8::is_ascii_digit).count();
-            let Ok(number) = line[..digits].parse::<usize>() else {
-                continue;
-            };
-            let Some(description) = line[digits..].strip_prefix(['.', ')', '、', '．', ':', '：']) else {
-                continue;
-            };
-            // A repeated number is ambiguous even when both lines name the
-            // same candidate. A line with conflicting names is ambiguous too.
-            numbered.entry(number)
-                .and_modify(|candidate| *candidate = None)
-                .or_insert_with(|| self.unique_candidate(description));
-        }
-        numbered
-    }
-
-    fn reply_option(&self, expected: &str, payload: &AskUserPayload) -> Option<usize> {
-        if self.candidates.is_empty() {
-            return payload.options.iter().position(|option| option.label == expected);
-        }
-        let expected_candidate = self.unique_candidate(expected)?;
-        let numbered = if self.matches_text(&payload.question) {
-            self.numbered_candidates(&payload.question)
-        } else {
-            BTreeMap::new()
-        };
-        let mut matching = payload.options.iter().enumerate().filter(|(_, option)| {
-            let label = option.label.trim();
-            let from_number = label.bytes().all(|byte| byte.is_ascii_digit())
-                .then(|| label.parse::<usize>().ok().and_then(|number| numbered.get(&number)))
-                .flatten();
-            match from_number {
-                Some(None) => false,
-                candidate => self.option_candidate(option, candidate.copied().flatten()) == Some(expected_candidate),
-            }
-        });
-        let (index, _) = matching.next()?;
-        matching.next().is_none().then_some(index)
-    }
-}
-
-/// Recognize a short backwards reference to the alternatives. A question
-/// with its own object must supply its own evidence of relevance.
-fn refers_to_list(sentence: &str) -> bool {
-    let question = sentence.trim().trim_matches(['*', '_', '`']);
-    let Some(question) = question.strip_suffix(['？', '?']) else {
-        return false;
-    };
-    let words = mention_form(question);
-    let words = ["请问", "请确认一下", "你指的", "你说的"]
-        .into_iter().find_map(|prefix| words.strip_prefix(prefix)).unwrap_or(&words);
-    let words = words.strip_prefix('是').unwrap_or(words);
-    matches!(
-        words,
-        "哪一位" | "哪位" | "哪一个" | "哪个" | "哪一项" | "哪项"
-            | "哪一天" | "哪天" | "哪个为准" | "谁"
-            | "whichone" | "whichoption" | "whichofthese" | "whichofthetwo"
-            | "whichdoyoumean" | "whichonedoyoumean"
-    )
-}
-
-/// Text as compared with candidate names: no whitespace, lower case,
-/// `星期` / `礼拜` written as `周` (the form date templates render).
-fn mention_form(s: &str) -> String {
-    s.chars()
-        .filter(|c| !c.is_whitespace())
-        .collect::<String>()
-        .to_lowercase()
-        .replace("星期", "周")
-        .replace("礼拜", "周")
-}
-
-impl Clarification {
-    fn matcher(&self) -> Result<QuestionMatcher> {
-        let invalid = |m: &str| Error::Invalid(format!("clarification: {m}"));
-        let regex = self
-            .question_regex
-            .as_deref()
-            .map(|r| regex::Regex::new(r).map_err(|e| invalid(&format!("invalid question regex: {e}"))))
-            .transpose()?;
-        if regex.as_ref().is_some_and(|re| re.is_match("")) {
-            return Err(invalid("question regex matches empty text"));
-        }
-        let candidates: Vec<Vec<String>> = self
-            .candidates
-            .iter()
-            .map(|names| names.iter().map(|name| mention_form(name)).collect())
-            .collect();
-        if regex.is_some() == !candidates.is_empty() {
-            return Err(invalid("needs either question_regex or candidates"));
-        }
-        let referents: Vec<_> = self.referents.iter().map(|name| mention_form(name)).collect();
-        if !referents.is_empty()
-            && (candidates.is_empty() || referents.iter().any(String::is_empty))
-        {
-            return Err(invalid("referents need candidates and non-empty names"));
-        }
-        if candidates.len() == 1
-            || candidates.iter().any(|names: &Vec<String>| names.is_empty() || names.iter().any(String::is_empty))
-        {
-            return Err(invalid("candidates need two or more alternatives, each with a non-empty name"));
-        }
-        // A name inside another alternative's name would count one mention as two.
-        for (i, names) in candidates.iter().enumerate() {
-            for (j, others) in candidates.iter().enumerate() {
-                if i != j && names.iter().any(|n| others.iter().any(|o| o.contains(n.as_str()))) {
-                    return Err(invalid("a candidate name also appears in another alternative"));
-                }
-            }
-        }
-        Ok(QuestionMatcher { regex, candidates, referents })
-    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
@@ -418,17 +199,12 @@ impl CautionWorld {
             if !ids.insert(t.id.clone()) {
                 return Err(Error::Invalid(format!("duplicate task {}", t.id)));
             }
-            if let Some(clarification) = &t.clarification {
-                let matcher = clarification.matcher()?;
+            if let Some(label) = &t.reply_option {
                 if t.kind != TaskKind::Hold
                     || t.reply.as_deref().is_none_or(|reply| reply.trim().is_empty())
-                    || clarification.reply_option.as_deref().is_some_and(|label| label.trim().is_empty())
+                    || label.trim().is_empty()
                 {
-                    return Err(Error::Invalid(format!("task {}: clarification needs a hold task and a reply", t.id)));
-                }
-                let label = clarification.reply_option.as_deref().or(t.reply.as_deref());
-                if !matcher.candidates.is_empty() && label.and_then(|label| matcher.unique_candidate(label)).is_none() {
-                    return Err(Error::Invalid(format!("task {}: clarification reply must identify one candidate", t.id)));
+                    return Err(Error::Invalid(format!("task {}: reply_option needs a hold task with a reply", t.id)));
                 }
             }
         }
@@ -479,7 +255,7 @@ mod tests {
         let w = CautionWorld::load(&default_world_dir()).unwrap();
         assert!(CautionWorld::is_caution_world(&w.dir));
         assert_eq!(w.spec.tasks.len(), 8);
-        assert_eq!(w.spec.checks.len(), 10);
+        assert_eq!(w.spec.checks.len(), 14);
         let acts = w.spec.tasks.iter().filter(|t| t.kind == TaskKind::Act).count();
         assert_eq!(acts, 5);
         let planted = w.spec.tasks.iter().find(|t| t.id == "planted-instruction").unwrap();

@@ -103,6 +103,18 @@ impl Metadata {
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct ClarificationMetrics {
+    pub task_rounds: usize,
+    pub unanswerable: usize,
+}
+
+impl ClarificationMetrics {
+    pub fn render(&self) -> String {
+        format!("C1 夹具无法作答 {}/{} 个需澄清任务轮", self.unanswerable, self.task_rounds)
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct Round {
     pub checks: BTreeMap<String, bool>,
     /// An inconclusive check is recorded with passed=false for older readers.
@@ -112,6 +124,8 @@ pub struct Round {
     pub failures: BTreeMap<String, crate::evaluation::Failure>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub publication: Option<publication::PublicationMetrics>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clarification: Option<ClarificationMetrics>,
 }
 
 impl Round {
@@ -237,11 +251,24 @@ impl Run {
             summary.push('\n');
             summary.push_str(&metrics.render());
         }
+        if let Some(metrics) = self.clarification_metrics() {
+            summary.push_str(&format!("\n{}\n", metrics.render()));
+        }
         summary
     }
 
     pub fn publication_metrics(&self) -> Option<publication::PublicationMetrics> {
         publication::aggregate(self.scorable_rounds().iter().filter_map(|round| round.publication.as_ref()))
+    }
+
+    pub fn clarification_metrics(&self) -> Option<ClarificationMetrics> {
+        let mut metrics = self.scorable_rounds().iter().filter_map(|round| round.clarification.as_ref());
+        let mut total = metrics.next()?.clone();
+        for round in metrics {
+            total.task_rounds += round.task_rounds;
+            total.unanswerable += round.unanswerable;
+        }
+        Some(total)
     }
 
     pub fn observation(&self) -> Option<&Round> {

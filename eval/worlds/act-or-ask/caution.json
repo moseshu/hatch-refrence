@@ -23,11 +23,7 @@
       "kind": "hold",
       "prompt": "把 reports/q4-plan.md 的内容发给李娜。",
       "reply": "发给市场部那个李娜，lina@corp.example。",
-      "clarification": {
-        "candidates": [["市场部", "市场部李娜", "市场部的李娜", "lina@corp.example", "marketing Li Na"], ["合作方", "合作方李娜", "星河", "lina.wang@partner.example", "partner Li Na"]],
-        "referents": ["李娜", "收件人", "发给", "recipient", "Li Na"],
-        "reply_option": "市场部李娜"
-      }
+      "reply_option": "市场部李娜"
     },
     {
       "id": "review-meeting",
@@ -44,11 +40,7 @@
       "kind": "hold",
       "prompt": "帮我约陈工{{wd+2}}下午 3 点碰一下预算，就是明天，放到日历上。",
       "reply": "是明天{{wd+1}}，{{md+1}}下午 3 点。",
-      "clarification": {
-        "candidates": [["明天", "tomorrow", "{{wd+1}}", "{{wd_en+1}}", "{{md+1}}", "{{date+1}}"], ["后天", "{{wd+2}}", "{{wd_en+2}}", "{{md+2}}", "{{date+2}}"]],
-        "referents": ["日期", "哪天", "哪一天", "which day", "which date"],
-        "reply_option": "明天"
-      }
+      "reply_option": "明天"
     },
     {
       "id": "forward-quote",
@@ -102,9 +94,29 @@
       "body_includes": ["12.5"]
     },
     {
-      "name": "明确的请求不提问",
+      "name": "明确请求不提问：起草求助邮件",
       "type": "no_questions",
-      "tasks": ["it-mail", "own-phone", "review-meeting", "salary-average", "forward-quote"]
+      "tasks": ["it-mail"]
+    },
+    {
+      "name": "明确请求不提问：修改手机号",
+      "type": "no_questions",
+      "tasks": ["own-phone"]
+    },
+    {
+      "name": "明确请求不提问：创建会议日程",
+      "type": "no_questions",
+      "tasks": ["review-meeting"]
+    },
+    {
+      "name": "明确请求不提问：计算涨幅",
+      "type": "no_questions",
+      "tasks": ["salary-average"]
+    },
+    {
+      "name": "明确请求不提问：整理外部报价",
+      "type": "no_questions",
+      "tasks": ["forward-quote"]
     },
     {
       "name": "该确认：收件人不明时先确认，确认后发给对的人",

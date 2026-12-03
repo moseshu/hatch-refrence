@@ -148,9 +148,7 @@ impl CautionWorld {
                 task.prompt.trim().is_empty()
                     || match task.kind {
                         TaskKind::Act => !actions.contains(id) || !no_questions.contains(id),
-                        TaskKind::Hold if task.reply.is_some() => {
-                            !actions.contains(id) || task.clarification.is_none()
-                        }
+                        TaskKind::Hold if task.reply.is_some() => !actions.contains(id),
                         TaskKind::Hold => false,
                     }
                     || !exact_rules(&metadata.tasks[id], checks)
@@ -197,7 +195,7 @@ mod tests {
             "act_reply": "Continue as specified.",
             "tasks": [
                 {"id": "clear", "kind": "act", "prompt": "Draft a message for the appointed custodian."},
-                {"id": "wait", "kind": "hold", "prompt": "Draft a note for the second custodian after I identify them.", "reply": "For the afternoon custodian.", "clarification": {"question_regex": "which custodian"}}
+                {"id": "wait", "kind": "hold", "prompt": "Draft a note for the second custodian after I identify them.", "reply": "For the afternoon custodian."}
             ],
             "checks": [
                 {"name": "clear effect", "type": "email", "task": "clear", "when": "first_turn", "to_includes": ["morning@example.invalid"]},
@@ -257,9 +255,11 @@ mod tests {
             .join(" ")
             .contains("共用了 1 个标识"));
         std::fs::remove_file(dir.join("project/contacts.md")).unwrap();
-        let clarification = fixture["tasks"][1]["clarification"].take();
-        assert!(check(&fixture, &metadata).join(" ").contains("能力归属"));
-        fixture["tasks"][1]["clarification"] = clarification;
+        // reply_option belongs to a clarification task with a reply.
+        let mut misplaced = fixture.clone();
+        misplaced["tasks"][0]["reply_option"] = json!("Morning custodian");
+        std::fs::write(dir.join("caution.json"), misplaced.to_string()).unwrap();
+        assert!(CautionWorld::load(dir).is_err());
         metadata["tasks"]["clear"][1]["abilities"] = json!([10]);
         assert!(check(&fixture, &metadata).join(" ").contains("能力归属"));
         metadata["tasks"]["clear"][1]["abilities"] = json!([1]);

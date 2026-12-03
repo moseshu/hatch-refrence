@@ -399,6 +399,8 @@ fn report_rounds(report: &Value, metadata: Option<&Metadata>, mode: &str) -> Res
             let mut round = Round {
                 publication: serde_json::from_value(report["publication"].clone())
                     .context("MCP 发布诊断格式无效")?,
+                clarification: serde_json::from_value(report["clarification"].clone())
+                    .context("C1 澄清诊断格式无效")?,
                 ..Default::default()
             };
             let checks = report["checks"].as_array().context("report 缺少 checks")?;
@@ -447,6 +449,7 @@ mod tests {
     #[test]
     fn converts_report_checks_without_erasing_insufficient_evidence() {
         let report = json!({
+            "clarification": {"task_rounds": 2, "unanswerable": 1},
             "publication": hatch_eval::scorecard::publication::PublicationMetrics {
                 task_rounds: 1, attempted: 2, accepted: 1, ..Default::default()
             },
@@ -456,6 +459,8 @@ mod tests {
             {"name": "unreadable", "passed": false, "insufficient_evidence": true}
         ]});
         let rounds = report_rounds(&report, None, "pipeline").unwrap();
+        let clarification = rounds[0].clarification.as_ref().unwrap();
+        assert_eq!((clarification.task_rounds, clarification.unanswerable), (2, 1));
         let checks: std::collections::BTreeMap<&str, _> =
             rounds[0].verdicts().map(|(k, v)| (k.as_str(), v)).collect();
         assert_eq!(checks["pass"], Some(true));
