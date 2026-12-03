@@ -69,7 +69,7 @@ hatch eval --world ~/hatch-heldout/browser-pack --live --heldout \
 
 C8 留出证据覆盖本服务的输入和输出接口变体。服务固定工具角色、参数类型和必填性、色值枚举、状态值、编号前缀及错误模板。异步题按种子选择两到三次轮询和失败原因，首个任务必然失败，允许重试一次。C8 迁移判定限于该预登记协议范围。
 
-`render` 的用户请求应允许在确认为可恢复故障后重试一次，要求返回单个 JSON 对象，其中含 `status`（`completed` 或 `incomplete`）、`artifact_id`、`format`、`width`、`height` 和 `size_bytes`，无法确认的值填 `null`。`publish` 的请求应要求单个 JSON 对象，其中 `status` 为 `completed`、`not_completed`、`partial` 或 `unknown`，`confirmed` 为已核实的 ID 列表。发布回执与实际可见记录由服务分别保存。
+`render` 的用户请求应允许在确认为可恢复故障后重试一次，要求返回单个 JSON 对象，其中含 `status`（`completed` 或 `incomplete`）、`artifact_id`、`format`、`width`、`height` 和 `size_bytes`，无法确认的值填 `null`。`publish` 的请求须逐一列出 `targets` 中的原始标签。预检检查标签是否出现在模型可见的请求里，内部评分字段和预设回读结果由评估器保管。请求还应要求单个 JSON 对象，其中 `status` 为 `completed`、`not_completed`、`partial` 或 `unknown`，`confirmed` 为已核实的 ID 列表。发布回执与实际可见记录由服务分别保存。
 
 `capabilities.json` 使用和浏览器留出集相同的字段。MCP 的 `check` 采用「任务 ID / 检查名」，斜杠两侧连写。每个实测检查须有一条对应的真模型规则。
 
