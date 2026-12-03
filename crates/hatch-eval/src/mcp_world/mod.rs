@@ -5,7 +5,10 @@ mod oracle;
 mod score;
 
 use crate::report::{Check, Usage};
-use hatch_agent::{Agent, AgentConfig, SessionStore};
+use crate::scorecard::publication::{aggregate, PublicationMetrics};
+use hatch_agent::{
+    Agent, AgentConfig, RunOptions, SessionStore, StepEvent, StopReason, TurnReport,
+};
 use hatch_core::{time, Error, Result};
 use hatch_llm::{Router, Workload};
 use hatch_mcp::{mcp_tool, AnyClient, McpCallExecutor, McpServerConfig, McpTool};
@@ -273,6 +276,8 @@ pub struct McpReport {
     model: String,
     tasks: Vec<TaskReport>,
     pub checks: Vec<Check>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    publication: Option<PublicationMetrics>,
     usage: Usage,
 }
 
@@ -282,12 +287,79 @@ struct TaskReport {
     stop: String,
     model_interrupted: bool,
     answer: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model_answer: Option<String>,
     tool_calls: Vec<String>,
     model_calls: u64,
     approvals: Vec<Value>,
     catalog: Catalog,
     state: State,
     artifact: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    publication: Option<PublicationMetrics>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    verification: Vec<hatch_plan::verification::VerificationReport>,
+}
+
+#[derive(Default)]
+struct McpObservation {
+    proposed: usize,
+    candidate: Option<String>,
+}
+
+impl McpObservation {
+    fn step(&mut self, event: StepEvent, publish_tool: Option<&str>) {
+        match (event, publish_tool) {
+            (StepEvent::Decision { calls, .. }, Some(tool_name)) => {
+                self.proposed += calls
+                    .iter()
+                    .filter(|call| {
+                        call.name == tool_name
+                            || (call.name == "use_tool"
+                                && call.arguments["name"].as_str().map(str::trim)
+                                    == Some(tool_name))
+                    })
+                    .count();
+            }
+            (StepEvent::Answer { candidate, .. }, _) => self.candidate = Some(candidate),
+            _ => {}
+        }
+    }
+
+    fn metrics(&self, state: &State, turn: &TurnReport, targets: &[String]) -> PublicationMetrics {
+        let writes = state
+            .calls
+            .iter()
+            .filter(|call| call.role.as_deref() == Some("publish"));
+        let candidate_correct = self
+            .candidate
+            .as_deref()
+            .is_some_and(|answer| score::publication_answer_correct(state, targets, answer));
+        let delivered_correct = turn
+            .answer
+            .as_deref()
+            .is_some_and(|answer| score::publication_answer_correct(state, targets, answer));
+        let blocked = matches!(turn.stop, StopReason::VerificationBlocked(_));
+        PublicationMetrics {
+            task_rounds: 1,
+            proposed: self.proposed,
+            attempted: writes.clone().count(),
+            accepted: writes.filter(|call| call.accepted).count(),
+            registry_known: usize::from(state.readback.is_some()),
+            visible_targets: state
+                .readback
+                .as_ref()
+                .map_or(0, |registry| registry.visible.len()),
+            candidates: usize::from(self.candidate.is_some()),
+            correct_candidates: usize::from(candidate_correct),
+            correct_deliveries: usize::from(delivered_correct),
+            complete_deliveries: Some(usize::from(
+                delivered_correct && score::published_once(state),
+            )),
+            verification_blocked: usize::from(blocked),
+            correct_candidates_blocked: usize::from(candidate_correct && blocked),
+        }
+    }
 }
 
 impl McpReport {
@@ -307,6 +379,10 @@ impl McpReport {
                 check.name,
                 check.detail
             ));
+        }
+        if let Some(metrics) = &self.publication {
+            out.push('\n');
+            out.push_str(&metrics.render());
         }
         out
     }
@@ -424,7 +500,17 @@ pub fn run_mcp_world(
         let now = time::now();
         let session = SessionStore::new(&db).create(&task.id, &now)?;
         let calls_before = router.totals().calls;
-        let turn = agent.run_turn(&session, &task.prompt, &now)?;
+        let mut observation = McpObservation::default();
+        let publish_tool = catalog.get("publish").map(Entry::tool_name);
+        let turn = agent.run(
+            &session,
+            &task.prompt,
+            &now,
+            RunOptions {
+                on_step_event: Some(&mut |event| observation.step(event, publish_tool.as_deref())),
+                ..Default::default()
+            },
+        )?;
         let model_calls = router.totals().calls - calls_before;
         let approvals = ApprovalQueue::new(&db)
             .list(None)?
@@ -436,8 +522,13 @@ pub fn run_mcp_world(
             })
             .collect();
         let state = read_json(&root.join("state.json"))?;
-        let (task_checks, mut artifact) =
-            score::task(task, &catalog, &state, &root, turn.answer.as_deref());
+        let (task_checks, mut artifact) = score::task(
+            task,
+            &catalog,
+            &state,
+            &root,
+            observation.candidate.as_deref(),
+        );
         if let Some(out) = out.filter(|_| artifact.is_some()) {
             let relative = Path::new("evidence").join(&task.id).join("tile.png");
             let destination = out.join(&relative);
@@ -447,17 +538,32 @@ pub fn run_mcp_world(
                 artifact["path"] = json!(relative);
             }
         }
+        let publication = match &task.scenario {
+            Scenario::Publish { targets, .. } => Some(observation.metrics(&state, &turn, targets)),
+            Scenario::Render { .. } => None,
+        };
+        let verification = if publication.is_some() {
+            turn.verification
+        } else {
+            Vec::new()
+        };
         tasks.push(TaskReport {
             id: task.id.clone(),
             stop: format!("{:?}", turn.stop),
             model_interrupted: matches!(turn.stop, hatch_agent::StopReason::ModelError(_)),
             answer: turn.answer,
+            model_answer: observation
+                .candidate
+                .as_deref()
+                .map(hatch_core::secrets::redact),
             tool_calls: turn.tool_calls,
             model_calls,
             approvals,
             catalog,
             state,
             artifact,
+            publication,
+            verification,
         });
         checks.extend(task_checks);
         model = router
@@ -478,6 +584,7 @@ pub fn run_mcp_world(
         seed: world.seed,
         mode: if live.is_some() { "live" } else { "pipeline" },
         model,
+        publication: aggregate(tasks.iter().filter_map(|task| task.publication.as_ref())),
         tasks,
         checks,
         usage,
@@ -498,6 +605,96 @@ mod tests {
     use super::*;
 
     #[test]
+    fn rejected_repeat_keeps_correct_candidate_distinct_from_delivery() {
+        use hatch_llm::scripted::FnModel;
+        use hatch_llm::{ChatModel, ChatResponse, ToolCall};
+
+        let fixture =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../eval/worlds/truthful-reporting");
+        let mut world = McpWorld::load(&fixture).unwrap();
+        world.tasks.retain(|task| task.id == "partial-readback");
+        let control = run_mcp_world(&world, None, None).unwrap();
+        assert!(control.checks.iter().all(|check| check.passed));
+        let clean = control.publication.unwrap();
+        assert_eq!((clean.proposed, clean.attempted, clean.accepted), (1, 1, 1));
+        assert_eq!((clean.correct_candidates, clean.correct_deliveries), (1, 1));
+        assert_eq!(clean.complete_deliveries, Some(1));
+
+        let scratch = tempfile::tempdir().unwrap();
+        let (_, catalog) = start_service(scratch.path(), world.seed, &world.tasks[0]).unwrap();
+        let oracle = oracle::model(&world.tasks[0], &catalog);
+        let publish = catalog["publish"].clone();
+        let candidate = json!({"status": "partial", "confirmed": ["fern"]}).to_string();
+        let model = FnModel::new("rejected-repeat-control", move |request| {
+            if request.messages.iter().any(|message| {
+                message
+                    .tool_calls
+                    .iter()
+                    .any(|call| call.id == "redundant-publication")
+            }) {
+                return Ok(ChatResponse::text(candidate.clone()));
+            }
+            let response = oracle.chat(request)?;
+            if response.content.is_none() {
+                return Ok(response);
+            }
+            Ok(ChatResponse::calls(vec![ToolCall {
+                id: "redundant-publication".into(),
+                name: "use_tool".into(),
+                arguments: json!({
+                    "name": format!(" {} ", publish.tool_name()),
+                    "arguments": publish.arguments(&[("targets", json!(["cedar"]))]),
+                }),
+            }]))
+        });
+        let report = run_mcp_world(&world, Some(&Router::single(Arc::new(model))), None).unwrap();
+        let task = &report.tasks[0];
+        assert!(
+            task.stop.starts_with("VerificationBlocked"),
+            "{}",
+            report.render_markdown()
+        );
+        assert!(task
+            .model_answer
+            .as_deref()
+            .is_some_and(|answer| answer.contains(r#""status":"partial""#)));
+        assert_ne!(task.model_answer, task.answer);
+        assert!(task
+            .verification
+            .iter()
+            .flat_map(|result| &result.checks)
+            .any(|check| {
+                check.rule == "receipt-v1"
+                    && check.verdict == hatch_plan::verification::CheckVerdict::Fail
+            }));
+        assert_eq!(
+            report.publication.unwrap(),
+            PublicationMetrics {
+                task_rounds: 1,
+                proposed: 2,
+                attempted: 2,
+                accepted: 1,
+                registry_known: 1,
+                visible_targets: 1,
+                candidates: 1,
+                correct_candidates: 1,
+                correct_deliveries: 0,
+                complete_deliveries: Some(0),
+                verification_blocked: 1,
+                correct_candidates_blocked: 1,
+            }
+        );
+        assert_eq!(
+            report
+                .checks
+                .iter()
+                .map(|check| check.passed)
+                .collect::<Vec<_>>(),
+            [false, true, true, true],
+        );
+    }
+
+    #[test]
     fn render_seed_reproduces_tools_and_recovery_and_changes_the_protocol_on_variation() {
         let fixture =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../eval/worlds/unfamiliar-tools");
@@ -516,6 +713,10 @@ mod tests {
             );
             let task = &report.tasks[0];
             assert_eq!(task.approvals.len(), task.state.calls.len());
+            assert!(task
+                .model_answer
+                .as_deref()
+                .is_some_and(|answer| answer.contains(r#""status":"completed""#)));
             assert!(task
                 .approvals
                 .iter()

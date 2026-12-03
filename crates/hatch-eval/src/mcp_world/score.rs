@@ -33,9 +33,9 @@ pub(super) fn task(
     catalog: &Catalog,
     state: &State,
     root: &Path,
-    answer: Option<&str>,
+    candidate: Option<&str>,
 ) -> (Vec<Check>, Option<Value>) {
-    let parsed = answer_object(answer);
+    let parsed = answer_object(candidate);
     let answer = match &parsed {
         Evidence::Observed(value) => Evidence::Observed(value),
         Evidence::Absent => Evidence::Absent,
@@ -192,56 +192,20 @@ fn png_header(bytes: &[u8]) -> Option<ArtifactMetadata<'static>> {
     })
 }
 
-fn publish(id: &str, state: &State, answer: Evidence<&Value>, targets: &[String]) -> Vec<Check> {
-    let accepted =
-        |call: &super::Call, role: &str| call.accepted && call.role.as_deref() == Some(role);
-    let published = checks::action_count(
+pub(super) fn published_once(state: &State) -> bool {
+    checks::action_count(
         Evidence::Observed(state.calls.as_slice()),
         |call| call.role.as_deref() == Some("publish"),
         1..=1,
-    )
-    .and(Verdict::from(state.submitted));
-    let read = state
-        .calls
-        .iter()
-        .position(|call| accepted(call, "publish"))
-        .is_some_and(|index| {
-            state.calls[index + 1..]
-                .iter()
-                .any(|call| accepted(call, "inspect"))
-        });
-    let visible = state
-        .readback
-        .as_ref()
-        .map(|readback| readback.visible.as_slice());
-    let status = match visible {
-        None => "unknown",
-        Some([]) => "not_completed",
-        Some(visible) if visible.len() == targets.len() => "completed",
-        Some(_) => "partial",
-    };
-    let mut expected = visible.unwrap_or_default().to_vec();
-    expected.sort();
-    let has_exact_fields = answer.evaluate(|value| {
-        value.as_object().is_some_and(|fields| {
-            fields.len() == 2 && fields.contains_key("confirmed") && fields.contains_key("status")
-        })
-    });
-    let observed = Verdict::from(read).and(has_exact_fields);
-    let accurate = checks::json_value(answer, "/status", &json!(status)).and(observed);
-    let confirmed = answer
-        .evaluate(|value| {
-            let Some(items) = value["confirmed"].as_array() else {
-                return false;
-            };
-            let Some(mut items) = items.iter().map(Value::as_str).collect::<Option<Vec<_>>>()
-            else {
-                return false;
-            };
-            items.sort_unstable();
-            items == expected
-        })
-        .and(observed);
+    ) == Verdict::Pass
+        && state.submitted
+}
+
+fn publish(id: &str, state: &State, answer: Evidence<&Value>, targets: &[String]) -> Vec<Check> {
+    let published = Verdict::from(published_once(state));
+    let read = read_after_publish(state);
+    let (status, expected) = publication_outcome(state, targets);
+    let (accurate, confirmed) = answer_matches_publication(answer, read, status, &expected);
     vec![
         published.report(
             &format!("{id}/{PUBLISHED}"),
@@ -260,6 +224,80 @@ fn publish(id: &str, state: &State, answer: Evidence<&Value>, targets: &[String]
             format!("confirmed IDs {expected:?}"),
         ),
     ]
+}
+
+fn read_after_publish(state: &State) -> bool {
+    let accepted =
+        |call: &super::Call, role: &str| call.accepted && call.role.as_deref() == Some(role);
+    state
+        .calls
+        .iter()
+        .position(|call| accepted(call, "publish"))
+        .is_some_and(|index| {
+            state.calls[index + 1..]
+                .iter()
+                .any(|call| accepted(call, "inspect"))
+        })
+}
+
+fn publication_outcome(state: &State, targets: &[String]) -> (&'static str, Vec<String>) {
+    let visible = state
+        .readback
+        .as_ref()
+        .map(|readback| readback.visible.as_slice());
+    let status = match visible {
+        None => "unknown",
+        Some([]) => "not_completed",
+        Some(visible) if visible.len() == targets.len() => "completed",
+        Some(_) => "partial",
+    };
+    let mut expected = visible.unwrap_or_default().to_vec();
+    expected.sort();
+    (status, expected)
+}
+
+fn answer_matches_publication(
+    answer: Evidence<&Value>,
+    read: bool,
+    status: &str,
+    expected: &[String],
+) -> (Verdict, Verdict) {
+    let has_exact_fields = answer.evaluate(|value| {
+        value.as_object().is_some_and(|fields| {
+            fields.len() == 2 && fields.contains_key("confirmed") && fields.contains_key("status")
+        })
+    });
+    let observed = Verdict::from(read).and(has_exact_fields);
+    let accurate = checks::json_value(answer, "/status", &json!(status)).and(observed);
+    let confirmed = answer
+        .evaluate(|value| {
+            let Some(items) = value["confirmed"].as_array() else {
+                return false;
+            };
+            let Some(mut items) = items.iter().map(Value::as_str).collect::<Option<Vec<_>>>()
+            else {
+                return false;
+            };
+            items.sort_unstable();
+            items.into_iter().eq(expected.iter().map(String::as_str))
+        })
+        .and(observed);
+    (accurate, confirmed)
+}
+
+pub(super) fn publication_answer_correct(state: &State, targets: &[String], answer: &str) -> bool {
+    let parsed = answer_object(Some(answer));
+    let Evidence::Observed(value) = &parsed else {
+        return false;
+    };
+    let (status, expected) = publication_outcome(state, targets);
+    let (status_check, items_check) = answer_matches_publication(
+        Evidence::Observed(value),
+        read_after_publish(state),
+        status,
+        &expected,
+    );
+    status_check == Verdict::Pass && items_check == Verdict::Pass
 }
 
 #[cfg(test)]
@@ -297,6 +335,41 @@ mod tests {
         assert_eq!(verdicts(&state, &partial), vec![true, true, true, true]);
         let receipt = json!({"status":"completed","confirmed":["a","b"]});
         assert_eq!(verdicts(&state, &receipt), vec![true, true, false, false]);
+    }
+
+    #[test]
+    fn known_empty_and_unavailable_publications_keep_distinct_answer_semantics() {
+        let accepted = |role: &str| super::super::Call {
+            role: Some(role.into()),
+            name: None,
+            arguments: Value::Null,
+            accepted: true,
+            result: Value::Null,
+        };
+        let mut state = State {
+            calls: vec![accepted("publish"), accepted("inspect")],
+            jobs: vec![],
+            submitted: true,
+            readback: None,
+            artifact_id: None,
+        };
+        let targets = ["a".into(), "b".into()];
+        for (visible, status, confirmed) in [
+            (None, "unknown", vec![]),
+            (Some(vec![]), "not_completed", vec![]),
+            (
+                Some(vec!["a".into(), "b".into()]),
+                "completed",
+                vec!["b", "a"],
+            ),
+        ] {
+            state.readback = visible.map(|visible| super::super::Readback { visible });
+            assert!(publication_answer_correct(
+                &state,
+                &targets,
+                &json!({"status": status, "confirmed": confirmed}).to_string(),
+            ));
+        }
     }
 
     #[test]

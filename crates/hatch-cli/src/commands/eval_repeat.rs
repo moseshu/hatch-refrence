@@ -87,6 +87,12 @@ pub(super) fn run(
         count - not_passed,
     );
     if !parent.heldout {
+        if let Some(metrics) = hatch_eval::scorecard::publication::aggregate(
+            observations.iter().flatten().filter_map(|round| round.publication.as_ref()),
+        ) {
+            markdown.push('\n');
+            markdown.push_str(&metrics.render());
+        }
         markdown.push_str("\n| 检查 | 通过 | 失败 | 证据不足 | 缺失 | 通过率范围 |\n|---|---:|---:|---:|---:|---:|\n");
         for (name, stat) in &checks {
             let range = match stat.pass_range {
