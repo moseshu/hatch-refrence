@@ -1,7 +1,8 @@
-use super::{start_service, McpWorld, Scenario};
+use super::{read_json, start_service, McpWorld, Scenario, SPEC_FILE};
 use crate::heldout::{matches_targets, normalize_request, shares_domain, source_problems};
 use crate::scorecard::Metadata;
 use hatch_core::Result;
+use serde_json::Value;
 use std::collections::BTreeSet;
 use std::path::Path;
 
@@ -10,6 +11,17 @@ impl McpWorld {
         let mut problems = source_problems(pack, repo_worlds, None);
         if !problems.is_empty() {
             return problems;
+        }
+        let Ok(spec) = read_json::<Value>(&pack.join(SPEC_FILE)) else {
+            return vec!["无法读取留出 MCP 世界定义".into()];
+        };
+        // Check the raw input because the runtime ignores this field.
+        if spec["tasks"].as_array().is_some_and(|tasks| {
+            tasks
+                .iter()
+                .any(|task| task.get("allow_format_correction").is_some())
+        }) {
+            return vec!["留出 MCP 世界含有不支持的纠错配置".into()];
         }
         let Ok(Some(metadata)) = Metadata::load(pack) else {
             return vec!["留出 MCP 世界缺少有效的 capabilities.json".into()];
@@ -197,7 +209,7 @@ impl PublicToolSurface {
 mod tests {
     use super::*;
     use crate::mcp_world::run_mcp_world;
-    use serde_json::{json, Value};
+    use serde_json::json;
 
     #[test]
     fn target_labels_must_be_visible_as_complete_values() {
@@ -268,6 +280,12 @@ mod tests {
         assert!(rejected.contains("复用了开发集参数名"));
         assert!(rejected.contains("复用了开发集工具或参数说明"));
         assert!(!rejected.contains(copied_key));
+        let mut unsupported = spec.clone();
+        unsupported["tasks"][0]["allow_format_correction"] = json!(true);
+        assert_eq!(
+            problems(&save(&unsupported, &metadata)),
+            "留出 MCP 世界含有不支持的纠错配置"
+        );
         let world = save(&spec, &metadata);
         assert_eq!(problems(&world), "");
         let (mut client, catalog) =
