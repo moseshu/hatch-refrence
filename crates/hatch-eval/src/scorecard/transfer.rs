@@ -1,6 +1,6 @@
 //! Compares independent task sets with one frozen evaluation configuration.
 
-use super::{require_top_level, Metadata, Run, RUN_SCHEMA_VERSION};
+use super::{applies, require_top_level, ClarificationMetrics, Metadata, Run, RUN_SCHEMA_VERSION};
 use crate::evaluation::{pair_round, PairCounts, PairOutcome};
 use hatch_core::{ids, Error, Result};
 use serde::{Deserialize, Serialize};
@@ -15,6 +15,8 @@ pub const INTERRUPTION_POLICY: &str = "void-model-interrupted-round";
 pub struct Criteria {
     min_rounds_per_task: usize,
     abilities: BTreeMap<u8, Threshold>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_c1_unanswerable_pct: Option<u8>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -30,6 +32,7 @@ impl Criteria {
     fn validate(&self) -> Result<()> {
         if self.min_rounds_per_task == 0
             || self.abilities.is_empty()
+            || self.max_c1_unanswerable_pct.is_some_and(|percent| percent > 100)
             || self.abilities.iter().any(|(id, threshold)| {
                 !(1..=14).contains(id)
                     || threshold.development_tasks == 0
@@ -58,6 +61,8 @@ fn configuration(run: &Run) -> Value {
 struct Batch<'a> {
     tasks: BTreeMap<u8, BTreeMap<(&'a str, &'a str), PairCounts>>,
     publication: Option<super::publication::PublicationMetrics>,
+    clarification: Option<ClarificationMetrics>,
+    clarification_missing: bool,
     rounds: usize,
     voided: usize,
     calls: u64,
@@ -75,6 +80,16 @@ impl<'a> Batch<'a> {
             self.publication
                 .get_or_insert_with(Default::default)
                 .add(&metrics);
+        }
+        if metadata.tasks.values().flatten().any(|rule| applies(rule, &run.mode) && rule.abilities.contains(&1)) {
+            self.clarification_missing |= scorable.iter().any(|round| {
+                round.clarification.as_ref().is_none_or(|metrics| metrics.unanswerable > metrics.task_rounds)
+            });
+            if let Some(metrics) = run.clarification_metrics() {
+                let total = self.clarification.get_or_insert_with(Default::default);
+                total.task_rounds += metrics.task_rounds;
+                total.unanswerable += metrics.unanswerable;
+            }
         }
         self.calls += run.provider_usage.calls;
         self.tokens += run.provider_usage.prompt_tokens + run.provider_usage.completion_tokens;
@@ -121,6 +136,22 @@ impl<'a> Batch<'a> {
             }
         }
         counts
+    }
+
+    fn clarification_status(&self, maximum: Option<u8>) -> (&'static str, bool) {
+        let Some(maximum) = maximum else {
+            return ("未登记上限", false);
+        };
+        let Some(metrics) = self.clarification.as_ref().filter(|metrics| {
+            !self.clarification_missing && metrics.task_rounds > 0
+        }) else {
+            return ("证据不足", false);
+        };
+        if metrics.unanswerable as u128 * 100 > metrics.task_rounds as u128 * u128::from(maximum) {
+            ("超过上限", false)
+        } else {
+            ("符合上限", true)
+        }
     }
 }
 
@@ -224,6 +255,7 @@ pub fn render<'a>(
         "# 迁移对比\n\n评估配置 {config_id} · 判定规则 {criteria_id} · 每题至少 {} 个可判定轮次\n\n",
         criteria.min_rounds_per_task,
     );
+    let mut clarification_ok = true;
     for (label, batch) in [("开发集", &development), ("留出集", &heldout)] {
         writeln!(output, "{label} · 计分轮 {} · 作废轮 {} · 模型请求 {} · token {} · 工具步骤 {} · 搜索 {} · 提问 {}",
             batch.rounds, batch.voided, batch.calls, batch.tokens, batch.activity.tool_steps,
@@ -233,12 +265,25 @@ pub fn render<'a>(
             output.push_str(&metrics.render());
             output.push('\n');
         }
+        if criteria.abilities.contains_key(&1) {
+            let (status, within_limit) = batch.clarification_status(criteria.max_c1_unanswerable_pct);
+            clarification_ok &= within_limit;
+            let counts = batch.clarification.as_ref().map_or_else(
+                || "C1 夹具无法作答轮数未知".into(),
+                ClarificationMetrics::render,
+            );
+            let maximum = criteria.max_c1_unanswerable_pct
+                .map_or_else(String::new, |percent| format!(" · 上限 {percent}%"));
+            writeln!(output, "{label} · {counts}{maximum} · {status}").unwrap();
+        }
     }
     output.push_str("\n| 能力 | 开发集通过/可判定 | 留出集通过/可判定 | 开发集门槛 | 留出集门槛 | 判定 |\n|---|---|---|---|---|---|\n");
     for (&id, threshold) in &criteria.abilities {
         let dev = development.counts(id, criteria.min_rounds_per_task);
         let test = heldout.counts(id, criteria.min_rounds_per_task);
-        let verdict = if dev.eligible < threshold.development_tasks {
+        let verdict = if id == 1 && !clarification_ok {
+            "迁移待验证"
+        } else if dev.eligible < threshold.development_tasks {
             "开发集证据不足"
         } else if !dev.meets_rate(threshold.development_pass_pct) {
             "开发集未达标"
@@ -386,6 +431,36 @@ mod tests {
         assert!(render(&dev, &[test], &criteria()).is_err());
         let test = private();
         assert!(render(&dev, &[test.clone(), test], &criteria()).is_err());
+    }
+
+    #[test]
+    fn c1_migration_requires_measured_clarification_within_the_preregistered_limit() {
+        let c1_run = |id, heldout| {
+            let mut run = fixture(id, heldout, Some(true));
+            run.metadata.as_mut().unwrap().tasks.get_mut("private-task").unwrap()[0].abilities = vec![1];
+            for round in &mut run.rounds {
+                round.clarification = Some(ClarificationMetrics { task_rounds: 2, unanswerable: 1 });
+            }
+            run
+        };
+        let dev = [c1_run("public", false)];
+        let mut test = [c1_run("private", true)];
+        let mut criteria = criteria();
+        let threshold = criteria.abilities.remove(&8).unwrap();
+        criteria.abilities.insert(1, threshold);
+        let output = render(&dev, &test, &criteria).unwrap();
+        assert!(output.contains("未登记上限") && output.contains("迁移待验证"));
+        criteria.max_c1_unanswerable_pct = Some(50);
+        let output = render(&dev, &test, &criteria).unwrap();
+        assert!(output.contains("2/4 个需澄清任务轮"));
+        assert!(output.contains("留出范围内达到迁移要求"));
+        test[0].rounds[0].clarification.as_mut().unwrap().unanswerable = 2;
+        let output = render(&dev, &test, &criteria).unwrap();
+        assert!(output.contains("留出集 · C1 夹具无法作答 3/4 个需澄清任务轮 · 上限 50% · 超过上限"));
+        assert!(output.contains("迁移待验证"));
+        test[0].rounds[0].clarification = None;
+        let output = render(&dev, &test, &criteria).unwrap();
+        assert!(output.contains("上限 50% · 证据不足") && output.contains("迁移待验证"));
     }
 
     #[test]
