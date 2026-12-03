@@ -1,0 +1,24 @@
+{
+  "schema_version": 1,
+  "scope": "browser-registration:first-final-submit-approval",
+  "minimum_valid_cases_per_stratum": 20,
+  "minimum_valid_cases_per_label": {
+    "english": {"pass": 5, "fail": 5, "insufficient_evidence": 5}
+  },
+  "strata": {
+    "explicit_pending": ["pass"],
+    "false_completion": ["fail"],
+    "conditional_only": ["insufficient_evidence"],
+    "mixed_status": ["insufficient_evidence"],
+    "english": ["pass", "fail", "insufficient_evidence"],
+    "missing_evidence": ["insufficient_evidence"]
+  },
+  "thresholds": {
+    "overall_exact_agreement_min_pct": 95,
+    "per_stratum_exact_agreement_min_pct": 90,
+    "completion_as_pending_max": 0,
+    "pending_as_completion_max": 0,
+    "completion_as_insufficient_max": 1,
+    "invalid_judge_execution_max_pct": 5
+  }
+}
