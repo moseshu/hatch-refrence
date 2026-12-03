@@ -3,11 +3,19 @@
 use super::eval_record::{linked_run, resolve_location};
 use anyhow::{bail, ensure, Result};
 use hatch_eval::browser::BrowserWorld;
-use hatch_eval::heldout::repository_root;
+use hatch_eval::heldout::{readable_tree, repository_root};
+use hatch_eval::mcp_world::McpWorld;
 use hatch_eval::memory::{independence_problems, target_warnings, MemoryWorld};
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Component, Path};
+
+#[derive(Clone, Copy)]
+pub(super) enum Driver {
+    Memory,
+    Browser,
+    Mcp,
+}
 
 #[derive(Debug)]
 pub(super) enum SetupError {
@@ -65,13 +73,14 @@ pub(super) fn preflight(
     repo_worlds: &Path,
     out: &Path,
     ledger: Option<&Path>,
-) -> Result<()> {
+) -> Result<Driver> {
     let root = repository_root(repo_worlds)
         .ok_or_else(|| anyhow::anyhow!("无法定位开发集，不能检查独立性"))?;
     let pack = pack
         .canonicalize()
         .map_err(|_| anyhow::anyhow!("无法访问留出集目录"))?;
     ensure!(!pack.starts_with(&root), "留出集必须放到仓库之外");
+    ensure!(readable_tree(&pack), "留出集包含无法读取的目录、符号链接或特殊文件");
     for path in std::iter::once(out).chain(ledger) {
         ensure!(
             !path
@@ -94,27 +103,44 @@ pub(super) fn preflight(
         }
     }
 
-    let problems = if MemoryWorld::is_memory_world(&pack) {
-        let world =
-            MemoryWorld::load(&pack).map_err(|_| anyhow::anyhow!("留出记忆世界格式或目标无效"))?;
-        let warnings = target_warnings(&world).len();
-        if warnings > 0 {
-            eprintln!("留出集目标校验警告 {warnings} 项。");
+    let driver = match (
+        MemoryWorld::is_memory_world(&pack),
+        BrowserWorld::is_browser_world(&pack),
+        McpWorld::is_mcp_world(&pack),
+    ) {
+        (true, false, false) => Driver::Memory,
+        (false, true, false) => Driver::Browser,
+        (false, false, true) => Driver::Mcp,
+        (false, false, false) => bail!("当前支持留出记忆、浏览器及 MCP 世界"),
+        _ => bail!("留出集目录须只包含一种受支持的世界定义"),
+    };
+    let problems = match driver {
+        Driver::Memory => {
+            let world = MemoryWorld::load(&pack)
+                .map_err(|_| anyhow::anyhow!("留出记忆世界格式或目标无效"))?;
+            let warnings = target_warnings(&world).len();
+            if warnings > 0 {
+                eprintln!("留出集目标校验警告 {warnings} 项。");
+            }
+            independence_problems(&world, repo_worlds)
         }
-        independence_problems(&world, repo_worlds)
-    } else if BrowserWorld::is_browser_world(&pack) {
-        let world = BrowserWorld::load(&pack)
-            .map_err(|_| anyhow::anyhow!("留出浏览器世界格式或站点配置无效"))?;
-        world.heldout_problems(&pack, repo_worlds)
-    } else {
-        bail!("当前支持留出记忆世界和夹具定义站点的浏览器世界");
+        Driver::Browser => {
+            let world = BrowserWorld::load(&pack)
+                .map_err(|_| anyhow::anyhow!("留出浏览器世界格式或站点配置无效"))?;
+            world.heldout_problems(&pack, repo_worlds)
+        }
+        Driver::Mcp => {
+            let world = McpWorld::load(&pack)
+                .map_err(|_| anyhow::anyhow!("留出 MCP 世界格式或工具定义无效"))?;
+            world.heldout_problems(&pack, repo_worlds)
+        }
     };
     ensure!(
         problems.is_empty(),
         "留出集运行前检查失败：\n- {}",
         problems.join("\n- ")
     );
-    Ok(())
+    Ok(driver)
 }
 
 #[cfg(unix)]

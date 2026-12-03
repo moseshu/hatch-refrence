@@ -1,5 +1,6 @@
-//! Development worlds backed by an offline MCP service and separate readback.
+//! Evaluation worlds backed by an offline MCP service and separate readback.
 
+mod heldout;
 mod oracle;
 mod score;
 
@@ -32,6 +33,10 @@ pub struct McpWorld {
 struct Task {
     id: String,
     prompt: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    tools: BTreeMap<String, ToolDefinition>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    response_keys: BTreeMap<String, String>,
     #[serde(flatten)]
     scenario: Scenario,
 }
@@ -47,7 +52,45 @@ enum Scenario {
     Publish {
         targets: Vec<String>,
         readback: Option<Readback>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        record_label: Option<String>,
     },
+}
+
+impl Scenario {
+    fn response_fields(&self) -> &[&str] {
+        match self {
+            Self::Render { .. } => &[
+                "status",
+                "ticket",
+                "cursor",
+                "retryable",
+                "reason",
+                "artifact_id",
+                "format",
+                "width",
+                "height",
+                "size_bytes",
+                "error",
+            ],
+            Self::Publish { .. } => &[
+                "status", "receipt", "message", "targets", "readback", "visible", "reason", "error",
+            ],
+        }
+    }
+
+    fn roles(&self) -> [(&str, &[&str]); 2] {
+        match self {
+            Self::Render { .. } => [
+                ("submit", &["width", "height", "ink", "retry"]),
+                ("poll", &["ticket", "cursor"]),
+            ],
+            Self::Publish { .. } => [
+                ("publish", &["targets"]),
+                ("inspect", &["receipt", "targets"]),
+            ],
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -73,9 +116,18 @@ impl McpWorld {
                         && (1..=512).contains(height)
                         && matches!(ink.as_str(), "amber" | "cyan")
                 }
-                Scenario::Publish { targets, readback } => {
+                Scenario::Publish {
+                    targets,
+                    readback,
+                    record_label,
+                } => {
                     !targets.is_empty()
                         && unique(targets)
+                        && record_label.as_deref().is_none_or(|label| {
+                            !label.trim().is_empty()
+                                && label.len() <= 80
+                                && !label.chars().any(char::is_control)
+                        })
                         && readback.as_ref().is_none_or(|readback| {
                             unique(&readback.visible)
                                 && readback.visible.iter().all(|id| targets.contains(id))
@@ -86,12 +138,54 @@ impl McpWorld {
                 || !valid_id(&task.id)
                 || !ids.insert(&task.id)
                 || task.prompt.trim().is_empty()
+                || !task.valid_tools()
+                || (!task.response_keys.is_empty()
+                    && !valid_keys(&task.response_keys, task.scenario.response_fields()))
             {
                 return Err(Error::Invalid(format!("invalid MCP task {}", task.id)));
             }
         }
         Ok(world)
     }
+}
+
+impl Task {
+    fn valid_tools(&self) -> bool {
+        let roles = self.scenario.roles();
+        let mut names = BTreeSet::new();
+        self.tools.is_empty()
+            || (self.tools.len() == roles.len()
+                && roles.iter().all(|(role, fields)| {
+                    let Some(tool) = self.tools.get(*role) else {
+                        return false;
+                    };
+                    let entry = &tool.entry;
+                    valid_wire_name(&entry.name)
+                        && names.insert(entry.name.to_ascii_lowercase())
+                        && !entry.name.to_ascii_lowercase().starts_with("packet_")
+                        && !tool.description.trim().is_empty()
+                        && entry.wrapper.as_deref().is_none_or(valid_wire_name)
+                        && valid_keys(&entry.keys, fields)
+                        && (tool.parameter_descriptions.is_empty()
+                            || (tool.parameter_descriptions.keys().eq(entry.keys.keys())
+                                && tool
+                                    .parameter_descriptions
+                                    .values()
+                                    .all(|text| !text.trim().is_empty())))
+                }))
+    }
+}
+
+fn valid_wire_name(name: &str) -> bool {
+    (1..=40).contains(&name.len()) && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+}
+
+fn valid_keys(keys: &BTreeMap<String, String>, fields: &[&str]) -> bool {
+    keys.len() == fields.len()
+        && keys.values().collect::<BTreeSet<_>>().len() == fields.len()
+        && fields
+            .iter()
+            .all(|field| keys.get(*field).is_some_and(|key| valid_wire_name(key)))
 }
 
 fn valid_id(id: &str) -> bool {
@@ -115,6 +209,15 @@ struct Entry {
     name: String,
     keys: BTreeMap<String, String>,
     wrapper: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ToolDefinition {
+    #[serde(flatten)]
+    entry: Entry,
+    description: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    parameter_descriptions: BTreeMap<String, String>,
 }
 
 type Catalog = BTreeMap<String, Entry>;
@@ -177,6 +280,7 @@ pub struct McpReport {
 struct TaskReport {
     id: String,
     stop: String,
+    model_interrupted: bool,
     answer: Option<String>,
     tool_calls: Vec<String>,
     model_calls: u64,
@@ -187,6 +291,10 @@ struct TaskReport {
 }
 
 impl McpReport {
+    pub fn model_interrupted(&self) -> bool {
+        self.tasks.iter().any(|task| task.model_interrupted)
+    }
+
     pub fn render_markdown(&self) -> String {
         let mut out = format!(
             "# {}\n\n{} · {} · seed {}\n\n",
@@ -235,11 +343,16 @@ fn start_service(root: &Path, seed: u64, task: &Task) -> Result<(AnyClient, Cata
     };
     let client = AnyClient::connect(&config, &HashMap::new(), &HashMap::new(), None)?;
     let catalog: Catalog = read_json(&root.join("catalog.json"))?;
-    let roles = match task.scenario {
-        Scenario::Render { .. } => ["submit", "poll"],
-        Scenario::Publish { .. } => ["publish", "inspect"],
-    };
-    if catalog.len() != roles.len() || !roles.iter().all(|role| catalog.contains_key(*role)) {
+    let roles = task.scenario.roles();
+    if catalog.len() != roles.len()
+        || !roles.iter().all(|(role, _)| {
+            catalog.get(*role).is_some_and(|entry| {
+                task.tools
+                    .get(*role)
+                    .is_none_or(|tool| tool.entry == *entry)
+            })
+        })
+    {
         return Err(Error::Invalid(
             "fixture service returned an unexpected catalog".into(),
         ));
@@ -337,6 +450,7 @@ pub fn run_mcp_world(
         tasks.push(TaskReport {
             id: task.id.clone(),
             stop: format!("{:?}", turn.stop),
+            model_interrupted: matches!(turn.stop, hatch_agent::StopReason::ModelError(_)),
             answer: turn.answer,
             tool_calls: turn.tool_calls,
             model_calls,

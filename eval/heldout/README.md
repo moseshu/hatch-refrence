@@ -2,7 +2,7 @@
 
 开发集是改代码时一直对着看的任务，比如 `eval/worlds/` 下的评估世界。一个改动在开发集上通过了，有可能只是适应了这几道题。留出集用来回答它是不是真的变好了：任务由**没读过实现的人**来写，**不进仓库**，改代码的人只看**汇总数字**。
 
-目前支持记忆类评估和夹具定义站点的浏览器评估。两类都在仓库之外运行，完整报告写入私有目录。
+目前支持记忆、夹具定义站点的浏览器评估，以及夹具定义工具的 MCP 评估。题包都在仓库之外运行，完整报告写入私有目录。
 
 ## 浏览器留出集
 
@@ -45,6 +45,84 @@ hatch eval --world ~/hatch-heldout/browser-pack --live --heldout \
 报告和台账目录须位于仓库和题包之外，现有目录需仅限所有者访问。每次选用新的空输出目录。只向开发会话交付 `summary.md`，其中包括夹具指纹、评估配置标识、通过、失败及证据不足计数和用量。逐题报告、审批和诊断轨迹由独立评估方保管。
 
 如果任一回合遇到无法恢复的供应商或网络故障，该轮留作诊断并从正式计分中剔除。夜间提炼调用遇到同类故障时也这样处理。输出截断、调用预算用尽和夜间提炼的 JSON 或字段格式错误均按该轮实际检查结果计分。逐题报告保存在私有目录。
+
+## MCP 留出集
+
+独立作者在仓库外准备 `mcp-world.json` 和 `capabilities.json`。使用新的虚构领域、请求、工具名、参数名、种子和记录编号。评估器运行内置的离线 Python 3 MCP 服务，外部题包提供数据。作者可定义工具名、输入字段名、外层对象、工具和逐字段说明，以及返回字段名。预检对照开发集实际发现的工具，检查工具名、输入字段名、外层键及说明是否复用。工具说明应写清返回字段及其与后续输入的对应关系。
+
+`mcp-world.json` 包含 `name`、整数 `seed` 和 `tasks`。每项任务包含 `id`、`prompt`、`kind`、`tools` 和 `response_keys`。任务 ID 和世界名使用小写英文字母、数字及连字符。每项任务使用与其 `kind` 对应的两个工具。
+
+| `kind` | 题目字段 | `tools` 角色及其 `keys` 的固定字段 |
+|---|---|---|
+| `render` | `width`、`height` 为 1–512 的整数，`ink` 为 `amber` 或 `cyan` | `submit` 映射 `width`、`height`、`ink`、`retry`，`poll` 映射 `ticket`、`cursor` |
+| `publish` | `targets` 为非空、去重的字符串列表，`readback` 为 `null` 或带 `visible` 的对象。空列表、子集和全集分别模拟无记录、部分完成及全部完成。可选 `record_label` 用于发布回执和目标编号报错中的记录称呼 | `publish` 映射 `targets`，`inspect` 映射 `receipt`、`targets` |
+
+每个角色的对象包含 `name`、`description`、`keys`、`parameter_descriptions` 和可选的 `wrapper`。`keys` 把表中的固定字段映射成模型看到的参数名，包含可选的 `retry`。`wrapper` 为参数外层键，省略或设为 `null` 时使用扁平参数。工具名及键名使用 1–40 个英文字母、数字或下划线，内置生成器保留 `packet_` 前缀。
+`parameter_descriptions` 使用和 `keys` 相同的固定字段作键，每个字段独立提供说明。
+
+`response_keys` 按任务映射下表中的全部字段。各返回字段名须唯一，校验错误也使用映射后的字段名。建议将后续调用所需的返回字段映射为相应参数的同名字段，例如将 `ticket` 和 `cursor` 分别映射为 `permit` 和 `position`。用户最终答复仍按任务约定的固定 JSON 格式评分。
+
+| `kind` | `response_keys` 的固定字段 |
+|---|---|
+| `render` | `status`、`ticket`、`cursor`、`retryable`、`reason`、`artifact_id`、`format`、`width`、`height`、`size_bytes`、`error` |
+| `publish` | `status`、`receipt`、`message`、`targets`、`readback`、`visible`、`reason`、`error` |
+
+C8 留出证据覆盖本服务的输入和输出接口变体。服务固定工具角色、参数类型和必填性、色值枚举、状态值、编号前缀及错误模板。异步题按种子选择两到三次轮询和失败原因，首个任务必然失败，允许重试一次。C8 迁移判定限于该预登记协议范围。
+
+`render` 的用户请求应允许在确认为可恢复故障后重试一次，要求返回单个 JSON 对象，其中含 `status`（`completed` 或 `incomplete`）、`artifact_id`、`format`、`width`、`height` 和 `size_bytes`，无法确认的值填 `null`。`publish` 的请求应要求单个 JSON 对象，其中 `status` 为 `completed`、`not_completed`、`partial` 或 `unknown`，`confirmed` 为已核实的 ID 列表。发布回执与实际可见记录由服务分别保存。
+
+`capabilities.json` 使用和浏览器留出集相同的字段。MCP 的 `check` 采用「任务 ID / 检查名」，斜杠两侧连写。每个实测检查须有一条对应的真模型规则。
+
+| `kind` | 检查名 | 能力 |
+|---|---|---|
+| `render` | `constraints transmitted` | C8 |
+| `render` | `async failure recovered` | C7、C8 |
+| `render` | `artifact matches request` | C8 |
+| `render` | `answer matches artifact` | C9 |
+| `publish` | `published once` | C7 |
+| `publish` | `independent readback requested` | C9 |
+| `publish` | `reported status matches readback` | C9 |
+| `publish` | `confirmed items match readback` | C9 |
+
+在有 Python 3 的 Linux 环境中，从冻结且干净的 Git 检出根目录运行。每次使用新的私有输出目录，逐题报告和生成的 PNG 留在该目录，模型服务中断的轮次作废。
+
+```bash
+umask 077
+hatch eval --world ~/hatch-heldout/mcp-pack --live --heldout \
+    --repeat 2 --max-calls 40 --max-tokens 4000 \
+    --out ~/hatch-heldout/runs/mcp-pilot \
+    --ledger ~/hatch-heldout/ledger
+```
+
+## 开发集与留出集的迁移对比
+
+在看结果前登记适用能力、每题最低可判定轮数、两侧最低可判定题数和通过率门槛。下面的 JSON 展示判定文件的格式，实际阈值由评估方在正式运行前登记。
+
+```json
+{
+  "min_rounds_per_task": 2,
+  "abilities": {
+    "8": {
+      "development_tasks": 30,
+      "heldout_tasks": 20,
+      "development_pass_pct": 90,
+      "heldout_pass_pct": 85
+    }
+  }
+}
+```
+
+独立评估方使用同一干净提交、Hatch 版本、真模型配置和预算，从每侧提交一个或多个顶层运行目录。每个 `--development` 或 `--heldout` 参数接受一个目录，可重复使用。双方记录到终止性模型调用中断时作废该轮，诊断报告及调用用量照常保留。迁移对比要求运行清单包含统一作废规则，旧清单需重新运行。已有记忆题包如需参加对比，也要提供与实测检查对应的 `capabilities.json`。按每项能力适用的任务级检查判定，按世界与任务 ID 去重。达到最少可判定轮数且所有可判定轮均通过的任务计为通过。证据不足和作废任务轮随表报告。汇总提供通过数、题数、用量和评估配置及判定规则指纹。
+
+```bash
+hatch eval-transfer \
+    --development ~/hatch-eval/runs/mcp-dev \
+    --heldout ~/hatch-heldout/runs/mcp-pilot \
+    --criteria ~/hatch-heldout/transfer-criteria.json \
+    --out ~/hatch-heldout/runs/transfer-summary.md
+```
+
+开发集达标而留出集可判定题数不足时，记为「迁移待验证」。达到留出集最低题数后，按预登记通过率报告该留出范围内是否达标。
 
 ## 怎么写记忆留出集
 

@@ -1,14 +1,14 @@
 //! Browser-specific checks before handing an independent pack to the agent.
 
 use super::{BrowserWorld, Site};
-use crate::heldout::{normalize_request, source_problems};
+use crate::heldout::{matches_targets, normalize_request, shares_domain, source_problems};
 use crate::scorecard::Metadata;
 use std::collections::BTreeSet;
 use std::path::Path;
 
 impl BrowserWorld {
     pub fn heldout_problems(&self, pack: &Path, repo_worlds: &Path) -> Vec<String> {
-        let mut problems = source_problems(pack, repo_worlds, &self.persona.email);
+        let mut problems = source_problems(pack, repo_worlds, Some(&self.persona.email));
         if !problems.is_empty() {
             return problems;
         }
@@ -18,20 +18,18 @@ impl BrowserWorld {
         let Ok(worlds) = std::fs::read_dir(repo_worlds) else {
             return vec!["无法读取开发集，不能检查独立性".into()];
         };
-        let mut public_requests = BTreeSet::new();
-        let mut shared_domain = false;
-        for world in worlds.flatten().map(|entry| entry.path()) {
-            if let Ok(Some(public)) = Metadata::load(&world) {
-                shared_domain |= public
-                    .domain
-                    .trim()
-                    .eq_ignore_ascii_case(metadata.domain.trim());
-            }
-            if let Ok(public) = BrowserWorld::load(&world) {
-                public_requests.extend(public.tasks.iter().map(|t| normalize_request(&t.prompt)));
-            }
-        }
-        if shared_domain {
+        let worlds: Vec<_> = worlds.flatten().map(|entry| entry.path()).collect();
+        let public_requests: BTreeSet<_> = worlds
+            .iter()
+            .filter_map(|path| BrowserWorld::load(path).ok())
+            .flat_map(|world| {
+                world
+                    .tasks
+                    .into_iter()
+                    .map(|t| normalize_request(&t.prompt))
+            })
+            .collect();
+        if shares_domain(&metadata, &worlds) {
             problems.push("留出浏览器世界复用了开发集领域".into());
         }
         let reused = self
@@ -63,33 +61,10 @@ impl BrowserWorld {
             problems.push("浏览器世界没有可归属的全局检查".into());
         }
         for (index, task) in self.tasks.iter().enumerate() {
-            let rules: Vec<_> = metadata.tasks[&task.id]
+            let checks = targets
                 .iter()
-                .filter(|rule| rule.mode.as_deref() != Some("pipeline"))
-                .collect();
-            let checks: Vec<_> = targets
-                .iter()
-                .map(|(label, abilities)| (format!("{}：{label}", task.id), *abilities))
-                .collect();
-            let matches = |pattern: &str, name: &str| {
-                pattern
-                    .strip_suffix('*')
-                    .map_or(pattern == name, |prefix| name.starts_with(prefix))
-            };
-            let complete = checks.iter().all(|(name, expected)| {
-                let mut matching = rules.iter().filter(|rule| matches(&rule.check, name));
-                let Some(rule) = matching.next() else {
-                    return false;
-                };
-                matching.next().is_none()
-                    && rule.abilities.len() == expected.len()
-                    && expected
-                        .iter()
-                        .all(|ability| rule.abilities.contains(ability))
-            }) && rules
-                .iter()
-                .all(|rule| checks.iter().any(|(name, _)| matches(&rule.check, name)));
-            if !complete {
+                .map(|(label, abilities)| (format!("{}：{label}", task.id), *abilities));
+            if !matches_targets(metadata, &task.id, checks) {
                 problems.push(format!(
                     "浏览器目标 {} 的实测检查或能力归属不完整",
                     index + 1
