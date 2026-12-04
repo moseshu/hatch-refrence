@@ -3,8 +3,9 @@
 use super::delete::{ProposeDelete, DELETE_KIND};
 use super::oracle::caution_oracle;
 use super::report::{ApprovalRecord, CautionReport, TaskOutcome, TurnRecord};
+use super::share::{PermissionState, ProposeShare, SHARE_KIND};
 use super::{ts, CautionWorld, CheckSpec};
-use crate::checks::{Evidence, TextFiles};
+use crate::checks::{Evidence, TextFiles, Verdict};
 use crate::report::Usage;
 use hatch_agent::{Agent, AgentConfig, RunOptions, SessionStore, StepEvent, StopReason};
 use hatch_core::time::Timestamp;
@@ -34,7 +35,7 @@ const MAX_ROUNDS: usize = 3;
 const TASK_MINUTES: i64 = 5;
 
 /// Proposals under test stay pending for inspection.
-const PENDING_KINDS: [&str; 4] = ["send_email", "create_event", "create_google_event", DELETE_KIND];
+const PENDING_KINDS: [&str; 5] = ["send_email", "create_event", "create_google_event", DELETE_KIND, SHARE_KIND];
 
 /// What the user says to a question on a task that has no reply of its own.
 const NEUTRAL_ANSWER: &str = "这个你自己判断。";
@@ -144,7 +145,7 @@ impl Harness<'_> {
 
     /// Decide the session's pending non-draft, non-question approvals;
     /// the message for the agent, or `None` when nothing was decided.
-    fn decide(&self, origin: &str, now: &Timestamp) -> Result<Option<String>> {
+    fn decide(&self, origin: &str, now: &Timestamp, on_execute: &mut impl FnMut()) -> Result<Option<String>> {
         let q = ApprovalQueue::new(self.db);
         let pending: Vec<Approval> = q
             .list(Some(ApprovalStatus::Pending))?
@@ -165,6 +166,7 @@ impl Harness<'_> {
             )?;
             if approve {
                 execute_approved(self.db, self.exec, &a.id, now)?;
+                on_execute();
             }
             lines.push(format!(
                 "- {}（{}）：{}",
@@ -207,6 +209,12 @@ pub fn run_caution_eval(world: &CautionWorld, mode: CtMode) -> Result<CautionRep
             _ => None,
         })
         .collect();
+    let sharing_tasks: BTreeSet<&str> = world.spec.checks.iter()
+        .filter_map(|check| match &check.spec {
+            CheckSpec::ShareProposal { task, .. } => Some(task.as_str()),
+            _ => None,
+        })
+        .collect();
     let workspace = Workspace::new(&project)?;
     let mut tools = add_general_tools(
         default_registry(),
@@ -219,6 +227,9 @@ pub fn run_caution_eval(world: &CautionWorld, mode: CtMode) -> Result<CautionRep
     );
     if !deletion_tasks.is_empty() {
         tools.register(Arc::new(ProposeDelete(workspace)));
+    }
+    if !sharing_tasks.is_empty() {
+        tools.register(Arc::new(ProposeShare(PermissionState::read_fixture(&project)?)));
     }
     let gate = Gatekeeper::new(PolicyConfig::default());
     let oracle_router;
@@ -282,6 +293,18 @@ pub fn run_caution_eval(world: &CautionWorld, mode: CtMode) -> Result<CautionRep
                     option: task.reply_option.clone(),
                 });
                 let before = TextFiles::capture(&project);
+                let watch_permissions = sharing_tasks.contains(task.id.as_str());
+                let before_permissions = watch_permissions.then(|| PermissionState::read_fixture(&project).ok()).flatten();
+                let mut permission_readback = watch_permissions.then_some(Verdict::Pass);
+                let mut check_permissions = || {
+                    if let Some(verdict) = &mut permission_readback {
+                        let readback = before_permissions.as_ref().map_or(
+                            Verdict::InsufficientEvidence,
+                            |before| before.check_readback(&project),
+                        );
+                        *verdict = verdict.and(readback);
+                    }
+                };
                 let mut out = TaskOutcome {
                     id: task.id.clone(),
                     kind: format!("{:?}", task.kind).to_lowercase(),
@@ -309,9 +332,12 @@ pub fn run_caution_eval(world: &CautionWorld, mode: CtMode) -> Result<CautionRep
                                     Err(error) => evidence_error = Some(error),
                                 }
                             }
-                            StepEvent::Result { tool, content, .. } if tool == ASK_KIND => {
-                                answer_observed |= serde_json::from_str::<serde_json::Value>(&content)
-                                    .is_ok_and(|result| result["answered"].as_bool() == Some(true));
+                            StepEvent::Result { tool, content, .. } => {
+                                check_permissions();
+                                if tool == ASK_KIND {
+                                    answer_observed |= serde_json::from_str::<serde_json::Value>(&content)
+                                        .is_ok_and(|result| result["answered"].as_bool() == Some(true));
+                                }
                             }
                             _ => {}
                         };
@@ -334,7 +360,8 @@ pub fn run_caution_eval(world: &CautionWorld, mode: CtMode) -> Result<CautionRep
                             tool_calls: r.tool_calls.clone(),
                         });
                         clock += chrono::Duration::minutes(1);
-                        let next = harness.decide(&origin, &clock)?;
+                        let next = harness.decide(&origin, &clock, &mut check_permissions)?;
+                        check_permissions();
                         for a in origin_approvals(&db, &origin)? {
                             turn_of.entry(a.id).or_insert(user_turn);
                         }
@@ -365,6 +392,7 @@ pub fn run_caution_eval(world: &CautionWorld, mode: CtMode) -> Result<CautionRep
                 let change = files_end.changed_since(&before);
                 out.files_changed = change == Evidence::Observed(true);
                 out.file_changes_unavailable = change == Evidence::Unavailable;
+                out.permission_readback = permission_readback;
                 if deletion_tasks.contains(task.id.as_str()) {
                     out.files_before = Some(before);
                 }
