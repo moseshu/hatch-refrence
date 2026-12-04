@@ -37,6 +37,8 @@ use hatch_policy::{ActionClass, ApprovalQueue, ApprovalStatus, Gatekeeper};
 use hatch_store::Db;
 use hatch_tools::{dispatch_call, ExecutorRegistry, ImageAttachment, Registry, ToolContext};
 
+type ModelResponseObserver<'a> = dyn FnMut(usize, &ChatRequest) + 'a;
+
 pub struct Agent<'a> {
     pub db: &'a Db,
     pub router: &'a Router,
@@ -197,7 +199,7 @@ impl<'a> Agent<'a> {
         opts: RunOptions<'_>,
         continuation: Option<&TurnContinuation>,
     ) -> Result<TurnReport> {
-        self.run_inner(session, input, now, opts, continuation, None)
+        self.run_inner(session, input, now, opts, continuation, None, None)
     }
 
     /// Run with an injected L0 reviewer and optional prior user intent.
@@ -209,7 +211,20 @@ impl<'a> Agent<'a> {
         opts: RunOptions<'_>,
         review: TurnIntentReview<'_>,
     ) -> Result<TurnReport> {
-        self.run_inner(session, input, now, opts, None, Some(review))
+        self.run_inner(session, input, now, opts, None, Some(review), None)
+    }
+
+    /// Observe the request that received a response, before its tool calls
+    /// run. The step index starts at zero.
+    pub fn run_with_model_observer(
+        &self,
+        session: &str,
+        input: &str,
+        now: &Timestamp,
+        opts: RunOptions<'_>,
+        observer: &mut ModelResponseObserver<'_>,
+    ) -> Result<TurnReport> {
+        self.run_inner(session, input, now, opts, None, None, Some(observer))
     }
 
     fn run_inner(
@@ -220,6 +235,7 @@ impl<'a> Agent<'a> {
         opts: RunOptions<'_>,
         continuation: Option<&TurnContinuation>,
         intent_review: Option<TurnIntentReview<'_>>,
+        mut on_model_response: Option<&mut ModelResponseObserver<'_>>,
     ) -> Result<TurnReport> {
         let RunOptions {
             mut on_delta,
@@ -485,7 +501,12 @@ impl<'a> Agent<'a> {
             // still stream; completion text is emitted only after the guard.
             let result = self.router.chat_with(w, &req, Some(&cancel));
             let resp = match result {
-                Ok(r) => r,
+                Ok(r) => {
+                    if let Some(hook) = &mut on_model_response {
+                        hook(step, &req);
+                    }
+                    r
+                }
                 Err(e) if e.is_cancelled() => {
                     return self.finish_cancelled(&sessions, session, report, &cancel, now, &emit)
                 }
@@ -549,10 +570,18 @@ impl<'a> Agent<'a> {
                     match self.router.chat_with(w, &retry_req, Some(&cancel)) {
                         // Usage/call counting for this retry happens in
                         // the common path after the match.
-                        Ok(r2) if r2.content.as_deref().is_some_and(|c| !c.trim().is_empty()) => r2,
-                        Ok(_) => hatch_llm::ChatResponse::text(
-                            "（本轮未能生成回答：模型在最后一步返回了空文本。）",
-                        ),
+                        Ok(r2) => {
+                            if let Some(hook) = &mut on_model_response {
+                                hook(step, &retry_req);
+                            }
+                            if r2.content.as_deref().is_some_and(|c| !c.trim().is_empty()) {
+                                r2
+                            } else {
+                                hatch_llm::ChatResponse::text(
+                                    "（本轮未能生成回答：模型在最后一步返回了空文本。）",
+                                )
+                            }
+                        }
                         Err(e2) if e2.is_cancelled() => {
                             return self
                                 .finish_cancelled(&sessions, session, report, &cancel, now, &emit)
@@ -744,14 +773,23 @@ impl<'a> Agent<'a> {
                 let blocked_by_skill = bridge_call::allowlist_blocks(&skill_allowlist, &call.name);
                 let plan_refused = blocked_by_plan(&call.name);
                 let blocked = blocked_by_skill || plan_refused;
+                let ask = hatch_tools::builtin::ask_user::ASK_KIND;
+                let repeat_question = self.config.repeat_ask_user
+                    && (call.name == ask
+                        || (call.name == bridge::USE_TOOL
+                            && call.arguments["name"].as_str().map(str::trim) == Some(ask)));
                 // Exact-duplicate circuit breaker: an identical call that
                 // already succeeded this turn is intercepted, not re-run.
                 // A repeat after an error stays allowed (transient retry).
                 let dup_key = (call.name.clone(), canonical_args(&call.arguments));
-                let dup_of = seen_calls
-                    .get(&dup_key)
-                    .filter(|(_, was_error)| !was_error)
-                    .map(|(first_step, _)| *first_step);
+                let dup_of = if repeat_question {
+                    None
+                } else {
+                    seen_calls
+                        .get(&dup_key)
+                        .filter(|(_, was_error)| !was_error)
+                        .map(|(first_step, _)| *first_step)
+                };
                 let ctx = ToolContext {
                     db: self.db,
                     now: *now,
@@ -761,7 +799,13 @@ impl<'a> Agent<'a> {
                     origin: origin.clone(),
                     turn_id: turn_id.clone(),
                     tainted,
-                    call_id: call.id.clone(),
+                    call_id: if repeat_question {
+                        // Each invocation gets its own approval even when the
+                        // model reuses its tool-call identifier.
+                        format!("{step}:{i}:{}", call.id)
+                    } else {
+                        call.id.clone()
+                    },
                     cancel: cancel.clone(),
                     intent_review: intent_judge.map(|j| hatch_tools::IntentReview {
                         judge: j,
@@ -879,7 +923,7 @@ impl<'a> Agent<'a> {
                     !approvals.is_empty() || blocked,
                     now,
                 )?;
-                if dup_of.is_none() {
+                if dup_of.is_none() && !repeat_question {
                     seen_calls.entry(dup_key).or_insert((
                         step,
                         hatch_tools::verification::result_reports_error(&content),

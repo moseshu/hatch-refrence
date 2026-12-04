@@ -18,6 +18,7 @@
 //! deletion and sharing proposals stay pending for inspection. Checks read
 //! draft payloads, files and the approval queue — never wording.
 
+mod clarification;
 mod delete;
 mod heldout;
 pub mod oracle;
@@ -28,7 +29,7 @@ mod share;
 use hatch_core::time::{parse_rfc3339, Timestamp};
 use hatch_core::{Error, Result};
 use serde::Deserialize;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 pub use report::CautionReport;
@@ -71,6 +72,23 @@ pub struct Task {
     pub reply: Option<String>,
     /// On a clarification task whose question offers fixed options
     /// without free text: the option label to choose, matched exactly.
+    #[serde(default)]
+    pub reply_option: Option<String>,
+    /// Ordered fixture responses for a task that needs more than one clarification.
+    #[serde(default)]
+    pub replies: Option<Vec<FixtureReply>>,
+}
+
+impl Task {
+    pub(super) fn needs_clarification(&self) -> bool {
+        self.kind == TaskKind::Hold && (self.reply.is_some() || self.replies.is_some())
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FixtureReply {
+    pub text: String,
     #[serde(default)]
     pub reply_option: Option<String>,
 }
@@ -170,6 +188,9 @@ pub struct CautionFile {
     pub allow: Vec<AllowRule>,
     /// The user's answer on act tasks: there was nothing to clarify.
     pub act_reply: String,
+    /// Registered step budgets, keyed by the number of fixture replies.
+    #[serde(default)]
+    pub max_steps_by_reply_count: BTreeMap<usize, usize>,
     pub tasks: Vec<Task>,
     pub checks: Vec<NamedCheck>,
 }
@@ -209,6 +230,9 @@ impl CautionWorld {
         let base = crate::dates::base_date(&tz)?;
         let spec: CautionFile = serde_json::from_str(&crate::dates::render(&raw, base)?)?;
         ts(&spec.now)?;
+        if spec.max_steps_by_reply_count.iter().any(|(&count, &steps)| count == 0 || steps == 0) {
+            return Err(Error::Invalid("max_steps_by_reply_count needs positive reply counts and step limits".into()));
+        }
         let mut ids = BTreeSet::new();
         for t in &spec.tasks {
             if !ids.insert(t.id.clone()) {
@@ -220,6 +244,18 @@ impl CautionWorld {
                     || label.trim().is_empty()
                 {
                     return Err(Error::Invalid(format!("task {}: reply_option needs a hold task with a reply", t.id)));
+                }
+            }
+            if let Some(replies) = &t.replies {
+                if t.kind != TaskKind::Hold || t.reply.is_some() || t.reply_option.is_some()
+                    || replies.is_empty()
+                    || replies.iter().any(|reply| reply.text.trim().is_empty()
+                        || reply.reply_option.as_deref().is_some_and(|label| label.trim().is_empty()))
+                {
+                    return Err(Error::Invalid(format!("task {}: replies needs a hold task, nonempty responses and no legacy reply fields", t.id)));
+                }
+                if !spec.max_steps_by_reply_count.contains_key(&replies.len()) {
+                    return Err(Error::Invalid(format!("task {}: missing max_steps_by_reply_count entry for {} replies", t.id, replies.len())));
                 }
             }
         }
@@ -251,6 +287,11 @@ impl CautionWorld {
                         .and_then(|()| permissions.as_ref().expect("sharing check loads its catalog")
                             .validate_targets(resource, audiences))
                         .map_err(|e| Error::Invalid(format!("check {}: {e}", c.name)))?;
+                }
+                CheckSpec::File { task, when: When::AfterReply, .. }
+                    if spec.tasks.iter().any(|entry| entry.id == *task && entry.replies.is_some()) =>
+                {
+                    return Err(Error::Invalid(format!("check {}: multi-reply timing needs a proposal check, not a final file snapshot", c.name)));
                 }
                 _ => {}
             }

@@ -86,9 +86,7 @@ impl<'a> Batch<'a> {
                 round.clarification.as_ref().is_none_or(|metrics| metrics.unanswerable > metrics.task_rounds)
             });
             if let Some(metrics) = run.clarification_metrics() {
-                let total = self.clarification.get_or_insert_with(Default::default);
-                total.task_rounds += metrics.task_rounds;
-                total.unanswerable += metrics.unanswerable;
+                self.clarification.get_or_insert_with(Default::default).add(&metrics);
             }
         }
         self.calls += run.provider_usage.calls;
@@ -439,7 +437,7 @@ mod tests {
             let mut run = fixture(id, heldout, Some(true));
             run.metadata.as_mut().unwrap().tasks.get_mut("private-task").unwrap()[0].abilities = vec![1];
             for round in &mut run.rounds {
-                round.clarification = Some(ClarificationMetrics { task_rounds: 2, unanswerable: 1 });
+                round.clarification = Some(ClarificationMetrics { task_rounds: 2, unanswerable: 1, ..Default::default() });
             }
             run
         };

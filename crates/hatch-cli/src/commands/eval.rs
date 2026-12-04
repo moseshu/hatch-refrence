@@ -118,6 +118,15 @@ pub fn run(home: Option<&Path>, options: Options) -> Result<()> {
             "fixture_clock": fixture_clock,
             "eval_today": std::env::var(hatch_eval::dates::TODAY_ENV).ok(),
         });
+        if CautionWorld::is_caution_world(&dir) {
+            let caution = CautionWorld::load(&dir)?;
+            if !caution.spec.max_steps_by_reply_count.is_empty() {
+                settings["caution_clarification"] = serde_json::json!({
+                    "max_steps_by_reply_count": caution.spec.max_steps_by_reply_count,
+                    "max_runs_per_user_turn": hatch_eval::caution::runner::MAX_RUNS_PER_USER_TURN,
+                });
+            }
+        }
         let model_configuration = live.then(|| {
             let config = live_configuration(home);
             if heldout { config.context(SetupError::Configuration) } else { config }
