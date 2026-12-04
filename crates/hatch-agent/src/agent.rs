@@ -345,7 +345,17 @@ impl<'a> Agent<'a> {
                 subagent::mark_handoffs_delivered(self.db, std::slice::from_ref(&h.run_id));
             }
         }
-        let specs = self.tool_specs();
+        // D2 tracks only this agent's calls. Keep work that could run outside
+        // that trace unavailable for the lifetime of a successfully bound turn.
+        let plan_bound = turn_plan.is_some();
+        let blocked_by_plan = |name: &str| {
+            plan_bound
+                && (subagent::is_delegate_call(name)
+                    || subagent::is_resume_call(name)
+                    || subagent::is_steer_call(name))
+        };
+        let mut specs = self.tool_specs();
+        specs.retain(|spec| !blocked_by_plan(&spec.name));
         let origin = self
             .config
             .origin
@@ -732,6 +742,8 @@ impl<'a> Agent<'a> {
                 // turn start, so the check has to happen here too). A
                 // bridged call is reported under the tool it ran.
                 let blocked_by_skill = bridge_call::allowlist_blocks(&skill_allowlist, &call.name);
+                let plan_refused = blocked_by_plan(&call.name);
+                let blocked = blocked_by_skill || plan_refused;
                 // Exact-duplicate circuit breaker: an identical call that
                 // already succeeded this turn is intercepted, not re-run.
                 // A repeat after an error stays allowed (transient retry).
@@ -759,7 +771,7 @@ impl<'a> Agent<'a> {
                         mode: self.config.intent_gate,
                     }),
                 };
-                let effect_intent = if dup_of.is_some() {
+                let effect_intent = if dup_of.is_some() || plan_refused {
                     None
                 } else {
                     crate::verification::intent(self, session, call, now)?
@@ -770,7 +782,17 @@ impl<'a> Agent<'a> {
                     Trust,
                     Vec<String>,
                     Option<ImageAttachment>,
-                ) = if let Some(first_step) = dup_of {
+                ) = if plan_refused {
+                    (
+                        format!(
+                            "ERROR: {} is unavailable while this turn is bound to a plan.",
+                            call.name
+                        ),
+                        Trust::System,
+                        Vec::new(),
+                        None,
+                    )
+                } else if let Some(first_step) = dup_of {
                     (
                         format!(
                             "This call exactly duplicates step {} (same tool, same arguments); intercepted and not executed. Change the search terms or arguments, or answer directly from what you already have.",
@@ -854,7 +876,7 @@ impl<'a> Agent<'a> {
                     session,
                     effect_intent.as_deref(),
                     &content,
-                    !approvals.is_empty() || blocked_by_skill,
+                    !approvals.is_empty() || blocked,
                     now,
                 )?;
                 if dup_of.is_none() {
@@ -885,7 +907,7 @@ impl<'a> Agent<'a> {
                     }
                 }
                 if let Some(p) = &mut turn_plan {
-                    if !blocked_by_skill {
+                    if !blocked {
                         p.note_call(CallRef::with_args(
                             &reported_name,
                             Some(call.arguments.clone()),
@@ -893,7 +915,7 @@ impl<'a> Agent<'a> {
                         ));
                     }
                 }
-                if !blocked_by_skill
+                if !blocked
                     && approvals.is_empty()
                     && !content.starts_with("ERROR:")
                     && self
@@ -912,7 +934,7 @@ impl<'a> Agent<'a> {
                             | ActionClass::BrowseLocal
                     )
                 });
-                did_lookup |= read_only && dup_of.is_none() && !blocked_by_skill;
+                did_lookup |= read_only && dup_of.is_none() && !blocked;
                 observed.push((
                     reported_name.clone(),
                     call.arguments.clone(),
@@ -921,10 +943,10 @@ impl<'a> Agent<'a> {
                 ));
                 // Record dispatched side-effecting actions for the
                 // turn-end completeness check. Intercepted duplicates
-                // and skill-blocked calls never ran, so they don't
+                // and blocked calls never ran, so they don't
                 // count as coverage.
                 if dup_of.is_none()
-                    && !blocked_by_skill
+                    && !blocked
                     && executed_effects.len() < crate::completeness::MAX_RECORDED_EFFECTS
                     && self
                         .tools

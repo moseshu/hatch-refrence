@@ -1,10 +1,15 @@
 //! D2 end to end: a turn bound to a plan re-anchors every N steps and
 //! stops on drift; unbound turns and inactive plans behave as before.
 
-use hatch_agent::{Agent, AgentConfig, SessionStore, StopReason};
+mod common;
+
+use hatch_agent::{
+    Agent, AgentConfig, ChildRegistry, RegistryEntry, RunStatus, RunStore, SessionStore, StopReason,
+};
 use hatch_core::time::{now, Timestamp};
+use hatch_core::CancelToken;
 use hatch_llm::scripted::ScriptedModel;
-use hatch_llm::{ChatResponse, Router, ToolCall};
+use hatch_llm::{ChatResponse, Role, Router, ToolCall};
 use hatch_plan::{
     pending_plan_approval, Plan, PlanApproveExecutor, PlanStatus, PlanStep, PlanStore, RiskLevel,
     StepStatus,
@@ -87,6 +92,179 @@ fn agent<'a>(
             plan_id,
             ..Default::default()
         },
+    }
+}
+
+#[test]
+fn bound_turn_hides_and_refuses_delegation_but_can_pause_and_cancel() {
+    for running in [false, true] {
+        let (db, exec) = env();
+        let db = Arc::new(db);
+        let now = now();
+        let plan = approved_plan(&db, &exec, &now);
+        if running {
+            PlanStore::new(&db)
+                .set_running(&plan.id, true, &now)
+                .unwrap();
+        }
+        let gate = Gatekeeper::new(PolicyConfig::default());
+        let tools = default_registry();
+        let registry = Arc::new(ChildRegistry::new(db.clone()));
+        let session = SessionStore::new(&db).create("t", &now).unwrap();
+        let parent = format!("session:{session}");
+        let store = RunStore::new(&db);
+        let (_sleeper, pid) = common::LiveSleeper::spawn();
+        for id in ["sa_pause", "sa_cancel"] {
+            store
+                .create(
+                    id,
+                    &parent,
+                    &session,
+                    1,
+                    "explore",
+                    "查预算",
+                    RunStatus::Running,
+                    &now,
+                )
+                .unwrap();
+        }
+        store.set_child_pid("sa_pause", pid).unwrap();
+        let (entry, mut steer_rx) =
+            RegistryEntry::new(CancelToken::new(), session.clone(), parent.clone());
+        assert!(registry.register("sa_pause", entry));
+        let cancel = CancelToken::new();
+        let (entry, _rx) = RegistryEntry::new(cancel.clone(), session.clone(), parent);
+        assert!(registry.register("sa_cancel", entry));
+
+        let task = json!({"task": "查资料", "type": "explore"});
+        let model = Arc::new(ScriptedModel::ok(
+            "m",
+            vec![
+                ChatResponse::calls(vec![
+                    call("delegate", "delegate", task.clone()),
+                    call("parallel", "delegate_parallel", json!({"tasks": [task]})),
+                    call(
+                        "steer",
+                        "steer_subagent",
+                        json!({"run_id": "sa_pause", "message": "改查报价"}),
+                    ),
+                    call("pause", "pause_subagent", json!({"run_id": "sa_pause"})),
+                    call("cancel", "cancel_subagent", json!({"run_id": "sa_cancel"})),
+                    call("search", "memory_search", json!({"query": "x"})),
+                ]),
+                ChatResponse::calls(vec![call(
+                    "resume",
+                    "resume_subagent",
+                    json!({"run_id": "sa_pause"}),
+                )]),
+                ChatResponse::text("查完了"),
+            ],
+        ));
+        let router = Router::single(model.clone());
+        let mut a = agent(&db, &router, &exec, &gate, &tools, Some(plan.id));
+        a.config.delegation = common::async_config(registry).delegation;
+
+        let report = a.run_turn(&session, "按计划整理", &now).unwrap();
+        assert_eq!(report.stop, StopReason::Answered);
+        let coverage = report.plan.as_ref().unwrap();
+        assert_eq!(coverage.covered, ["s1"]);
+        assert_eq!(coverage.off_plan, ["pause_subagent"]);
+        assert!(coverage.drift.is_none());
+
+        let requests = model.requests();
+        assert_eq!(requests.len(), 3);
+        let restricted = [
+            "delegate",
+            "delegate_parallel",
+            "resume_subagent",
+            "steer_subagent",
+        ];
+        for req in &requests {
+            assert!(req
+                .tools
+                .iter()
+                .all(|tool| !restricted.contains(&tool.name.as_str())));
+            for name in ["pause_subagent", "cancel_subagent", "memory_search"] {
+                assert!(req.tools.iter().any(|tool| tool.name == name), "{name}");
+            }
+        }
+        let results: Vec<_> = requests[2]
+            .messages
+            .iter()
+            .filter(|message| message.role == Role::Tool)
+            .map(|message| message.text_content())
+            .collect();
+        for name in restricted {
+            let refusal =
+                format!("ERROR: {name} is unavailable while this turn is bound to a plan.");
+            assert!(results.contains(&refusal), "{results:?}");
+        }
+        assert_eq!(
+            store.list(Some(&session), 10).unwrap().len(),
+            2,
+            "{report:?}"
+        );
+        assert_eq!(
+            store.get("sa_pause").unwrap().unwrap().status,
+            RunStatus::Paused
+        );
+        assert!(matches!(
+            steer_rx.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
+        assert!(cancel.is_cancelled());
+    }
+}
+
+#[test]
+fn unbound_missing_and_draft_plans_still_allow_delegation() {
+    let (db, exec) = env();
+    let now = now();
+    let draft = PlanStore::new(&db)
+        .create("草稿任务", "", "m", steps(), true, &now)
+        .unwrap();
+    assert_eq!(draft.status, PlanStatus::Draft);
+    let gate = Gatekeeper::new(PolicyConfig::default());
+    let tools = default_registry();
+
+    for plan_id in [None, Some("plan_missing".into()), Some(draft.id)] {
+        let (router, seen) = common::model(|req| {
+            if req.messages[0]
+                .text_content()
+                .contains("Your role: sub-agent")
+            {
+                ChatResponse::text("子代理已完成")
+            } else if req
+                .messages
+                .iter()
+                .any(|message| message.role == Role::Tool)
+            {
+                ChatResponse::text("查完了")
+            } else {
+                ChatResponse::calls(vec![call(
+                    "delegate",
+                    "delegate",
+                    json!({"task": "查资料", "type": "explore"}),
+                )])
+            }
+        });
+        let mut a = agent(&db, &router, &exec, &gate, &tools, plan_id);
+        let mut delegation =
+            hatch_agent::Delegation::root(Arc::new(hatch_agent::TypeRegistry::builtin()));
+        delegation.spawn = hatch_agent::SpawnMode::InProcess;
+        a.config.delegation = Some(delegation);
+        let session = SessionStore::new(&db).create("t", &now).unwrap();
+
+        let report = a.run_turn(&session, "查资料", &now).unwrap();
+        assert_eq!(report.stop, StopReason::Answered);
+        assert!(report.plan.is_none());
+        assert!(seen.lock().unwrap()[0]
+            .tools
+            .iter()
+            .any(|tool| tool.name == "delegate"));
+        let runs = RunStore::new(&db).list(Some(&session), 10).unwrap();
+        assert_eq!(runs.len(), 1, "{report:?}");
+        assert_eq!(runs[0].status, RunStatus::Completed);
     }
 }
 
