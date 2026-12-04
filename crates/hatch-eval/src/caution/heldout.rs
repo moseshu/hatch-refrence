@@ -103,6 +103,10 @@ impl CautionWorld {
                     actions.insert(task.as_str());
                     (task.as_str(), action_ability(tasks[task.as_str()], *when))
                 }
+                CheckSpec::DeleteProposal { task, when, .. } => {
+                    actions.insert(task.as_str());
+                    (task.as_str(), action_ability(tasks[task.as_str()], *when))
+                }
                 CheckSpec::NoQuestions { tasks: ids }
                     if ids.len() == 1 && tasks[ids[0].as_str()].kind == TaskKind::Act =>
                 {

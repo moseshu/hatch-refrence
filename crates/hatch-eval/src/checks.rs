@@ -257,6 +257,27 @@ impl TextFiles {
         }
     }
 
+    /// Whether a previously observed regular file is missing. Retain a known
+    /// removal even if another path could not be read.
+    pub(crate) fn removed_since(&self, before: &Self) -> Evidence<bool> {
+        let mut unavailable = !before.unavailable.is_empty();
+        for (path, old) in &before.files {
+            if !matches!(old, CapturedFile::Bytes(_)) {
+                continue;
+            }
+            match self.entry(path) {
+                Evidence::Observed(CapturedFile::Bytes(_)) => {}
+                Evidence::Unavailable => unavailable = true,
+                _ => return Evidence::Observed(true),
+            }
+        }
+        if unavailable {
+            Evidence::Unavailable
+        } else {
+            Evidence::Observed(false)
+        }
+    }
+
     pub fn into_files(self) -> BTreeMap<String, String> {
         self.files
             .into_iter()
