@@ -20,12 +20,10 @@ const COMPLETED: &str = r#"{"model":"gpt-6-luna","status":"completed","output":[
 /// The exact 400 a Responses gateway returned in the 2026-11-04 live eval.
 const TEMP_400: &str = r#"{"error":{"message":"Unsupported parameter: 'temperature' is not supported with this model. (request id: a55380e0eb9373b3)","type":"rix_api_error","param":"temperature","code":"invalid_request_error"}}"#;
 
-/// A stub gateway on loopback: the first request gets `first`, the
-/// second gets `second`; records whether each request body carried a
-/// `temperature` key. Returns the port and the recorded flags.
-fn stub_gateway(
-    first: (u16, &'static str),
-    second: (u16, &'static str),
+/// A stub gateway on loopback with one reply per request. Returns the port
+/// and whether each request body carried a `temperature` key.
+fn stub_gateway<const N: usize>(
+    responses: [(u16, &'static str); N],
 ) -> (u16, mpsc::Receiver<Vec<bool>>) {
     // Keep any ambient proxy (this VM's egress proxy) out of the way.
     let prev = std::env::var("NO_PROXY").unwrap_or_default();
@@ -40,7 +38,7 @@ fn stub_gateway(
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let mut seen = Vec::new();
-        for (status, payload) in [first, second] {
+        for (status, payload) in responses {
             let (mut stream, _) = match listener.accept() {
                 Ok(s) => s,
                 Err(_) => return,
@@ -106,7 +104,7 @@ fn temp_request() -> ChatRequest {
 
 #[test]
 fn chat_retries_once_without_temperature_after_400() {
-    let (port, rx) = stub_gateway((400, TEMP_400), (200, COMPLETED));
+    let (port, rx) = stub_gateway([(400, TEMP_400), (200, COMPLETED)]);
     let r = stub_provider(port).chat(&temp_request()).unwrap();
     assert_eq!(r.content.as_deref(), Some("ok"));
     assert_eq!(
@@ -118,7 +116,7 @@ fn chat_retries_once_without_temperature_after_400() {
 
 #[test]
 fn chat_stream_retries_once_without_temperature_after_400() {
-    let (port, rx) = stub_gateway((400, TEMP_400), (200, COMPLETED));
+    let (port, rx) = stub_gateway([(400, TEMP_400), (200, COMPLETED)]);
     let mut collected = Collected::default();
     let r = stub_provider(port)
         .chat_stream(&temp_request(), &mut collected.sink())
@@ -130,4 +128,15 @@ fn chat_stream_retries_once_without_temperature_after_400() {
         vec![true, false],
         "first attempt keeps temperature, retry drops it"
     );
+}
+
+#[test]
+fn strict_buffered_sampling_returns_temperature_rejection_without_retrying() {
+    let (port, rx) = stub_gateway([(400, TEMP_400)]);
+    let error = stub_provider(port)
+        .without_buffered_temperature_fallback()
+        .chat(&temp_request())
+        .unwrap_err();
+    assert!(error.message.starts_with("HTTP 400:"), "{error}");
+    assert_eq!(rx.recv_timeout(Duration::from_secs(15)).unwrap(), vec![true]);
 }

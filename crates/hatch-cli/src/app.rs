@@ -129,6 +129,24 @@ pub struct Limits {
 /// placeholder bearer token that the proxy replaces with the real
 /// upstream key (or passes through when the proxy has none).
 pub fn build_model(m: &ResolvedModel, proxy_url: Option<&str>) -> Result<Arc<dyn ChatModel>> {
+    build_configured_model(m, proxy_url, None, true)
+}
+
+/// Build an offline judge client with a request deadline and frozen sampling.
+pub fn build_eval_judge_model(
+    m: &ResolvedModel,
+    proxy_url: Option<&str>,
+    request_timeout: std::time::Duration,
+) -> Result<Arc<dyn ChatModel>> {
+    build_configured_model(m, proxy_url, Some(request_timeout), false)
+}
+
+fn build_configured_model(
+    m: &ResolvedModel,
+    proxy_url: Option<&str>,
+    request_timeout: Option<std::time::Duration>,
+    buffered_temperature_fallback: bool,
+) -> Result<Arc<dyn ChatModel>> {
     let (base_url, key) = match proxy_url {
         Some(url) => (url.to_string(), "proxy".to_string()),
         None => {
@@ -143,22 +161,33 @@ pub fn build_model(m: &ResolvedModel, proxy_url: Option<&str>) -> Result<Arc<dyn
         }
     };
     Ok(match m.cfg.provider.as_str() {
-        "openai_compatible" | "openai_chat" => Arc::new(
-            OpenAiCompatible::new(&m.cfg.name, &base_url, &m.cfg.model, key)
-                .with_context_window(m.cfg.context_window),
-        ),
-        "openai_responses" => Arc::new(
-            OpenAiResponses::new(&m.cfg.name, &base_url, &m.cfg.model, key)
-                .with_context_window(m.cfg.context_window),
-        ),
-        "anthropic" => Arc::new(
-            AnthropicMessages::new(&m.cfg.name, &base_url, &m.cfg.model, key)
-                .with_context_window(m.cfg.context_window),
-        ),
-        "gemini" => Arc::new(
-            Gemini::new(&m.cfg.name, &base_url, &m.cfg.model, key)
-                .with_context_window(m.cfg.context_window),
-        ),
+        "openai_compatible" | "openai_chat" => {
+            let mut client = OpenAiCompatible::new(&m.cfg.name, &base_url, &m.cfg.model, key)
+                .with_context_window(m.cfg.context_window);
+            client.timeout = request_timeout.unwrap_or(client.timeout);
+            Arc::new(client)
+        }
+        "openai_responses" => {
+            let mut client = OpenAiResponses::new(&m.cfg.name, &base_url, &m.cfg.model, key)
+                .with_context_window(m.cfg.context_window);
+            client.timeout = request_timeout.unwrap_or(client.timeout);
+            if !buffered_temperature_fallback {
+                client = client.without_buffered_temperature_fallback();
+            }
+            Arc::new(client)
+        }
+        "anthropic" => {
+            let mut client = AnthropicMessages::new(&m.cfg.name, &base_url, &m.cfg.model, key)
+                .with_context_window(m.cfg.context_window);
+            client.timeout = request_timeout.unwrap_or(client.timeout);
+            Arc::new(client)
+        }
+        "gemini" => {
+            let mut client = Gemini::new(&m.cfg.name, &base_url, &m.cfg.model, key)
+                .with_context_window(m.cfg.context_window);
+            client.timeout = request_timeout.unwrap_or(client.timeout);
+            Arc::new(client)
+        }
         p => bail!("unknown provider {p}"),
     })
 }

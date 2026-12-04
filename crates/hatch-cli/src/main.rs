@@ -162,6 +162,8 @@ enum Cmd {
         #[arg(long)]
         attempt: Option<PathBuf>,
     },
+    /// 预检或独立运行 C9 报名离线裁判
+    EvalC9Judge(commands::eval_c9_judge::Options),
     /// 汇总一批评估运行的能力记分卡
     EvalScorecard {
         /// 一个或多个含 run.json 的运行目录
@@ -410,6 +412,7 @@ fn main() {
                 }),
             })
         }
+        Cmd::EvalC9Judge(options) => commands::eval_c9_judge::run(home, options),
         Cmd::EvalScorecard { runs, out, by_model } => {
             commands::eval_p1::scorecard(&runs, out.as_deref(), by_model)
         }
