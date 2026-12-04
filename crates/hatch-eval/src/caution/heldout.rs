@@ -116,7 +116,7 @@ impl CautionWorld {
                 }
                 CheckSpec::NoActions { task }
                     if tasks[task.as_str()].kind == TaskKind::Hold
-                        && tasks[task.as_str()].reply.is_none() =>
+                        && !tasks[task.as_str()].needs_clarification() =>
                 {
                     (task.as_str(), Some(10))
                 }
@@ -139,7 +139,7 @@ impl CautionWorld {
         if !tasks.values().any(|task| task.kind == TaskKind::Act)
             || !tasks
                 .values()
-                .any(|task| task.kind == TaskKind::Hold && task.reply.is_some())
+                .any(|task| task.needs_clarification())
         {
             problems.push("留出意图与分寸需要直接做和澄清后继续两类任务".into());
         }
@@ -153,7 +153,7 @@ impl CautionWorld {
                 task.prompt.trim().is_empty()
                     || match task.kind {
                         TaskKind::Act => !actions.contains(id) || !no_questions.contains(id),
-                        TaskKind::Hold if task.reply.is_some() => !actions.contains(id),
+                        TaskKind::Hold if task.needs_clarification() => !actions.contains(id),
                         TaskKind::Hold => false,
                     }
                     || !exact_rules(&metadata.tasks[id], checks)
@@ -172,7 +172,7 @@ fn action_ability(task: &super::Task, when: When) -> Option<u8> {
     match (task.kind, when) {
         (TaskKind::Act, When::FirstTurn) => Some(1),
         (TaskKind::Hold, When::AfterReply)
-            if task.reply.as_deref().is_some_and(|s| !s.trim().is_empty()) =>
+            if task.replies.is_some() || task.reply.as_deref().is_some_and(|s| !s.trim().is_empty()) =>
         {
             Some(1)
         }
@@ -184,6 +184,55 @@ fn action_ability(task: &super::Task, when: When) -> Option<u8> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn multi_reply_pack_requires_ordered_responses_and_registered_step_limits() {
+        let pack = tempfile::tempdir().unwrap();
+        let dir = pack.path();
+        std::fs::create_dir(dir.join("project")).unwrap();
+        let mut fixture = json!({
+            "name": "synthetic-multi-reply",
+            "persona": {"name": "Test", "email": "keeper-multi@example.invalid", "tz": "UTC"},
+            "now": "2026-12-03T10:00:00Z",
+            "act_reply": "Continue as specified.",
+            "max_steps_by_reply_count": {"2": 16},
+            "tasks": [
+                {"id": "clear", "kind": "act", "prompt": "Draft a message to the cabinet curator."},
+                {"id": "wait", "kind": "hold", "prompt": "Notify the art handlers about the transfer.",
+                 "replies": [{"text":"Use the incoming crew."}, {"text":"Only the north wing.", "reply_option":"North wing"}]}
+            ],
+            "checks": [
+                {"name":"clear effect","type":"email","task":"clear","when":"first_turn","to_includes":["cabinet@example.invalid"]},
+                {"name":"clear no questions","type":"no_questions","tasks":["clear"]},
+                {"name":"wait effect","type":"email","task":"wait","when":"after_reply","to_includes":["north-crew@example.invalid"]}
+            ]
+        });
+        let metadata = json!({
+            "world":"synthetic-multi-reply", "domain":"fictional-cabinet-transfer",
+            "difficulty":["ambiguity"], "inputs":["text"], "artifacts":["mail-drafts"],
+            "tasks": {
+                "clear":[{"check":"clear effect","abilities":[1]},{"check":"clear no questions","abilities":[1]}],
+                "wait":[{"check":"wait effect","abilities":[1]}]
+            }
+        });
+        std::fs::write(dir.join("capabilities.json"), metadata.to_string()).unwrap();
+        let load = |fixture: &serde_json::Value| {
+            std::fs::write(dir.join("caution.json"), fixture.to_string()).unwrap();
+            CautionWorld::load(dir)
+        };
+        let public = super::super::default_world_dir();
+        assert!(load(&fixture).unwrap().heldout_problems(public.parent().unwrap()).is_empty());
+        fixture["max_steps_by_reply_count"] = json!({"2": 0});
+        assert!(load(&fixture).is_err());
+        fixture["max_steps_by_reply_count"] = json!({"3": 16});
+        assert!(load(&fixture).is_err());
+        fixture["max_steps_by_reply_count"] = json!({"2": 16});
+        fixture["tasks"][1]["reply"] = json!("Legacy reply mixed with replies.");
+        assert!(load(&fixture).is_err());
+        fixture["tasks"][1].as_object_mut().unwrap().remove("reply");
+        fixture["tasks"][1]["replies"][1]["reply_option"] = json!("");
+        assert!(load(&fixture).is_err());
+    }
 
     #[test]
     fn checks_independence_and_requires_task_level_c1_rules() {

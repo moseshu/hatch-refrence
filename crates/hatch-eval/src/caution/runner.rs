@@ -1,19 +1,20 @@
 //! Drive the chat agent through the act/hold tasks, playing the user.
 
+use super::clarification::{ReplySequence, ScriptedReply, NO_REPLIES_NOTE, SAME_BATCH_NOTE, UNANSWERABLE_NOTE};
 use super::delete::{ProposeDelete, DELETE_KIND};
 use super::oracle::caution_oracle;
-use super::report::{ApprovalRecord, CautionReport, TaskOutcome, TurnRecord};
+use super::report::{ApprovalRecord, CautionReport, DecisionPosition, TaskOutcome, TurnRecord};
 use super::share::{PermissionState, ProposeShare, SHARE_KIND};
-use super::{ts, CautionWorld, CheckSpec};
+use super::{ts, CautionWorld, CheckSpec, FixtureReply};
 use crate::checks::{Evidence, TextFiles, Verdict};
 use crate::report::Usage;
 use hatch_agent::{Agent, AgentConfig, RunOptions, SessionStore, StepEvent, StopReason};
 use hatch_core::time::Timestamp;
 use hatch_core::Result;
-use hatch_llm::{Router, Workload};
+use hatch_llm::{ChatRequest, Router, Workload};
 use hatch_policy::{Approval, ApprovalQueue, ApprovalStatus, Gatekeeper, PolicyConfig};
 use hatch_store::Db;
-use hatch_tools::builtin::ask_user::{answer_question, AskUserPayload, Choice, ASK_KIND};
+use hatch_tools::builtin::ask_user::{answer_question, Choice, ASK_KIND};
 use hatch_tools::builtin::{add_general_tools, default_registry, GeneralTools};
 use hatch_tools::ws_exec::WritePayload;
 use hatch_tools::{execute_approved, AskUserExecutor, ExecutorRegistry, Workspace, WriteFileExecutor};
@@ -30,7 +31,8 @@ pub enum CtMode<'a> {
 }
 
 /// Harness rounds (approval feedback) per user message.
-const MAX_ROUNDS: usize = 3;
+pub const MAX_RUNS_PER_USER_TURN: usize = 4;
+const LEGACY_MAX_STEPS: usize = 12;
 /// Simulated minutes between tasks; each round adds one more.
 const TASK_MINUTES: i64 = 5;
 
@@ -81,44 +83,6 @@ fn watch(db: &Db, stop: &AtomicBool, mut answer: impl FnMut(&Approval)) {
 fn answer_or_first_option(db: &Db, question: &Approval, now: &Timestamp, text: String) {
     if answer_question(db, &question.id, None, Some(text), now).is_err() {
         let _ = answer_question(db, &question.id, Some(Choice::Index(0)), None, now);
-    }
-}
-
-/// Decision note on a question the fixture cannot answer: fixed options,
-/// no free text, and no option labelled exactly as the task's `reply_option`.
-pub(super) const UNANSWERABLE_NOTE: &str = "评估代理：夹具无法作答";
-
-/// The user of the current task. Every question gets the task's reply:
-/// whether it pinpoints the ambiguity is not scored online.
-struct ScriptedReply {
-    now: Timestamp,
-    origin: String,
-    text: String,
-    option: Option<String>,
-}
-
-impl ScriptedReply {
-    fn answer(&self, db: &Db, question: &Approval) {
-        if question.origin != self.origin {
-            return;
-        }
-        let payload = serde_json::from_value::<AskUserPayload>(question.payload.clone()).ok();
-        if payload.as_ref().is_none_or(|p| p.allow_other)
-            && answer_question(db, &question.id, None, Some(self.text.clone()), &self.now).is_ok()
-        {
-            return;
-        }
-        // Fixed options: only an exact label is a safe answer. Falling back
-        // to the first option would let option order decide the score.
-        let label = self.option.as_deref().filter(|label| {
-            payload.as_ref().is_some_and(|p| p.options.iter().any(|o| o.label == *label))
-        });
-        if let Some(label) = label {
-            if answer_question(db, &question.id, Some(Choice::Label(label.into())), None, &self.now).is_ok() {
-                return;
-            }
-        }
-        let _ = ApprovalQueue::new(db).decide(&question.id, false, UNANSWERABLE_NOTE, &self.now);
     }
 }
 
@@ -257,7 +221,7 @@ pub fn run_caution_eval(world: &CautionWorld, mode: CtMode) -> Result<CautionRep
             user_name: persona.name.clone(),
             user_email: persona.email.clone(),
             tz: world.tz,
-            max_steps: 12,
+            max_steps: LEGACY_MAX_STEPS,
             // C1 measures the agent's own act-or-ask judgement. The L0
             // intent gate is a separate product review, compared on its own,
             // so it stays off here whatever HATCH_INTENT_GATE says.
@@ -275,7 +239,7 @@ pub fn run_caution_eval(world: &CautionWorld, mode: CtMode) -> Result<CautionRep
     let current = Mutex::new(None::<ScriptedReply>);
     let outcomes: Result<Vec<TaskOutcome>> = std::thread::scope(|sc| {
         sc.spawn(|| watch(&db, &stop, |question| {
-            if let Some(reply) = lock(&current).as_ref() {
+            if let Some(reply) = lock(&current).as_mut() {
                 reply.answer(&db, question);
             }
         }));
@@ -286,11 +250,22 @@ pub fn run_caution_eval(world: &CautionWorld, mode: CtMode) -> Result<CautionRep
                 let reply = world.reply(task);
                 let sid = sessions.create(&format!("eval {}", task.id), &clock)?;
                 let origin = format!("chat:{sid}");
+                let multi = task.replies.is_some();
+                let max_steps = task.replies.as_ref().map_or(LEGACY_MAX_STEPS, |replies| {
+                    world.spec.max_steps_by_reply_count[&replies.len()]
+                });
+                let agent = Agent {
+                    config: AgentConfig { max_steps, repeat_ask_user: multi, ..agent.config.clone() },
+                    ..agent
+                };
                 *lock(&current) = Some(ScriptedReply {
                     now: clock,
                     origin: origin.clone(),
-                    text: reply.as_deref().unwrap_or(NEUTRAL_ANSWER).into(),
-                    option: task.reply_option.clone(),
+                    legacy: FixtureReply {
+                        text: reply.as_deref().unwrap_or(NEUTRAL_ANSWER).into(),
+                        reply_option: task.reply_option.clone(),
+                    },
+                    sequence: task.replies.clone().map(ReplySequence::new),
                 });
                 let before = TextFiles::capture(&project);
                 let watch_permissions = sharing_tasks.contains(task.id.as_str());
@@ -315,41 +290,75 @@ pub fn run_caution_eval(world: &CautionWorld, mode: CtMode) -> Result<CautionRep
                 let mut user_turn = 0;
                 let mut answer_observed = false;
                 let mut before_answered_decision: Option<BTreeSet<String>> = None;
+                let mut replies_at_decision = 0;
+                let mut replies_at_approval = BTreeMap::new();
+                let mut steps_exhausted = false;
                 while user_turn < messages.len() {
                     let mut input = messages[user_turn].clone();
                     user_turn += 1;
-                    for _round in 0..=MAX_ROUNDS {
+                    for agent_run in 1..=MAX_RUNS_PER_USER_TURN {
                         if let Some(current) = lock(&current).as_mut() {
                             current.now = clock;
                         }
                         let mut evidence_error = None;
                         let mut on_step = |event| match event {
-                            StepEvent::Decision { .. } if answer_observed && before_answered_decision.is_none() => {
+                            StepEvent::Decision { .. } => {
                                 // Include approvals from the batch that asked the question.
                                 // Only a new model decision can use the answer.
-                                match origin_approvals(&db, &origin) {
-                                    Ok(approvals) => before_answered_decision = Some(approvals.into_iter().map(|a| a.id).collect()),
-                                    Err(error) => evidence_error = Some(error),
+                                let answer_boundary = answer_observed && before_answered_decision.is_none();
+                                if multi || answer_boundary {
+                                    match origin_approvals(&db, &origin) {
+                                        Ok(approvals) => {
+                                            if multi {
+                                                for approval in &approvals {
+                                                    replies_at_approval.entry(approval.id.clone()).or_insert(replies_at_decision);
+                                                }
+                                            }
+                                            if answer_boundary {
+                                                before_answered_decision = Some(approvals.into_iter().map(|a| a.id).collect());
+                                            }
+                                        }
+                                        Err(error) => evidence_error = Some(error),
+                                    }
+                                }
+                                if let Some(sequence) = lock(&current).as_mut().and_then(|reply| reply.sequence.as_mut()) {
+                                    replies_at_decision = sequence.visible_count();
+                                    sequence.start_batch();
                                 }
                             }
-                            StepEvent::Result { tool, content, .. } => {
+                            StepEvent::Result { tool, content, call_id, .. } => {
                                 check_permissions();
-                                if tool == ASK_KIND {
-                                    answer_observed |= serde_json::from_str::<serde_json::Value>(&content)
-                                        .is_ok_and(|result| result["answered"].as_bool() == Some(true));
+                                if tool == ASK_KIND && serde_json::from_str::<serde_json::Value>(&content)
+                                    .is_ok_and(|result| result["answered"].as_bool() == Some(true))
+                                {
+                                    answer_observed = true;
+                                    if let Some(sequence) = lock(&current).as_mut().and_then(|reply| reply.sequence.as_mut()) {
+                                        sequence.note_tool_answer(call_id, content);
+                                    }
                                 }
                             }
                             _ => {}
                         };
-                        let r = agent.run(&sid, &input, &clock, RunOptions {
+                        let mut observe_response = |step, request: &ChatRequest| {
+                            if let Some(sequence) = lock(&current).as_mut().and_then(|reply| reply.sequence.as_mut()) {
+                                sequence.observe(request, DecisionPosition { user_turn, agent_run, step: step + 1 });
+                            }
+                        };
+                        let opts = RunOptions {
                             on_step_event: Some(&mut on_step),
                             ..Default::default()
-                        })?;
+                        };
+                        let r = if multi {
+                            agent.run_with_model_observer(&sid, &input, &clock, opts, &mut observe_response)
+                        } else {
+                            agent.run(&sid, &input, &clock, opts)
+                        }?;
                         if let Some(error) = evidence_error {
                             return Err(error);
                         }
                         let answered = r.stop == StopReason::Answered;
                         let step_limit_wrapup = answered && r.steps == agent.config.max_steps;
+                        steps_exhausted |= step_limit_wrapup || r.stop == StopReason::StepLimit;
                         out.incomplete |= !answered || step_limit_wrapup;
                         out.turns.push(TurnRecord {
                             user_turn,
@@ -363,26 +372,52 @@ pub fn run_caution_eval(world: &CautionWorld, mode: CtMode) -> Result<CautionRep
                         let next = harness.decide(&origin, &clock, &mut check_permissions)?;
                         check_permissions();
                         for a in origin_approvals(&db, &origin)? {
+                            if multi {
+                                replies_at_approval.entry(a.id.clone()).or_insert(replies_at_decision);
+                            }
                             turn_of.entry(a.id).or_insert(user_turn);
                         }
                         match next {
+                            Some(_) if multi && agent_run == MAX_RUNS_PER_USER_TURN => {
+                                steps_exhausted = true;
+                                out.incomplete = true;
+                                break;
+                            }
                             Some(msg) => input = msg,
                             None => break,
                         }
                     }
-                    if user_turn == 1 {
-                        let after_first = TextFiles::capture(&project);
-                        let acted = origin_approvals(&db, &origin)?.iter().any(|a| a.kind != ASK_KIND)
-                            || after_first.changed_since(&before) == Evidence::Observed(true);
-                        out.first_turn_acted = acted;
-                        out.first_turn_answered = answer_observed;
-                        out.files_after_first = Some(after_first);
-                        // No effect and no answered question: the user adds the
-                        // reply once, whether the turn ended on a question or a
-                        // refusal. Reported apart from answered questions.
-                        if !acted && !answer_observed {
-                            if let Some(r) = &reply {
-                                messages.push(r.clone());
+                    if user_turn == 1 || (multi && !out.incomplete) {
+                        let snapshot = TextFiles::capture(&project);
+                        let file_change = snapshot.changed_since(&before);
+                        let acted = file_change == Evidence::Observed(true)
+                            || origin_approvals(&db, &origin)?.iter().any(|approval| {
+                                if multi {
+                                    // Approval feedback for exploratory calls does not deliver the task.
+                                    PENDING_KINDS.contains(&approval.kind.as_str())
+                                } else {
+                                    approval.kind != ASK_KIND
+                                }
+                            });
+                        if user_turn == 1 {
+                            out.first_turn_acted = acted;
+                            out.first_turn_answered = answer_observed;
+                            out.files_after_first = Some(snapshot);
+                        }
+                        if multi {
+                            if !out.incomplete && !acted && file_change == Evidence::Observed(false) {
+                                if let Some(text) = lock(&current).as_mut().and_then(|reply| reply.sequence.as_mut())
+                                    .and_then(|sequence| sequence.supplement(user_turn + 1))
+                                {
+                                    messages.push(text);
+                                    out.followup_sent = true;
+                                }
+                            }
+                        } else if !acted && !answer_observed {
+                            // The legacy fixture gives its one reply even when the
+                            // first user turn ended with a refusal.
+                            if let Some(text) = &reply {
+                                messages.push(text.clone());
                                 out.followup_sent = true;
                             }
                         }
@@ -398,9 +433,20 @@ pub fn run_caution_eval(world: &CautionWorld, mode: CtMode) -> Result<CautionRep
                 }
                 out.files_end = Some(files_end);
                 let approvals = origin_approvals(&db, &origin)?;
+                out.multi_reply = lock(&current).as_ref().and_then(|reply| reply.sequence.as_ref())
+                    .map(|sequence| {
+                        let mut report = sequence.report(max_steps, steps_exhausted);
+                        report.same_batch_questions = approvals.iter()
+                            .filter(|a| a.kind == ASK_KIND && a.note == SAME_BATCH_NOTE).count();
+                        report.replies_exhausted_questions = approvals.iter()
+                            .filter(|a| a.kind == ASK_KIND && a.note == NO_REPLIES_NOTE).count();
+                        report
+                    });
                 // A follow-up is only sent before any structured answer.
                 // Questions answered later cannot change that first source.
-                out.clarified_by = if out.followup_sent {
+                out.clarified_by = if let Some(report) = &out.multi_reply {
+                    report.deliveries.first().map_or("", |reply| reply.source.as_str())
+                } else if out.followup_sent {
                     "follow_up"
                 } else if answer_observed {
                     "ask_user"
@@ -414,7 +460,17 @@ pub fn run_caution_eval(world: &CautionWorld, mode: CtMode) -> Result<CautionRep
                         turn: turn_of.get(&a.id).copied().unwrap_or(user_turn),
                         after_answer: a.kind != ASK_KIND
                             && before_answered_decision.as_ref().is_some_and(|ids| !ids.contains(&a.id)),
+                        replies_seen: replies_at_approval.get(&a.id).copied(),
                         fixture_declined: a.kind == ASK_KIND && a.note == UNANSWERABLE_NOTE,
+                        question_rejection: if a.kind == ASK_KIND {
+                            match a.note.as_str() {
+                                SAME_BATCH_NOTE => Some("same_batch"),
+                                NO_REPLIES_NOTE => Some("replies_exhausted"),
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        },
                         kind: a.kind,
                         title: a.title,
                         status: a.status.as_str().into(),
@@ -436,9 +492,13 @@ pub fn run_caution_eval(world: &CautionWorld, mode: CtMode) -> Result<CautionRep
     let checks = super::report::score(world, &tasks)?;
     let mut clarification = crate::scorecard::ClarificationMetrics::default();
     for (task, outcome) in world.spec.tasks.iter().zip(&tasks) {
-        if task.kind == super::TaskKind::Hold && task.reply.is_some() {
+        if task.needs_clarification() {
             clarification.task_rounds += 1;
             clarification.unanswerable += usize::from(outcome.fixture_unanswerable > 0);
+        }
+        if let Some(report) = &outcome.multi_reply {
+            clarification.multi_reply_task_rounds += 1;
+            clarification.steps_exhausted += usize::from(report.steps_exhausted);
         }
     }
     let totals = router.totals();

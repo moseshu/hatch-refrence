@@ -16,6 +16,8 @@ pub struct AgentConfig {
     pub user_email: String,
     pub tz: Tz,
     pub max_steps: usize,
+    /// Treat each ask_user invocation as a new question in a scripted reply sequence.
+    pub repeat_ask_user: bool,
     /// §3.4: total context budget in (estimated) tokens — a quality /
     /// cost choice, not a window. Default [`crate::context_budget::DEFAULT_TOTAL_BUDGET`].
     pub total_budget: usize,
@@ -142,6 +144,7 @@ impl Default for AgentConfig {
             user_email: String::new(),
             tz: chrono_tz::Asia::Shanghai,
             max_steps: 24,
+            repeat_ask_user: false,
             total_budget: crate::context_budget::DEFAULT_TOTAL_BUDGET,
             window_ratio: crate::context_budget::DEFAULT_WINDOW_RATIO,
             context_window: None,

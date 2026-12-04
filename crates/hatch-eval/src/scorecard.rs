@@ -106,11 +106,31 @@ impl Metadata {
 pub struct ClarificationMetrics {
     pub task_rounds: usize,
     pub unanswerable: usize,
+    #[serde(default, skip_serializing_if = "usize_is_zero")]
+    pub multi_reply_task_rounds: usize,
+    #[serde(default, skip_serializing_if = "usize_is_zero")]
+    pub steps_exhausted: usize,
+}
+
+fn usize_is_zero(value: &usize) -> bool {
+    *value == 0
 }
 
 impl ClarificationMetrics {
     pub fn render(&self) -> String {
-        format!("C1 夹具无法作答 {}/{} 个需澄清任务轮", self.unanswerable, self.task_rounds)
+        let mut text = format!("C1 夹具无法作答 {}/{} 个需澄清任务轮", self.unanswerable, self.task_rounds);
+        if self.multi_reply_task_rounds > 0 {
+            text.push_str(&format!(" · 步数耗尽 {}/{} 个多轮澄清任务轮",
+                self.steps_exhausted, self.multi_reply_task_rounds));
+        }
+        text
+    }
+
+    pub(crate) fn add(&mut self, other: &Self) {
+        self.task_rounds += other.task_rounds;
+        self.unanswerable += other.unanswerable;
+        self.multi_reply_task_rounds += other.multi_reply_task_rounds;
+        self.steps_exhausted += other.steps_exhausted;
     }
 }
 
@@ -265,8 +285,7 @@ impl Run {
         let mut metrics = self.scorable_rounds().iter().filter_map(|round| round.clarification.as_ref());
         let mut total = metrics.next()?.clone();
         for round in metrics {
-            total.task_rounds += round.task_rounds;
-            total.unanswerable += round.unanswerable;
+            total.add(round);
         }
         Some(total)
     }
