@@ -23,6 +23,7 @@ pub mod daemon_token;
 pub mod digest;
 pub mod doctor;
 pub mod eval;
+pub mod eval_c9_judge;
 pub mod eval_compaction;
 mod eval_heldout;
 mod eval_record;

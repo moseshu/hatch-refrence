@@ -26,6 +26,7 @@ pub struct OpenAiResponses {
     /// Context window in tokens, from static configuration (§3.4).
     /// `None` = the model does not declare one.
     pub context_window: Option<usize>,
+    buffered_temperature_fallback: bool,
 }
 
 impl fmt::Debug for OpenAiResponses {
@@ -48,12 +49,19 @@ impl OpenAiResponses {
             api_key,
             timeout: Duration::from_secs(120),
             context_window: None,
+            buffered_temperature_fallback: true,
         }
     }
 
     /// Declare the model's context window (static configuration, §3.4).
     pub fn with_context_window(mut self, window: Option<usize>) -> Self {
         self.context_window = window;
+        self
+    }
+
+    /// Keep a frozen sampling configuration and one request per buffered attempt.
+    pub fn without_buffered_temperature_fallback(mut self) -> Self {
+        self.buffered_temperature_fallback = false;
         self
     }
 
@@ -235,7 +243,8 @@ impl ChatModel for OpenAiResponses {
         let mut body = self.build_body(req);
         let v = match post_json(&url, &[("Authorization", &auth)], &body, self.timeout) {
             Ok(v) => v,
-            Err(e) if temperature_rejected(&e) && body.get("temperature").is_some() => {
+            Err(e) if self.buffered_temperature_fallback
+                && temperature_rejected(&e) && body.get("temperature").is_some() => {
                 // The backend refuses `temperature`; retry once without it.
                 if let Some(o) = body.as_object_mut() {
                     o.remove("temperature");

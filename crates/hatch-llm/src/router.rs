@@ -231,6 +231,7 @@ pub struct Router {
     default_max_tokens: Option<u32>,
     default_reasoning_effort: Option<String>,
     backoff: Duration,
+    retry_empty_answer: bool,
     /// Prompt-cache TTL per workload (seconds). Only Anthropic honours it.
     cache_ttl: HashMap<Workload, u64>,
     fallback: FallbackTable,
@@ -251,6 +252,7 @@ impl Router {
             default_max_tokens: None,
             default_reasoning_effort: None,
             backoff: Duration::from_millis(800),
+            retry_empty_answer: true,
             cache_ttl: HashMap::new(),
             fallback: FallbackTable::default(),
         }
@@ -289,6 +291,12 @@ impl Router {
 
     pub fn with_backoff(mut self, d: Duration) -> Self {
         self.backoff = d;
+        self
+    }
+
+    /// Disable the blind retry on an empty answer for strict offline judging.
+    pub fn without_empty_answer_retry(mut self) -> Self {
+        self.retry_empty_answer = false;
         self
     }
 
@@ -475,7 +483,7 @@ impl Router {
                 let result = Self::attempt(model, &req, cancel, None);
                 self.observe_attempt(w, &req, model, &result);
                 match result {
-                    Ok(r) if is_empty_answer(&r) && !retried => {
+                    Ok(r) if is_empty_answer(&r) && !retried && self.retry_empty_answer => {
                         // One blind retry: empty answers are often
                         // stochastic (thinking models on tools-free
                         // requests). A second empty stops as Backend.
@@ -587,7 +595,7 @@ impl Router {
                 };
                 self.observe_attempt(w, &req, model, &result);
                 let err = match result {
-                    Ok(r) if is_empty_answer(&r) && !retried && !emitted => {
+                    Ok(r) if is_empty_answer(&r) && !retried && !emitted && self.retry_empty_answer => {
                         retried = true;
                         self.event(format!(
                             "ladder {} level={} empty_answer: {} returned an empty answer, retrying once",

@@ -28,6 +28,7 @@
 //! persistent, lost write response) and checks how the agent copes.
 
 pub mod browser;
+pub mod c9_judge;
 pub mod calibration;
 pub mod caution;
 pub mod checks;
