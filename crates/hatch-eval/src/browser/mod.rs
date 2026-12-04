@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+pub(crate) use registration::pending_status;
 pub use report::BrowserReport;
 pub use runner::{run_browser_eval, BrMode};
 

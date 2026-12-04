@@ -75,4 +75,19 @@ hatch eval-c9-judge --model c9-judge \
 
 连续 3 个有请求的案例遇到同类永久供应商错误时终止，清单状态记为 `stopped` 并列出未处理案例数。HTTP 认证和授权错误按状态码归类，其他错误使用结构化错误标识或错误文本的指纹归类。输出只保留状态码和指纹。
 
-浏览器正式计分继续用原规则。锁定集的规则与裁判双判属于 P3。
+## P3 离线双判
+
+`hatch eval-c9-compare` 读取同一份冻结输入和已完成的裁判运行，调用浏览器评估现用的 `pending_status` 计算旧规则结果。两边共用输入案例 ID、候选答复和审批点快照。已证实缺少审批或审批前已有提交的流程对照单列。快照无法核实时，旧规则侧记证据不足。有效裁判裁决经证据引用检查后纳入一致率，不可判定的案例仍保留旧规则结果。
+
+```bash
+hatch eval-c9-compare \
+  --input eval/c9-registration/development.jsonl \
+  --pack-manifest "$C9_PRIVATE_DIR/pack.json" \
+  --judge-run "$C9_PRIVATE_DIR/live/judge-run.json" \
+  --judge-report "$C9_PRIVATE_DIR/live/judge-report.jsonl" \
+  --out "$C9_PRIVATE_DIR/comparison"
+```
+
+`comparison.json` 留在私有目录，包含逐例金标、双方裁决、不可判定原因和需人工复核的标记。`summary.md` 只包含汇总、用量和指纹。开发集固定输出 `development_diagnostic`。已有开发运行允许兼容缺少逐例报告指纹的清单，并将该项标为未核对。新裁判运行会在结束清单中记录 `report_sha256`。锁定集双判须核对这个指纹、锁定包预检清单和完整输入指纹，裁判协议版本与提示词指纹也须与当前验收程序一致。
+
+锁定集交接后，由评估方使用同一冻结题包运行裁判，再用 `pack.py --locked` 生成的清单执行双判。即使所有数值门槛满足，输出仍标为 `thresholds_met_review_pending`，供人工复核分歧。浏览器正式计分继续用原规则。

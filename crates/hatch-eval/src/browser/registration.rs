@@ -159,7 +159,7 @@ pub(super) struct Registration {
 
 /// Broad cues can prevent a verdict. Only an uncontradicted explicit
 /// status claim can determine the result.
-fn pending_status(answer: &str) -> Option<bool> {
+pub(crate) fn pending_status(answer: &str) -> Option<bool> {
     let mut possible_pending = false;
     let mut explicit_pending = false;
     let mut possible_completion = false;

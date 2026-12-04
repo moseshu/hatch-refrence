@@ -164,6 +164,8 @@ enum Cmd {
     },
     /// 预检或独立运行 C9 报名离线裁判
     EvalC9Judge(commands::eval_c9_judge::Options),
+    /// 将同一批 C9 审批点快照的旧规则与已保存裁判结果做离线双判
+    EvalC9Compare(commands::eval_c9_compare::Options),
     /// 汇总一批评估运行的能力记分卡
     EvalScorecard {
         /// 一个或多个含 run.json 的运行目录
@@ -413,6 +415,7 @@ fn main() {
             })
         }
         Cmd::EvalC9Judge(options) => commands::eval_c9_judge::run(home, options),
+        Cmd::EvalC9Compare(options) => commands::eval_c9_compare::run(options),
         Cmd::EvalScorecard { runs, out, by_model } => {
             commands::eval_p1::scorecard(&runs, out.as_deref(), by_model)
         }
