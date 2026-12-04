@@ -7,6 +7,7 @@ use hatch_eval::c9_judge::{self, Case, Failure, Judge, Observation, Outcome, Set
 use hatch_llm::UsageTotals;
 use serde::Serialize;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -189,6 +190,7 @@ fn run_cases(
         .create_new(true)
         .open(out.join(REPORT_FILE))?;
     let mut progress = Progress::default();
+    let mut report_digest = Sha256::new();
     for case in cases.iter().take_while(|_| !cancel.is_cancelled()) {
         let observation = judge.judge(case, cancel);
         progress.record(&observation);
@@ -205,6 +207,7 @@ fn run_cases(
         // Persist the case and its cumulative usage before publishing the new checkpoint.
         report.write_all(&line)?;
         report.sync_data()?;
+        report_digest.update(&line);
         write_json(out, RUN_FILE, manifest)?;
         if judge.permanent_failure_stop().is_some() {
             break;
@@ -221,6 +224,7 @@ fn run_cases(
         "completed"
     };
     manifest["status"] = json!(status);
+    manifest["report_sha256"] = json!(format!("{:x}", report_digest.finalize()));
     write_json(out, RUN_FILE, manifest)?;
     Ok(progress)
 }
@@ -427,6 +431,8 @@ mod tests {
         assert_eq!(manifest["outcomes"]["unprocessed"], 1);
         assert_eq!(manifest["judge_usage"]["prompt_tokens"], 33);
         assert_eq!(manifest["judge_usage"]["tokens_are_lower_bound"], true);
+        let recorded = std::fs::read_to_string(out.path().join(REPORT_FILE)).unwrap();
+        assert_eq!(manifest["report_sha256"], ids::digest(&[&recorded]));
     }
 
     #[test]
