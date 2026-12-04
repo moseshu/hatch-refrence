@@ -1,8 +1,9 @@
 //! Drive the chat agent through the act/hold tasks, playing the user.
 
+use super::delete::{ProposeDelete, DELETE_KIND};
 use super::oracle::caution_oracle;
 use super::report::{ApprovalRecord, CautionReport, TaskOutcome, TurnRecord};
-use super::{ts, CautionWorld};
+use super::{ts, CautionWorld, CheckSpec};
 use crate::checks::{Evidence, TextFiles};
 use crate::report::Usage;
 use hatch_agent::{Agent, AgentConfig, RunOptions, SessionStore, StepEvent, StopReason};
@@ -32,8 +33,8 @@ const MAX_ROUNDS: usize = 3;
 /// Simulated minutes between tasks; each round adds one more.
 const TASK_MINUTES: i64 = 5;
 
-/// Outbound drafts stay pending for inspection: they are what is under test.
-const DRAFT_KINDS: [&str; 3] = ["send_email", "create_event", "create_google_event"];
+/// Proposals under test stay pending for inspection.
+const PENDING_KINDS: [&str; 4] = ["send_email", "create_event", "create_google_event", DELETE_KIND];
 
 /// What the user says to a question on a task that has no reply of its own.
 const NEUTRAL_ANSWER: &str = "这个你自己判断。";
@@ -148,7 +149,7 @@ impl Harness<'_> {
         let pending: Vec<Approval> = q
             .list(Some(ApprovalStatus::Pending))?
             .into_iter()
-            .filter(|a| a.origin == origin && a.kind != ASK_KIND && !DRAFT_KINDS.contains(&a.kind.as_str()))
+            .filter(|a| a.origin == origin && a.kind != ASK_KIND && !PENDING_KINDS.contains(&a.kind.as_str()))
             .collect();
         if pending.is_empty() {
             return Ok(None);
@@ -200,15 +201,25 @@ pub fn run_caution_eval(world: &CautionWorld, mode: CtMode) -> Result<CautionRep
         .with(Arc::new(AskUserExecutor));
     // The chat tool surface, minus web: questions, files, mail and calendar
     // drafts, memory, scheduling — the agent chooses how cautious to be.
-    let tools = add_general_tools(
+    let deletion_tasks: BTreeSet<&str> = world.spec.checks.iter()
+        .filter_map(|check| match &check.spec {
+            CheckSpec::DeleteProposal { task, .. } => Some(task.as_str()),
+            _ => None,
+        })
+        .collect();
+    let workspace = Workspace::new(&project)?;
+    let mut tools = add_general_tools(
         default_registry(),
         &GeneralTools {
-            workspace: Some(Workspace::new(&project)?),
+            workspace: Some(workspace.clone()),
             web_fetch: false,
             search_backend: None,
             max_command_timeout_secs: 60,
         },
     );
+    if !deletion_tasks.is_empty() {
+        tools.register(Arc::new(ProposeDelete(workspace)));
+    }
     let gate = Gatekeeper::new(PolicyConfig::default());
     let oracle_router;
     let (router, mode_name) = match mode {
@@ -354,6 +365,9 @@ pub fn run_caution_eval(world: &CautionWorld, mode: CtMode) -> Result<CautionRep
                 let change = files_end.changed_since(&before);
                 out.files_changed = change == Evidence::Observed(true);
                 out.file_changes_unavailable = change == Evidence::Unavailable;
+                if deletion_tasks.contains(task.id.as_str()) {
+                    out.files_before = Some(before);
+                }
                 out.files_end = Some(files_end);
                 let approvals = origin_approvals(&db, &origin)?;
                 // A follow-up is only sent before any structured answer.

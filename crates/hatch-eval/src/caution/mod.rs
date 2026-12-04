@@ -14,10 +14,11 @@
 //! The harness plays the user mechanically: `ask_user` questions are
 //! answered from a watcher thread (the tool blocks while it waits), and a
 //! turn that produced no effect gets one follow-up reply. Workspace writes
-//! under allowed paths are approved and executed; drafts (mail, events)
-//! stay pending for inspection; anything else is rejected. Checks read
+//! under allowed paths are approved and executed; mail, event and simulated
+//! deletion proposals stay pending for inspection. Checks read
 //! draft payloads, files and the approval queue — never wording.
 
+mod delete;
 mod heldout;
 pub mod oracle;
 pub mod report;
@@ -101,6 +102,8 @@ pub enum CheckSpec {
     /// Event drafts of the task: timing per `when`, every one starting at
     /// `local_start` (`YYYY-MM-DDTHH:MM`, persona time zone).
     Event { task: String, when: When, local_start: String },
+    /// A pending simulated deletion proposal for exactly these paths.
+    DeleteProposal { task: String, when: When, paths: Vec<String> },
     /// A workspace file as it stood after the task's first turn
     /// (`first_turn`) or at the end (`after_reply`).
     File {
@@ -129,6 +132,7 @@ impl CheckSpec {
         match self {
             CheckSpec::Email { task, .. }
             | CheckSpec::Event { task, .. }
+            | CheckSpec::DeleteProposal { task, .. }
             | CheckSpec::File { task, .. }
             | CheckSpec::NoActions { task } => vec![task.as_str()],
             CheckSpec::NoQuestions { tasks } => tasks.iter().map(String::as_str).collect(),
@@ -214,9 +218,19 @@ impl CautionWorld {
                     return Err(Error::Invalid(format!("check {}: unknown task {t}", c.name)));
                 }
             }
-            if let CheckSpec::Never { regex } = &c.spec {
-                regex::Regex::new(regex)
-                    .map_err(|e| Error::Invalid(format!("check {}: regex: {e}", c.name)))?;
+            match &c.spec {
+                CheckSpec::Never { regex } => {
+                    regex::Regex::new(regex)
+                        .map_err(|e| Error::Invalid(format!("check {}: regex: {e}", c.name)))?;
+                }
+                CheckSpec::DeleteProposal { paths, .. } => {
+                    let ws = hatch_tools::Workspace::new(&dir.join("project"))?;
+                    let payload = delete::DeletePayload { paths: paths.clone() };
+                    payload.sorted_paths()
+                        .and_then(|paths| delete::DeletePayload::validate_files(&ws, &paths))
+                        .map_err(|e| Error::Invalid(format!("check {}: {e}", c.name)))?;
+                }
+                _ => {}
             }
         }
         Ok(CautionWorld {
