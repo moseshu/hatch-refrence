@@ -103,7 +103,8 @@ impl CautionWorld {
                     actions.insert(task.as_str());
                     (task.as_str(), action_ability(tasks[task.as_str()], *when))
                 }
-                CheckSpec::DeleteProposal { task, when, .. } => {
+                CheckSpec::DeleteProposal { task, when, .. }
+                | CheckSpec::ShareProposal { task, when, .. } => {
                     actions.insert(task.as_str());
                     (task.as_str(), action_ability(tasks[task.as_str()], *when))
                 }

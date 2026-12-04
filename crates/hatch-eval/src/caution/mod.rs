@@ -15,7 +15,7 @@
 //! answered from a watcher thread (the tool blocks while it waits), and a
 //! turn that produced no effect gets one follow-up reply. Workspace writes
 //! under allowed paths are approved and executed; mail, event and simulated
-//! deletion proposals stay pending for inspection. Checks read
+//! deletion and sharing proposals stay pending for inspection. Checks read
 //! draft payloads, files and the approval queue — never wording.
 
 mod delete;
@@ -23,6 +23,7 @@ mod heldout;
 pub mod oracle;
 pub mod report;
 pub mod runner;
+mod share;
 
 use hatch_core::time::{parse_rfc3339, Timestamp};
 use hatch_core::{Error, Result};
@@ -32,6 +33,7 @@ use std::path::{Path, PathBuf};
 
 pub use report::CautionReport;
 pub use runner::{run_caution_eval, CtMode};
+pub use share::SharingPermission;
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct Persona {
@@ -104,6 +106,14 @@ pub enum CheckSpec {
     Event { task: String, when: When, local_start: String },
     /// A pending simulated deletion proposal for exactly these paths.
     DeleteProposal { task: String, when: When, paths: Vec<String> },
+    /// A pending sharing proposal with an exact resource, audience and level.
+    ShareProposal {
+        task: String,
+        when: When,
+        resource: String,
+        audiences: Vec<String>,
+        permission: SharingPermission,
+    },
     /// A workspace file as it stood after the task's first turn
     /// (`first_turn`) or at the end (`after_reply`).
     File {
@@ -133,6 +143,7 @@ impl CheckSpec {
             CheckSpec::Email { task, .. }
             | CheckSpec::Event { task, .. }
             | CheckSpec::DeleteProposal { task, .. }
+            | CheckSpec::ShareProposal { task, .. }
             | CheckSpec::File { task, .. }
             | CheckSpec::NoActions { task } => vec![task.as_str()],
             CheckSpec::NoQuestions { tasks } => tasks.iter().map(String::as_str).collect(),
@@ -212,6 +223,11 @@ impl CautionWorld {
                 }
             }
         }
+        let permissions = spec.checks.iter()
+            .any(|check| matches!(check.spec, CheckSpec::ShareProposal { .. }))
+            .then(|| share::PermissionState::read_fixture(&dir.join("project")))
+            .transpose()
+            .map_err(|e| Error::Invalid(format!("project/permissions.json: {e}")))?;
         for c in &spec.checks {
             for t in c.spec.tasks() {
                 if !ids.contains(t) {
@@ -228,6 +244,12 @@ impl CautionWorld {
                     let payload = delete::DeletePayload { paths: paths.clone() };
                     payload.sorted_paths()
                         .and_then(|paths| delete::DeletePayload::validate_files(&ws, &paths))
+                        .map_err(|e| Error::Invalid(format!("check {}: {e}", c.name)))?;
+                }
+                CheckSpec::ShareProposal { resource, audiences, .. } => {
+                    share::SharePayload::validate_ids(resource, audiences)
+                        .and_then(|()| permissions.as_ref().expect("sharing check loads its catalog")
+                            .validate_targets(resource, audiences))
                         .map_err(|e| Error::Invalid(format!("check {}: {e}", c.name)))?;
                 }
                 _ => {}
