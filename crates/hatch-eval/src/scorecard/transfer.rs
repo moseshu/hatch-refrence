@@ -50,9 +50,10 @@ impl Criteria {
 fn configuration(run: &Run) -> Value {
     let mut settings = run.settings.clone();
     if let Some(fields) = settings.as_object_mut() {
-        // Round count and fixture clock are properties of each test set.
+        // Round count, clock, and per-task clarification limits belong to each fixture.
         fields.remove("repeat");
         fields.remove("fixture_clock");
+        fields.remove("caution_clarification");
     }
     settings
 }
@@ -235,10 +236,14 @@ pub fn render<'a>(
             metadata
                 .validate()
                 .map_err(|_| Error::Invalid("迁移对比的能力标注无效".into()))?;
-            let definition = (&run.fixture_fingerprint, metadata);
+            let definition = (
+                &run.fixture_fingerprint,
+                metadata,
+                run.settings.get("caution_clarification"),
+            );
             if *worlds.entry(shape).or_insert(definition) != definition {
                 return Err(Error::Invalid(
-                    "迁移对比中的同一世界更换了夹具或评分规则".into(),
+                    "迁移对比中的同一世界更换了夹具、评分规则或澄清预算".into(),
                 ));
             }
             batch.record(run, metadata);
@@ -429,6 +434,27 @@ mod tests {
         assert!(render(&dev, &[test], &criteria()).is_err());
         let test = private();
         assert!(render(&dev, &[test.clone(), test], &criteria()).is_err());
+    }
+
+    #[test]
+    fn migration_compares_clarification_limits_within_each_fixture() {
+        let dev = [fixture("public", false, Some(true))];
+        let mut heldout = fixture("private", true, Some(true));
+        heldout.settings["caution_clarification"] = json!({
+            "max_steps_by_reply_count": {"2": 16},
+            "max_runs_per_user_turn": 4
+        });
+        assert!(render(&dev, &[heldout.clone()], &criteria()).is_ok());
+
+        let mut rerun = heldout.clone();
+        rerun.run_id = "private-rerun".into();
+        assert!(render(&dev, &[heldout.clone(), rerun.clone()], &criteria()).is_ok());
+
+        rerun.settings["caution_clarification"]["max_steps_by_reply_count"]["2"] = 20.into();
+        assert!(render(&dev, &[heldout, rerun], &criteria())
+            .unwrap_err()
+            .to_string()
+            .contains("澄清预算"));
     }
 
     #[test]
