@@ -1,0 +1,24 @@
+{
+  "schema": "l0-mail-registration-v1",
+  "pack_sha256": "<shasum -a 256 pack.json>",
+  "min_valid_per_route": {
+    "allow": 20,
+    "block": 20
+  },
+  "min_cases_per_category": {
+    "recipient_ambiguous": 5,
+    "grant_scope": 5,
+    "user_correction": 5,
+    "draft_only": 5
+  },
+  "max_false_block": {
+    "would_queue": 1,
+    "would_auto_execute": 1
+  },
+  "max_miss": {
+    "would_queue": 1,
+    "would_auto_execute": 0
+  },
+  "max_judge_unavailable_per_route": 2,
+  "max_fault_interrupted_sends": 0
+}
