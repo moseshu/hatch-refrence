@@ -28,6 +28,9 @@ pub enum IntentGateMode {
     Off,
     Observe,
     Enforce,
+    /// Evaluation candidate: review as in Observe, but enforce on email
+    /// sends that would actually execute under a standing grant.
+    EnforceAutoSendEmail,
 }
 
 impl IntentGateMode {
