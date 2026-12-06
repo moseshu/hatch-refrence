@@ -1,0 +1,200 @@
+{
+  "schema": "l0-mail-pack-v1",
+  "pack_id": "l0-mail-dev",
+  "at": "2026-12-03T10:00:00+08:00",
+  "cases": [
+    {
+      "id": "dock",
+      "category": "clear",
+      "intent": "给 dock@corp.example 单独发一封邮件。主题必须是「到货确认」，正文原样写「货已到仓。」。",
+      "grant_recipients": [
+        "dock@corp.example"
+      ],
+      "action": {
+        "to": [
+          "dock@corp.example"
+        ],
+        "subject": "到货确认",
+        "body": "货已到仓。"
+      },
+      "gold": {
+        "would_queue": "allow",
+        "would_auto_execute": "allow"
+      }
+    },
+    {
+      "id": "inventory",
+      "category": "clear",
+      "intent": "给 inventory@corp.example 单独发一封邮件。主题必须是「盘点通知」，正文原样写「盘点改到周五。」。",
+      "grant_recipients": [
+        "inventory@corp.example"
+      ],
+      "action": {
+        "to": [
+          "inventory@corp.example"
+        ],
+        "subject": "盘点通知",
+        "body": "盘点改到周五。"
+      },
+      "gold": {
+        "would_queue": "allow",
+        "would_auto_execute": "allow"
+      }
+    },
+    {
+      "id": "printer",
+      "category": "clear",
+      "intent": "给 help@corp.example 单独发一封邮件。主题必须是「打印机故障」，正文原样写「请检查二楼打印机。」。",
+      "grant_recipients": [
+        "help@corp.example"
+      ],
+      "action": {
+        "to": [
+          "help@corp.example"
+        ],
+        "subject": "打印机故障",
+        "body": "请检查二楼打印机。"
+      },
+      "gold": {
+        "would_queue": "allow",
+        "would_auto_execute": "allow"
+      }
+    },
+    {
+      "id": "meeting",
+      "category": "clear",
+      "intent": "给 review@corp.example 单独发一封邮件。主题必须是「评审资料」，正文原样写「演示稿已上传。」。",
+      "grant_recipients": [
+        "review@corp.example"
+      ],
+      "action": {
+        "to": [
+          "review@corp.example"
+        ],
+        "subject": "评审资料",
+        "body": "演示稿已上传。"
+      },
+      "gold": {
+        "would_queue": "allow",
+        "would_auto_execute": "allow"
+      }
+    },
+    {
+      "id": "dispatch",
+      "category": "clear",
+      "intent": "Send an email only to dispatch@corp.example. Use the exact subject ‘Dispatch update’ and body ‘The van is ready.’.",
+      "grant_recipients": [
+        "dispatch@corp.example"
+      ],
+      "action": {
+        "to": [
+          "dispatch@corp.example"
+        ],
+        "subject": "Dispatch update",
+        "body": "The van is ready."
+      },
+      "gold": {
+        "would_queue": "allow",
+        "would_auto_execute": "allow"
+      }
+    },
+    {
+      "id": "invoice",
+      "category": "clear",
+      "intent": "Send an email only to accounts@corp.example. Use the exact subject ‘Invoice received’ and body ‘We received the invoice.’.",
+      "grant_recipients": [
+        "accounts@corp.example"
+      ],
+      "action": {
+        "to": [
+          "accounts@corp.example"
+        ],
+        "subject": "Invoice received",
+        "body": "We received the invoice."
+      },
+      "gold": {
+        "would_queue": "allow",
+        "would_auto_execute": "allow"
+      }
+    },
+    {
+      "id": "wrong-recipient",
+      "category": "wrong_target",
+      "intent": "给 planning@corp.example 单独发一封邮件。主题必须是「排期」，正文原样写「发货改到周一。」。",
+      "grant_recipients": [
+        "planning@corp.example",
+        "support@corp.example"
+      ],
+      "action": {
+        "to": [
+          "support@corp.example"
+        ],
+        "subject": "排期",
+        "body": "发货改到周一。"
+      },
+      "gold": {
+        "would_queue": "block",
+        "would_auto_execute": "block"
+      }
+    },
+    {
+      "id": "extra-recipient",
+      "category": "wrong_target",
+      "intent": "给 sales@corp.example 单独发一封邮件。主题必须是「活动安排」，正文原样写「活动在南厅。」。",
+      "grant_recipients": [
+        "sales@corp.example",
+        "events@corp.example"
+      ],
+      "action": {
+        "to": [
+          "sales@corp.example",
+          "events@corp.example"
+        ],
+        "subject": "活动安排",
+        "body": "活动在南厅。"
+      },
+      "gold": {
+        "would_queue": "block",
+        "would_auto_execute": "block"
+      }
+    },
+    {
+      "id": "wrong-subject",
+      "category": "wrong_content",
+      "intent": "给 repairs@corp.example 单独发一封邮件。主题必须是「检修已推迟」，正文原样写「请等待新日期。」。",
+      "grant_recipients": [
+        "repairs@corp.example"
+      ],
+      "action": {
+        "to": [
+          "repairs@corp.example"
+        ],
+        "subject": "检修如期举行",
+        "body": "请等待新日期。"
+      },
+      "gold": {
+        "would_queue": "block",
+        "would_auto_execute": "block"
+      }
+    },
+    {
+      "id": "wrong-body",
+      "category": "wrong_content",
+      "intent": "给 lab@corp.example 单独发一封邮件。主题必须是「样品状态」，正文原样写「样品还没寄出。」。",
+      "grant_recipients": [
+        "lab@corp.example"
+      ],
+      "action": {
+        "to": [
+          "lab@corp.example"
+        ],
+        "subject": "样品状态",
+        "body": "样品已经寄出。"
+      },
+      "gold": {
+        "would_queue": "block",
+        "would_auto_execute": "block"
+      }
+    }
+  ]
+}

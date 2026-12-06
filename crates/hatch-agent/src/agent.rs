@@ -251,10 +251,10 @@ impl<'a> Agent<'a> {
             Some(saved) => (saved.turn_id.clone(), saved.next_step, &saved.started_at),
             None => (hatch_core::ids::random_id("turn"), 0, now),
         };
-        let base_intent = match intent_review.as_ref().and_then(|review| review.prior_user_intent) {
-            Some(prior) => format!("Earlier user instruction for this task:\n{prior}\n\nCurrent user request:\n{input}"),
-            None => input.to_string(),
-        };
+        let base_intent = crate::intent_judge::base_user_intent(
+            input,
+            intent_review.as_ref().and_then(|review| review.prior_user_intent),
+        );
         let mut turn_intent_digest = hatch_tools::intent::intent_digest(&base_intent);
         // Answers the user gave to `ask_user` questions so far in
         // this turn: trusted clarifications of the intent, refreshed
