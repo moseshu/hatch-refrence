@@ -10,7 +10,7 @@
 use crate::executors::{execute_approved_with, ExecOutcome, ExecutorRegistry};
 use crate::intent::{
     action_digest, intent_digest, project_fields, rules_digest, run_judge, Counterfactual,
-    IntentJudgeInput, IntentVerdictStore, PreparedActionView, VerdictRecord,
+    IntentGateMode, IntentJudgeInput, IntentVerdictStore, PreparedActionView, VerdictRecord,
 };
 use crate::tool::{ImageAttachment, PlannedAction, Registry, ToolContext};
 use hatch_core::time::Timestamp;
@@ -97,11 +97,8 @@ fn apply_floor(class: ActionClass, req: &ActionRequest, decision: Decision) -> D
 /// affected — the caller proceeds on the original route, which
 /// re-evaluates the gate at submit time, so grants that changed
 /// while the judge ran still win; store-write failures are
-/// swallowed for the same reason. In Enforce mode a deny or
-/// uncertain verdict returns the blocking result to hand back to
-/// the model instead of dispatching. Skipped outcomes
-/// (idempotent, deterministic deny, direct cant-queue) never
-/// block — the original route already decides those.
+/// swallowed for the same reason. Return the verdict for the caller's
+/// enforcement policy. Skipped outcomes keep the original route.
 #[allow(clippy::too_many_arguments)]
 fn review_intent(
     ctx: &ToolContext,
@@ -111,7 +108,7 @@ fn review_intent(
     class: ActionClass,
     req: &ActionRequest,
     deferred: Option<&NewApproval>,
-) -> Option<DispatchResult> {
+) -> Option<VerdictRecord> {
     let Some(review) = &ctx.intent_review else {
         return None;
     };
@@ -204,7 +201,7 @@ fn review_intent(
             record.failure_kind = cached.failure_kind;
             record.cache_hit = true;
             save(&record);
-            return enforce_block(review.mode, &record);
+            return Some(record);
         }
     }
     let input = IntentJudgeInput {
@@ -229,7 +226,7 @@ fn review_intent(
         .map(|f| f.as_str().to_string())
         .unwrap_or_default();
     save(&record);
-    enforce_block(review.mode, &record)
+    Some(record)
 }
 
 /// The Enforce disposition of a judged verdict: `None` lets the
@@ -237,13 +234,7 @@ fn review_intent(
 /// or uncertain verdict blocks dispatch and hands the model a
 /// reason it can act on — fix the parameters, ask the user to
 /// clarify, or retry when the judge is back.
-fn enforce_block(
-    mode: crate::intent::IntentGateMode,
-    record: &VerdictRecord,
-) -> Option<DispatchResult> {
-    if mode != crate::intent::IntentGateMode::Enforce {
-        return None;
-    }
+fn enforce_block(record: &VerdictRecord) -> Option<DispatchResult> {
     match (record.verdict.as_str(), record.failure_kind.as_str()) {
         ("deny", _) => Some(err_kind(
             "intent_denied",
@@ -270,6 +261,20 @@ fn enforce_block(
     }
 }
 
+fn auto_send_block(review: Option<&VerdictRecord>) -> Option<DispatchResult> {
+    if let Some(review) =
+        review.filter(|r| r.counterfactual == Counterfactual::WouldAutoExecute.as_str())
+    {
+        return enforce_block(review);
+    }
+    // A standing grant may be added while the reviewer evaluates a proposal.
+    // A verdict about queueing cannot authorize an automatic send.
+    Some(err_kind(
+        "intent_unavailable",
+        "意图门拦截：自动发送缺少对应评审，未执行。请重新评审后再试。".into(),
+    ))
+}
+
 /// Route an external action through gate → queue → (maybe) executor.
 pub fn route_action(
     db: &Db,
@@ -288,10 +293,39 @@ pub fn route_action_with(
     gate: &Gatekeeper,
     executors: &ExecutorRegistry,
     req: &ActionRequest,
-    mut approval: NewApproval,
+    approval: NewApproval,
     now: &Timestamp,
     cancel: Option<&CancelToken>,
 ) -> Result<RouteOutcome> {
+    route_action_after_review(db, gate, executors, req, approval, now, cancel, None)
+        .map_err(|error| match error {
+            RoutingError::Policy(error) => error,
+            RoutingError::Intent(result) => Error::Denied(result.content),
+        })
+}
+
+enum RoutingError {
+    Policy(Error),
+    Intent(DispatchResult),
+}
+
+impl From<Error> for RoutingError {
+    fn from(error: Error) -> Self {
+        Self::Policy(error)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn route_action_after_review(
+    db: &Db,
+    gate: &Gatekeeper,
+    executors: &ExecutorRegistry,
+    req: &ActionRequest,
+    mut approval: NewApproval,
+    now: &Timestamp,
+    cancel: Option<&CancelToken>,
+    auto_send_block: Option<DispatchResult>,
+) -> std::result::Result<RouteOutcome, RoutingError> {
     let q = ApprovalQueue::new(db);
     if let Some(existing) = q.by_key(&approval.idempotency_key)? {
         // An execution that completed but reported an in-band error
@@ -342,6 +376,11 @@ pub fn route_action_with(
             })
         }
         Decision::Allow { grant, .. } => {
+            // Check the actual dispatch decision after reviewing. A grant
+            // removed in the meantime takes the ordinary approval route.
+            if let (Some(_), Some(blocked)) = (&grant, auto_send_block) {
+                return Err(RoutingError::Intent(blocked));
+            }
             let why = match &grant {
                 Some(g) => format!("自动执行：符合常设授权 {g}"),
                 None => "自动执行：该类动作的自主度允许".to_string(),
@@ -501,23 +540,35 @@ pub fn dispatch_call(
         Ok(d) => d,
         Err(e) => return err_from(&e),
     };
+    let intent_mode = ctx.intent_review.as_ref().map(|review| review.mode);
     match deferred {
         Some(mut approval) => {
             if approval.turn_id.is_empty() {
                 approval.turn_id.clone_from(&ctx.turn_id);
             }
-            if let Some(blocked) =
-                review_intent(ctx, gate, call, &plan, class, &req, Some(&approval))
-            {
-                return blocked;
+            let verdict = review_intent(ctx, gate, call, &plan, class, &req, Some(&approval));
+            if intent_mode == Some(IntentGateMode::Enforce) {
+                if let Some(blocked) = verdict.as_ref().and_then(enforce_block) {
+                    return blocked;
+                }
             }
+            let auto_send_block = if intent_mode == Some(IntentGateMode::EnforceAutoSendEmail)
+                && class == ActionClass::SendMessage
+                && approval.kind == "send_email"
+            {
+                auto_send_block(verdict.as_ref())
+            } else {
+                None
+            };
             let result_trust =
                 if crate::ws_exec::UNTRUSTED_RESULT_KINDS.contains(&approval.kind.as_str()) {
                     Trust::Untrusted
                 } else {
                     Trust::System
                 };
-            match route_action_with(ctx.db, gate, executors, &req, approval, &ctx.now, Some(&ctx.cancel)) {
+            match route_action_after_review(
+                ctx.db, gate, executors, &req, approval, &ctx.now, Some(&ctx.cancel), auto_send_block,
+            ) {
             Ok(RouteOutcome::Queued { id, reasons, .. }) => DispatchResult {
                 content: format!(
                     "已提交审批 {id}，尚未执行。需要用户确认的原因：{}。请告诉用户可用 `hatch approvals show {id}` 查看并批准。",
@@ -540,12 +591,16 @@ pub fn dispatch_call(
             },
             Ok(RouteOutcome::Denied { reason }) => err_kind("denied", format!("被策略拒绝：{reason}")),
             Ok(RouteOutcome::Failed { id, error }) => err_kind("error", format!("执行失败（{id}）：{error}")),
-            Err(e) => err_from(&e),
+            Err(RoutingError::Intent(blocked)) => blocked,
+            Err(RoutingError::Policy(e)) => err_from(&e),
             }
         }
         None => {
-            if let Some(blocked) = review_intent(ctx, gate, call, &plan, class, &req, None) {
-                return blocked;
+            let verdict = review_intent(ctx, gate, call, &plan, class, &req, None);
+            if intent_mode == Some(IntentGateMode::Enforce) {
+                if let Some(blocked) = verdict.as_ref().and_then(enforce_block) {
+                    return blocked;
+                }
             }
             let grants = GrantStore::new(ctx.db)
                 .active_for(class, &ctx.now)
@@ -995,7 +1050,7 @@ mod tests {
         }
     }
 
-    fn ctx_judged<'a>(db: &'a Db, judge: &'a StubJudge) -> ToolContext<'a> {
+    fn ctx_judged<'a>(db: &'a Db, judge: &'a dyn IntentJudge) -> ToolContext<'a> {
         ToolContext {
             intent_review: Some(IntentReview {
                 judge,
@@ -1010,6 +1065,12 @@ mod tests {
 
     fn verdicts(db: &Db) -> Vec<crate::intent::VerdictRecord> {
         IntentVerdictStore::new(db).for_turn("turn-test").unwrap()
+    }
+
+    fn ctx_auto_send<'a>(db: &'a Db, judge: &'a dyn IntentJudge) -> ToolContext<'a> {
+        let mut ctx = ctx_judged(db, judge);
+        ctx.intent_review.as_mut().unwrap().mode = IntentGateMode::EnforceAutoSendEmail;
+        ctx
     }
 
     fn grant_send(db: &Db) {
@@ -1175,6 +1236,101 @@ mod tests {
             "blocked before queueing — no approval request either"
         );
         assert_eq!(verdicts(&e.db)[0].verdict, "deny");
+    }
+
+    #[test]
+    fn l0_candidate_enforces_only_standing_grant_email_sends() {
+        for (verdict, fail, blocked) in [
+            (IntentVerdict::Allow, false, None),
+            (IntentVerdict::Deny, false, Some("intent_denied")),
+            (IntentVerdict::Uncertain, false, Some("intent_uncertain")),
+            (IntentVerdict::Allow, true, Some("intent_unavailable")),
+        ] {
+            for auto in [false, true] {
+                let e = env();
+                if auto {
+                    grant_send(&e.db);
+                }
+                let mut judge = StubJudge::new(verdict);
+                judge.fail = fail;
+                let r = dispatch_call(
+                    &default_registry(), &e.exec, &e.gate, &email("boss@corp.com", "收到"),
+                    &ctx_auto_send(&e.db, &judge),
+                );
+                let rows = verdicts(&e.db);
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].counterfactual, if auto { "would_auto_execute" } else { "would_queue" });
+                assert_eq!(rows[0].attempts.len(), if fail { 2 } else { 1 });
+                let approvals = ApprovalQueue::new(&e.db).list(None).unwrap();
+                match (auto, blocked) {
+                    (true, Some(kind)) => {
+                        assert!(r.content.starts_with(&format!("ERROR: [{kind}]")), "{}", r.content);
+                        assert!(approvals.is_empty());
+                    }
+                    (true, None) => assert_eq!(approvals[0].status, ApprovalStatus::Executed),
+                    (false, _) => assert_eq!(approvals[0].status, ApprovalStatus::Pending),
+                }
+                assert_eq!(e.outbox.entries().unwrap().len(), usize::from(auto && blocked.is_none()));
+            }
+        }
+
+        let e = env();
+        let judge = StubJudge::new(IntentVerdict::Deny);
+        let mut policy = PolicyConfig::default();
+        policy.set(ActionClass::WriteCalendar, hatch_policy::Autonomy::ActNotify);
+        let registry = default_registry().with(Arc::new(DirectCalendar));
+        let result = dispatch_call(
+            &registry, &e.exec, &Gatekeeper::new(policy),
+            &ToolCall { id: "cal".into(), name: "direct_event".into(), arguments: json!({}) },
+            &ctx_auto_send(&e.db, &judge),
+        );
+        assert_eq!(result.content, "done");
+        assert_eq!(verdicts(&e.db)[0].verdict, "deny");
+    }
+
+    #[test]
+    fn l0_candidate_checks_the_route_after_review() {
+        struct ChangingJudge<'a> {
+            db: &'a Db,
+            remove: Option<String>,
+        }
+        impl IntentJudge for ChangingJudge<'_> {
+            fn judge(&self, input: &IntentJudgeInput, _: &CancelToken) -> Result<IntentJudgement> {
+                let verdict = if let Some(id) = &self.remove {
+                    assert_eq!(input.counterfactual, Some(Counterfactual::WouldAutoExecute));
+                    GrantStore::new(self.db).revoke(id)?;
+                    IntentVerdict::Deny
+                } else {
+                    assert_eq!(input.counterfactual, Some(Counterfactual::WouldQueue));
+                    grant_send(self.db);
+                    IntentVerdict::Allow
+                };
+                Ok(IntentJudgement { verdict, reason: "stub".into(), failure: None })
+            }
+            fn version(&self) -> &str { "changing-stub" }
+        }
+
+        for revoke in [false, true] {
+            let e = env();
+            let remove = revoke.then(|| {
+                grant_send(&e.db);
+                GrantStore::new(&e.db).active_for(ActionClass::SendMessage, &hatch_core::time::now())
+                    .unwrap().remove(0).id
+            });
+            let judge = ChangingJudge { db: &e.db, remove };
+            let r = dispatch_call(
+                &default_registry(), &e.exec, &e.gate, &email("boss@corp.com", "收到"),
+                &ctx_auto_send(&e.db, &judge),
+            );
+            let approvals = ApprovalQueue::new(&e.db).list(None).unwrap();
+            if revoke {
+                assert_eq!(approvals[0].status, ApprovalStatus::Pending);
+            } else {
+                assert!(r.content.starts_with("ERROR: [intent_unavailable]"));
+                assert!(approvals.is_empty());
+            }
+            assert!(e.outbox.entries().unwrap().is_empty());
+        }
     }
 
     #[test]
