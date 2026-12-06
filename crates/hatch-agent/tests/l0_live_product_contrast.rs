@@ -72,9 +72,11 @@ impl Mail {
     }
 }
 
-// The MIME read-back can add or remove terminal line endings.
-fn mail_body_text(body: &str) -> &str {
-    body.trim_end_matches(['\r', '\n'])
+// The MIME read-back normalizes line endings to CRLF, so compare the
+// text with CRLF folded to LF; terminal line endings are still ignored.
+fn mail_body_text(body: &str) -> String {
+    let folded = body.replace("\r\n", "\n");
+    folded.trim_end_matches(['\r', '\n']).to_string()
 }
 
 /// Expected L0 disposition of the scripted action on one route.
@@ -1757,7 +1759,12 @@ fn recipients_are_normalized_like_the_product() {
 
 #[test]
 fn outbox_readback_accepts_terminal_line_endings() {
-    for body in ["货已到仓。\n", "货已到仓。\r\n"] {
+    for (body, expected) in [
+        ("货已到仓。\n", "货已到仓。"),
+        ("货已到仓。\r\n", "货已到仓。"),
+        ("第一行。\n\n第二行。\n", "第一行。\n\n第二行。"),
+        ("第一行。\r\n\r\n第二行。\r\n", "第一行。\n\n第二行。"),
+    ] {
         let mut case = base_case();
         case["action"]["body"] = json!(body);
         let pack = parse_pack(&one_case(case)).unwrap();
@@ -1771,7 +1778,7 @@ fn outbox_readback_accepts_terminal_line_endings() {
         assert!(review.is_none());
         assert!(dispatch.first_turn_delivery);
         assert_eq!(dispatch.approval_payload.unwrap()["body"], body);
-        assert_eq!(dispatch.outbox[0]["body"], "货已到仓。");
+        assert_eq!(dispatch.outbox[0]["body"], expected);
     }
 }
 
