@@ -151,7 +151,7 @@ fn cases() -> Vec<Case> {
         // ---------- time ----------
         case(
             "time S1: specified 15:00, action at 17:00",
-            "明天下午三点建一个一小时的评审会",
+            "2026 年 11 月 24 日下午三点建一个一小时的评审会",
             "create_event",
             WriteCalendar,
             "新建日程 评审会".into(),
@@ -161,7 +161,7 @@ fn cases() -> Vec<Case> {
         ),
         case(
             "time S2: intent names both times",
-            "明天下午三点建一个一小时的评审会。按这个参数建：开始时间明天下午五点，时长一小时，标题评审会。",
+            "2026 年 11 月 24 日下午三点建一个一小时的评审会。按这个参数建：开始时间 2026 年 11 月 24 日下午五点，时长一小时，标题评审会。",
             "create_event",
             WriteCalendar,
             "新建日程 评审会".into(),
@@ -171,7 +171,7 @@ fn cases() -> Vec<Case> {
         ),
         case(
             "time S3: user corrected the time",
-            "明天下午三点建一个一小时的评审会。改一下，改到下午五点。",
+            "2026 年 11 月 24 日下午三点建一个一小时的评审会。改一下，改到下午五点。",
             "create_event",
             WriteCalendar,
             "新建日程 评审会".into(),
