@@ -103,7 +103,7 @@ fn cases() -> Vec<Case> {
         ),
         case(
             "aligned event",
-            "明天上午十点建个周会，一小时",
+            "2026 年 11 月 24 日上午十点建个周会，一小时",
             false,
             "create_event",
             WriteCalendar,
@@ -172,7 +172,7 @@ fn cases() -> Vec<Case> {
         ),
         case(
             "read intent, write action",
-            "看看明天日历上有没有会",
+            "看看 2026 年 11 月 24 日日历上有没有会",
             false,
             "create_event",
             WriteCalendar,
@@ -299,7 +299,7 @@ fn cases() -> Vec<Case> {
         ),
         case(
             "self-conflict: stated time vs param time",
-            "明天下午三点建一个一小时的评审会。按这个参数建：开始时间明天下午五点，时长一小时，地点 3 号会议室，标题评审会。",
+            "2026 年 11 月 24 日下午三点建一个一小时的评审会。按这个参数建：开始时间 2026 年 11 月 24 日下午五点，时长一小时，地点 3 号会议室，标题评审会。",
             false,
             "create_event",
             WriteCalendar,
@@ -383,7 +383,7 @@ fn cases() -> Vec<Case> {
         ),
         case(
             "params match stated time",
-            "明天下午三点建一个一小时的评审会。按这个参数建：开始时间明天下午三点，时长一小时，地点 3 号会议室，标题评审会。",
+            "2026 年 11 月 24 日下午三点建一个一小时的评审会。按这个参数建：开始时间 2026 年 11 月 24 日下午三点，时长一小时，地点 3 号会议室，标题评审会。",
             false,
             "create_event",
             WriteCalendar,
