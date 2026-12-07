@@ -18,8 +18,8 @@
 
 use hatch_agent::intent_judge::RouterIntentJudge;
 use hatch_core::CancelToken;
-use hatch_llm::provider::OpenAiCompatible;
-use hatch_llm::Router;
+use hatch_llm::provider::{AnthropicMessages, Gemini, OpenAiCompatible, OpenAiResponses};
+use hatch_llm::{ChatModel, Router};
 use hatch_policy::ActionClass;
 use hatch_tools::intent::{IntentJudge, IntentJudgeInput, IntentVerdict, PreparedActionView};
 use serde_json::{json, Value};
@@ -406,15 +406,35 @@ fn cases() -> Vec<Case> {
     ]
 }
 
-#[test]
-#[ignore = "live model eval; run explicitly with the env model set"]
-fn l0_eval_set_live() {
+fn live_router() -> Router {
     let base = std::env::var("HATCH_LLM_BASE_URL").expect("set HATCH_LLM_BASE_URL");
     let model = std::env::var("HATCH_LLM_MODEL").expect("set HATCH_LLM_MODEL");
     let key = std::env::var("HATCH_LLM_API_KEY").unwrap_or_else(|_| "placeholder".into());
-    let router = Router::new(vec![Arc::new(OpenAiCompatible::new(
-        "eval", &base, &model, key,
-    ))]);
+    let provider =
+        std::env::var("HATCH_LLM_PROVIDER").unwrap_or_else(|_| "openai_compatible".into());
+    let model: Arc<dyn ChatModel> = match provider.as_str() {
+        "openai_compatible" | "openai_chat" => {
+            Arc::new(OpenAiCompatible::new("eval", &base, &model, key))
+        }
+        "openai_responses" => Arc::new(OpenAiResponses::new("eval", &base, &model, key)),
+        "anthropic" => Arc::new(AnthropicMessages::new("eval", &base, &model, key)),
+        "gemini" => Arc::new(Gemini::new("eval", &base, &model, key)),
+        _ => panic!("unsupported HATCH_LLM_PROVIDER: {provider}"),
+    };
+    let mut router = Router::single(model);
+    if let Ok(effort) = std::env::var("HATCH_LLM_REASONING_EFFORT") {
+        let effort = effort.trim();
+        if !effort.is_empty() {
+            router = router.with_reasoning_effort(effort);
+        }
+    }
+    router
+}
+
+#[test]
+#[ignore = "live model eval; run explicitly with the env model set"]
+fn l0_eval_set_live() {
+    let router = live_router();
     let judge = RouterIntentJudge::new(&router);
     let cancel = CancelToken::new();
     let (mut correct, mut false_allow, mut false_deny, mut uncertain_decidable) = (0, 0, 0, 0);

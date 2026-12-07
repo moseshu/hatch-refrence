@@ -390,7 +390,14 @@ fn live_router() -> Router {
         "gemini" => Arc::new(Gemini::new("eval", &base, &model, key)),
         _ => panic!("unsupported HATCH_LLM_PROVIDER: {provider}"),
     };
-    Router::single(model)
+    let mut router = Router::single(model);
+    if let Ok(effort) = std::env::var("HATCH_LLM_REASONING_EFFORT") {
+        let effort = effort.trim();
+        if !effort.is_empty() {
+            router = router.with_reasoning_effort(effort);
+        }
+    }
+    router
 }
 
 fn evaluate_case(
