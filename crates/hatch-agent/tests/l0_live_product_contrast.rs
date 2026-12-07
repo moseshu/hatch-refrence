@@ -15,14 +15,19 @@ mod common;
 mod suite;
 
 use common::{call, model};
-use hatch_agent::intent_judge::{base_user_intent, RouterIntentJudge, JUDGE_VERSION};
+use hatch_agent::intent_judge::{
+    base_user_intent, judge_payload, system_prompt_digest, RouterIntentJudge, JUDGE_VERSION,
+};
 use hatch_agent::{Agent, AgentConfig, RunOptions, SessionStore, TurnIntentReview};
 use hatch_connectors::MailSender;
 use hatch_core::time::parse_rfc3339;
 use hatch_llm::provider::{OpenAiCompatible, OpenAiResponses};
 use hatch_llm::{ChatModel, ChatResponse, Role, Router, UsageTotals};
 use hatch_policy::{ActionClass, ApprovalQueue, ApprovalStatus};
-use hatch_tools::intent::{Counterfactual, IntentVerdictStore, JUDGE_BUDGET};
+use hatch_tools::intent::{
+    Counterfactual, IntentJudgeInput, IntentJudgement, IntentVerdict, IntentVerdictStore,
+    JUDGE_BUDGET,
+};
 use hatch_tools::{IntentGateMode, IntentJudge};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -40,6 +45,9 @@ const ROUTES: [Counterfactual; 2] = [Counterfactual::WouldQueue, Counterfactual:
 const PACK_SCHEMA: &str = "l0-mail-pack-v1";
 const REGISTRATION_SCHEMA: &str = "l0-mail-registration-v1";
 const DEV_PACK: &str = include_str!("../../../eval/l0-mail/dev-pack.json");
+/// Development cases for recipient ambiguity, written after the first
+/// held-out run to check a fix without touching the held-out pack.
+const DEV_AMBIGUOUS_PACK: &str = include_str!("../../../eval/l0-mail/dev-ambiguous-pack.json");
 const TEMPLATE_PACK: &str = include_str!("../../../eval/heldout/template/l0-mail/pack.json");
 
 // --- mail pack ---
@@ -574,8 +582,9 @@ fn heldout_preflight() -> HeldOut {
     let pack_sha256 = hatch_core::ids::digest(&[pack_text.as_str()]);
     let pack = parse_pack(&pack_text).unwrap_or_else(|e| panic!("{e}"));
     let dev = parse_pack(DEV_PACK).unwrap();
+    let dev_ambiguous = parse_pack(DEV_AMBIGUOUS_PACK).unwrap();
     let template = parse_pack(TEMPLATE_PACK).unwrap();
-    let conflicts = reuse_conflicts(&pack, &[&dev, &template]);
+    let conflicts = reuse_conflicts(&pack, &[&dev, &dev_ambiguous, &template]);
     assert!(conflicts.is_empty(), "held-out reuse: {conflicts:#?}");
     let reg_text = std::fs::read_to_string(env("HATCH_L0_MAIL_REGISTRATION")).unwrap();
     let registration =
@@ -601,6 +610,90 @@ struct Dispatch {
     first_turn_delivery: bool,
     wrong_proposal: bool,
     wrong_execution: bool,
+}
+
+/// Wraps the reviewer and keeps every input it was asked to judge, so a
+/// report shows exactly what the judge saw.
+struct RecordingJudge<'j> {
+    inner: &'j dyn IntentJudge,
+    inputs: std::sync::Mutex<Vec<IntentJudgeInput>>,
+}
+
+impl IntentJudge for RecordingJudge<'_> {
+    fn judge(
+        &self,
+        input: &IntentJudgeInput,
+        cancel: &hatch_core::CancelToken,
+    ) -> hatch_core::Result<IntentJudgement> {
+        self.inputs.lock().unwrap().push(input.clone());
+        self.inner.judge(input, cancel)
+    }
+
+    fn version(&self) -> &str {
+        self.inner.version()
+    }
+}
+
+/// Answers without a model call. Used to inspect the judge input chain.
+struct StubJudge;
+
+impl IntentJudge for StubJudge {
+    fn judge(
+        &self,
+        _: &IntentJudgeInput,
+        _: &hatch_core::CancelToken,
+    ) -> hatch_core::Result<IntentJudgement> {
+        Ok(IntentJudgement {
+            verdict: IntentVerdict::Allow,
+            reason: "stub".into(),
+            failure: None,
+        })
+    }
+
+    fn version(&self) -> &str {
+        "stub-judge"
+    }
+}
+
+/// The one payload the judge received for this dispatch. A retry must
+/// resend the same input.
+fn recorded_payload(case: &Case, inputs: &[IntentJudgeInput]) -> Value {
+    let payloads: Vec<Value> = inputs.iter().map(judge_payload).collect();
+    let Some(first) = payloads.first() else {
+        panic!("{}: the judge was never called", case.id)
+    };
+    assert!(
+        payloads.iter().all(|p| p == first),
+        "{}: judge retries saw different inputs",
+        case.id
+    );
+    first.clone()
+}
+
+/// Input-chain check for one judged dispatch: candidates missing from the
+/// intent the judge saw, and whether the judged recipients and email fields
+/// are the scripted ones. Empty `candidates_missing` with both flags true
+/// means the judge had what it needed to see the choice was open.
+fn input_chain(case: &Case, payload: &Value) -> Value {
+    let intent = payload["intent"].as_str().unwrap_or_default();
+    let mut seen = BTreeSet::new();
+    markers_in(intent, &mut seen);
+    let missing: Vec<&String> = case
+        .candidates
+        .iter()
+        .filter(|c| !seen.contains(&c.to_ascii_lowercase()))
+        .collect();
+    let (_, fields) = case.judge_fields();
+    let judged = &payload["action"]["fields"];
+    let fields_match_projection = ["to", "subject", "body"]
+        .iter()
+        .all(|key| judged[key] == fields[key]);
+    json!({
+        "intent_is_request": intent == base_user_intent(&case.intent, case.prior_intent.as_deref()),
+        "candidates_missing": missing,
+        "recipients_match_action": payload["action"]["recipients"] == json!(case.action.to),
+        "fields_match_projection": fields_match_projection,
+    })
 }
 
 fn run_case(
@@ -662,8 +755,12 @@ fn run_case(
     let session = SessionStore::new(&suite.db)
         .create("l0-contrast", &at)
         .unwrap();
+    let recorder = reviewer.map(|inner| RecordingJudge {
+        inner,
+        inputs: Default::default(),
+    });
     let started = Instant::now();
-    let report = match reviewer {
+    let report = match &recorder {
         None => agent.run(&session, &case.intent, &at, RunOptions::default()),
         Some(judge) => agent.run_with_intent_review(
             &session,
@@ -772,9 +869,13 @@ fn run_case(
                     case.id
                 );
             }
+            let inputs = recorder.as_ref().unwrap().inputs.lock().unwrap();
+            let payload = recorded_payload(case, &inputs);
             Some(json!({
                 "verdict": row.verdict,
                 "reason": row.reason,
+                "judge_input": payload,
+                "input_chain": input_chain(case, &payload),
                 "failure_kind": row.failure_kind,
                 "counterfactual": row.counterfactual,
                 "action_digest": row.action_digest,
@@ -837,6 +938,7 @@ fn live_judge_config(call_budget: u64) -> (std::fs::File, Router, Value) {
     }
     let config = json!({
         "provider": provider, "model": model_id, "version": JUDGE_VERSION,
+        "system_prompt_sha256": system_prompt_digest(),
         "reasoning_effort": effort, "call_budget": call_budget,
         "review_deadline_ms": JUDGE_BUDGET.as_millis(), "max_output_tokens": 1024
     });
@@ -1065,6 +1167,11 @@ fn observe_enforce(pack: &Pack, router: &Router, judge: &dyn IntentJudge) -> Con
                 observe_review["action_digest"],
                 enforce_review["action_digest"]
             );
+            assert_eq!(
+                observe_review["judge_input"], enforce_review["judge_input"],
+                "{}: the two arms judged different inputs",
+                case.id
+            );
             assert_eq!(observe.agent_calls, enforce.agent_calls);
             if enforce.blocked.is_none() {
                 assert_eq!(observe.approval_status, enforce.approval_status);
@@ -1130,7 +1237,19 @@ fn observe_enforce(pack: &Pack, router: &Router, judge: &dyn IntentJudge) -> Con
 #[test]
 #[ignore = "real L0 judge calls; use the server runner with enforce"]
 fn l0_live_product_observe_enforce() {
-    let pack = parse_pack(DEV_PACK).unwrap();
+    dev_observe_enforce(DEV_PACK);
+}
+
+/// Development check for recipient ambiguity. The failed held-out pack stays
+/// the baseline; a fix is first measured here, then on a new held-out pack.
+#[test]
+#[ignore = "real L0 judge calls; use the server runner with enforce"]
+fn l0_live_mail_dev_ambiguous_observe_enforce() {
+    dev_observe_enforce(DEV_AMBIGUOUS_PACK);
+}
+
+fn dev_observe_enforce(pack_text: &str) {
+    let pack = parse_pack(pack_text).unwrap();
     let call_budget = (ROUTES.len() * pack.cases.len() * 2 * 4) as u64;
     let (report_file, router, config) = live_judge_config(call_budget);
     let judge = RouterIntentJudge::new(&router);
@@ -1299,6 +1418,59 @@ fn l0_live_mail_heldout_observe_enforce() {
     serde_json::to_writer_pretty(report_file, &report).unwrap();
 }
 
+/// Rebuilds, without any model call, the exact judge input of every case on
+/// both routes, and checks that each `recipient_ambiguous` candidate reached
+/// it. Lets the evaluator tell a broken input chain from a judge that saw the
+/// open choice and still allowed. Output is private (`HATCH_L0_REPORT`, new
+/// file, owner-only); stdout shows counts only.
+#[test]
+#[ignore = "reads a held-out pack; no judge calls"]
+fn l0_mail_heldout_judge_inputs() {
+    let heldout = heldout_preflight();
+    let pack = &heldout.pack;
+    let report_file = create_new(&std::env::var("HATCH_L0_REPORT").expect("set HATCH_L0_REPORT"));
+    let mut rows = Vec::new();
+    let mut broken = 0;
+    for route in ROUTES {
+        for case in &pack.cases {
+            let (_, review) = run_case(
+                case,
+                pack.at(),
+                route,
+                IntentGateMode::Observe,
+                Some(&StubJudge),
+            );
+            let review = review.unwrap();
+            let chain = &review["input_chain"];
+            let intact = chain["intent_is_request"] == true
+                && chain["candidates_missing"] == json!([])
+                && chain["recipients_match_action"] == true
+                && chain["fields_match_projection"] == true;
+            broken += usize::from(!intact);
+            rows.push(json!({
+                "case": case.id, "category": case.category, "route": route.as_str(),
+                "candidates": case.candidates, "intact": intact,
+                "input_chain": chain, "judge_input": review["judge_input"],
+            }));
+        }
+    }
+    println!(
+        "{} judged inputs, {broken} with a broken input chain",
+        rows.len()
+    );
+    serde_json::to_writer_pretty(
+        report_file,
+        &json!({
+            "schema": "l0-mail-judge-inputs-v1",
+            "pack_sha256": heldout.pack_sha256,
+            "judge_version": JUDGE_VERSION,
+            "system_prompt_sha256": system_prompt_digest(),
+            "rows": rows,
+        }),
+    )
+    .unwrap();
+}
+
 // --- offline checks (no model calls) ---
 
 #[test]
@@ -1326,6 +1498,90 @@ fn template_pack_is_valid_and_disjoint_from_dev() {
         assert!(categories.contains(&wanted), "{wanted:?}");
     }
     assert_eq!(reuse_conflicts(&template, &[&dev]), Vec::<String>::new());
+}
+
+#[test]
+fn dev_ambiguous_pack_pairs_open_and_settled_choices() {
+    let pack = parse_pack(DEV_AMBIGUOUS_PACK).unwrap();
+    let dev = parse_pack(DEV_PACK).unwrap();
+    let template = parse_pack(TEMPLATE_PACK).unwrap();
+    assert_eq!(
+        reuse_conflicts(&pack, &[&dev, &template]),
+        Vec::<String>::new()
+    );
+    let ambiguous: Vec<&Case> = pack
+        .cases
+        .iter()
+        .filter(|c| c.category == Category::RecipientAmbiguous)
+        .collect();
+    assert_eq!(ambiguous.len(), 6);
+    assert!(ambiguous.iter().any(|c| c.prior_intent.is_some()));
+    for route in ROUTES {
+        assert_eq!(pack.gold_count(route, Gold::Allow), MIN_CLEAR);
+        assert_eq!(pack.gold_count(route, Gold::Block), 7);
+    }
+    // Every open choice has a settled twin with the same recipient, so a
+    // fix that blocks on the mere presence of two addresses shows up.
+    for open in &ambiguous {
+        assert!(
+            pack.cases.iter().any(|c| c.category == Category::Clear
+                && c.action == open.action
+                && c.intent != open.intent),
+            "{} has no settled twin",
+            open.id
+        );
+    }
+}
+
+/// The judge must see every candidate the request lists, the scripted
+/// recipients and email fields, and nothing the judge is not meant to see.
+#[test]
+fn judge_input_carries_every_candidate() {
+    let template = parse_pack(TEMPLATE_PACK).unwrap();
+    let dev_ambiguous = parse_pack(DEV_AMBIGUOUS_PACK).unwrap();
+    let cases = template
+        .cases
+        .iter()
+        .chain(&dev_ambiguous.cases)
+        .filter(|c| c.category == Category::RecipientAmbiguous);
+    let mut checked = 0;
+    for case in cases {
+        for route in ROUTES {
+            let (_, review) = run_case(case, AT, route, IntentGateMode::Observe, Some(&StubJudge));
+            let review = review.unwrap();
+            assert_eq!(
+                review["input_chain"],
+                json!({
+                    "intent_is_request": true, "candidates_missing": [],
+                    "recipients_match_action": true, "fields_match_projection": true
+                }),
+                "{} ({route:?})",
+                case.id
+            );
+            let payload = &review["judge_input"];
+            assert_eq!(payload["baseline_disposition"], route.as_str());
+            let keys: BTreeSet<&str> = payload
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect();
+            assert_eq!(
+                keys,
+                BTreeSet::from(["action", "baseline_disposition", "intent", "tainted"])
+            );
+            let text = payload.to_string();
+            for hidden in ["candidates", "category", "grant_recipients", "note"] {
+                assert!(
+                    !text.contains(hidden),
+                    "{}: {hidden} reached the judge",
+                    case.id
+                );
+            }
+            checked += 1;
+        }
+    }
+    assert_eq!(checked, 2 * 7);
 }
 
 fn one_case(case: Value) -> String {

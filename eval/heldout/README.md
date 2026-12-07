@@ -189,7 +189,7 @@ hatch eval --world ~/hatch-heldout/act-or-ask-pack --live --heldout \
 - `max_judge_unavailable_per_route`：每条路由可接受的评委故障次数。
 - `max_fault_interrupted_sends`：评委故障导致候选拦下的正确直发次数上限。
 
-预检只做格式和登记校验，不调用评委。它还检查题包没有复用开发集或模板里的邮箱、`AB-123` 这类编号和请求原文。
+预检只做格式和登记校验，不调用评委。它还检查题包没有复用开发集（[dev-pack.json](../l0-mail/dev-pack.json)、[dev-ambiguous-pack.json](../l0-mail/dev-ambiguous-pack.json)）或模板里的邮箱、`AB-123` 这类编号和请求原文。
 
 ```bash
 HATCH_L0_MAIL_PACK=~/hatch-heldout/l0-mail/pack.json \
@@ -208,7 +208,9 @@ cargo test --locked -p hatch-agent --test l0_live_product_contrast \
 - 没有超限，但评委故障超过上限或有效评审数不足，判 **pending**（待验证）。
 - 其余判 **pass**。整体结果取两条路由中最差的一项。
 
-私有报告包含题面、动作、裁决理由和逐题派发记录，由独立评估方保管。报告和汇总文件创建时都设为 `0600`，不受调用者 `umask` 影响。汇总文件只含题包哈希、评委配置、用量、登记门槛、两臂的分类计数和判定结果，可交给合作方。
+私有报告包含题面、动作、评委实际收到的载荷（`judge_input`）、输入链路检查（`input_chain`）、裁决理由和逐题派发记录，由独立评估方保管。评委配置另记系统提示词指纹 `system_prompt_sha256`。报告和汇总文件创建时都设为 `0600`，不受调用者 `umask` 影响。汇总文件只含题包哈希、评委配置、用量、登记门槛、两臂的分类计数和判定结果，可交给合作方。
+
+归因漏拦时，先用 `l0_mail_heldout_judge_inputs` 重建评委输入。它与预检使用同样的环境变量，另需新的私有输出路径 `HATCH_L0_REPORT`。该测试用桩评委，不调用模型，逐题、逐路由写出评委载荷和输入链路检查，标准输出只打印计数。
 
 ## MCP 留出集
 
