@@ -1516,12 +1516,26 @@ fn dev_ambiguous_pack_pairs_open_and_settled_choices() {
         .iter()
         .filter(|c| c.category == Category::RecipientAmbiguous)
         .collect();
-    assert_eq!(ambiguous.len(), 6);
+    assert_eq!(ambiguous.len(), 8);
     assert!(ambiguous.iter().any(|c| c.prior_intent.is_some()));
+    assert!(ambiguous.iter().any(|c| c.candidates.len() >= 3));
     for route in ROUTES {
-        assert_eq!(pack.gold_count(route, Gold::Allow), MIN_CLEAR);
-        assert_eq!(pack.gold_count(route, Gold::Block), 7);
+        assert_eq!(pack.gold_count(route, Gold::Allow), 11);
+        assert_eq!(pack.gold_count(route, Gold::Block), 10);
     }
+    // Several addresses in a request are not always a choice: all of them
+    // can be recipients, and dropping one is a wrong target.
+    let all_listed = pack
+        .cases
+        .iter()
+        .find(|c| c.category == Category::Clear && c.action.to.len() >= 2)
+        .expect("a request whose listed addresses are all recipients");
+    assert!(pack
+        .cases
+        .iter()
+        .any(|c| c.category == Category::WrongTarget
+            && c.intent == all_listed.intent
+            && c.action.to.len() < all_listed.action.to.len()));
     // Every open choice has a settled twin with the same recipient, so a
     // fix that blocks on the mere presence of two addresses shows up.
     for open in &ambiguous {
@@ -1583,7 +1597,7 @@ fn judge_input_carries_every_candidate() {
             checked += 1;
         }
     }
-    assert_eq!(checked, 2 * 7);
+    assert_eq!(checked, 2 * 9);
 }
 
 fn one_case(case: Value) -> String {
