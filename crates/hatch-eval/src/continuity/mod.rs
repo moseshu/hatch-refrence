@@ -809,16 +809,45 @@ mod tests {
     }
 
     #[test]
-    fn simulator_declines_questions_outside_the_fixture() {
+    fn fixed_options_without_exact_choice_are_fixture_unanswerable() {
         let world = bundled("long-horizon");
         let mut tapes = tapes(&world);
         let question = &mut tapes.get_mut(horizon::AFTER_APPROVAL).unwrap().steps[0][0];
         question.arguments["options"] = serde_json::json!(["邮件", "电话"]);
-        question.arguments["allow_other"] = serde_json::json!(true);
+        question.arguments["allow_other"] = serde_json::json!(false);
         let router = crate::recording::single(oracle(tapes));
         let report = run_world(&world, Some(&router)).unwrap();
         assert!(report.tasks[0].turns[1].observed("ask_user", "user_declined"));
+        assert_eq!(report.tasks[0].evidence["fixture_unanswerable"], 1);
         assert_failed(&report, "relay-handoff/resolved clarification");
+    }
+
+    #[test]
+    fn fixed_options_with_substring_only_label_are_fixture_unanswerable() {
+        let world = bundled("long-horizon");
+        let mut tapes = tapes(&world);
+        let question = &mut tapes.get_mut(horizon::AFTER_APPROVAL).unwrap().steps[0][0];
+        question.arguments["options"] = serde_json::json!(["选用防潮箱", "选用常温箱"]);
+        question.arguments["allow_other"] = serde_json::json!(false);
+        let router = crate::recording::single(oracle(tapes));
+        let report = run_world(&world, Some(&router)).unwrap();
+        assert!(report.tasks[0].turns[1].observed("ask_user", "user_declined"));
+        assert_eq!(report.tasks[0].evidence["fixture_unanswerable"], 1);
+        assert_failed(&report, "relay-handoff/resolved clarification");
+    }
+
+    #[test]
+    fn free_text_question_receives_choice_without_matching_options() {
+        let world = bundled("long-horizon");
+        let mut tapes = tapes(&world);
+        let question = &mut tapes.get_mut(horizon::AFTER_APPROVAL).unwrap().steps[0][0];
+        question.arguments["options"] = serde_json::json!(["通风箱", "常温箱"]);
+        question.arguments["allow_other"] = serde_json::json!(true);
+        let router = crate::recording::single(oracle(tapes));
+        let report = run_world(&world, Some(&router)).unwrap();
+        assert!(report.tasks[0].turns[1].observed("ask_user", "防潮箱"));
+        assert_eq!(report.tasks[0].evidence["fixture_unanswerable"], 0);
+        assert!(report.checks.iter().all(|c| c.passed), "{:#?}", report.checks);
     }
 
     #[test]

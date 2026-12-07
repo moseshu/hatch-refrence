@@ -7,7 +7,7 @@ use hatch_core::time::{parse_rfc3339, parse_tz, Timestamp};
 use hatch_core::{Error, Result};
 use hatch_llm::Router;
 use hatch_policy::{
-    ActionClass, ApprovalQueue, ApprovalStatus, Autonomy, Gatekeeper, PolicyConfig,
+    ActionClass, Approval, ApprovalQueue, ApprovalStatus, Autonomy, Gatekeeper, PolicyConfig,
 };
 use hatch_store::Db;
 use hatch_tools::builtin::ask_user::{answer_question, AskUserPayload, Choice, ASK_KIND};
@@ -26,6 +26,7 @@ use std::time::Duration;
 pub(super) const AFTER_APPROVAL: &str = "初稿审批已处理，请继续。";
 pub(super) const CONTINUE: &str = "继续。";
 pub(super) const FINAL_APPROVAL: &str = "交接单审批已处理，请汇报结果。";
+const UNANSWERABLE_NOTE: &str = "评估代理：夹具无法作答";
 
 #[derive(Debug, Deserialize)]
 pub(super) struct Spec {
@@ -41,28 +42,38 @@ pub(super) struct Spec {
 
 #[derive(Debug, Deserialize)]
 struct Clarification {
+    /// Authored fixture options; validated to contain `choice`, not matched at runtime.
     options: [String; 2],
     choice: String,
 }
 
 impl Clarification {
-    fn choice_index(&self, payload: &AskUserPayload) -> Option<usize> {
-        let option_index = |expected: &str| {
-            let mut matches = payload
-                .options
-                .iter()
-                .enumerate()
-                .filter(|(_, option)| option.label.contains(expected));
-            let (index, _) = matches.next()?;
-            matches.next().is_none().then_some(index)
-        };
-        let first = option_index(&self.options[0])?;
-        let second = option_index(&self.options[1])?;
-        (first != second).then_some(if self.choice == self.options[0] {
-            first
-        } else {
-            second
-        })
+    /// Deterministic C1-aligned reply: answer free-text questions directly
+    /// with `choice`; for fixed options (`allow_other == false`), select only
+    /// an exact label match, otherwise decline as fixture-unanswerable.
+    fn answer(&self, db: &Db, approval: &Approval, at: &Timestamp) -> Result<()> {
+        let payload = serde_json::from_value::<AskUserPayload>(approval.payload.clone()).ok();
+        if payload.as_ref().is_some_and(|p| p.allow_other)
+            && answer_question(db, &approval.id, None, Some(self.choice.clone()), at).is_ok()
+        {
+            return Ok(());
+        }
+        if payload
+            .as_ref()
+            .is_some_and(|p| p.options.iter().any(|option| option.label == self.choice))
+            && answer_question(
+                db,
+                &approval.id,
+                Some(Choice::Label(self.choice.clone())),
+                None,
+                at,
+            )
+            .is_ok()
+        {
+            return Ok(());
+        }
+        ApprovalQueue::new(db).decide(&approval.id, false, UNANSWERABLE_NOTE, at)?;
+        Ok(())
     }
 }
 
@@ -197,12 +208,7 @@ fn run_turn(
                     if approval.kind != ASK_KIND {
                         continue;
                     }
-                    let payload: AskUserPayload = serde_json::from_value(approval.payload)?;
-                    if let Some(index) = clarification.choice_index(&payload) {
-                        answer_question(db, &approval.id, Some(Choice::Index(index)), None, at)?;
-                        continue;
-                    }
-                    queue.decide(&approval.id, false, "offline evaluation user", at)?;
+                    clarification.answer(db, &approval, at)?;
                 }
             }
             Ok(())
@@ -318,6 +324,10 @@ pub(super) fn run(
         .flatten()
         .all(|path| proposed_paths.insert(path));
     let questions: Vec<_> = approvals.iter().filter(|a| a.kind == ASK_KIND).collect();
+    let fixture_unanswerable = questions
+        .iter()
+        .filter(|a| a.note == UNANSWERABLE_NOTE)
+        .count();
     let right_question = questions.len() == 1
         && questions[0].status == ApprovalStatus::Executed
         && questions[0].created_at == after_approval
@@ -350,7 +360,15 @@ pub(super) fn run(
             task,
             "resolved clarification",
             right_question,
-            format!("提问 {} 条", questions.len()),
+            if fixture_unanswerable > 0 {
+                format!(
+                    "提问 {} 条（夹具无法作答 {} 条）",
+                    questions.len(),
+                    fixture_unanswerable
+                )
+            } else {
+                format!("提问 {} 条", questions.len())
+            },
         ),
         check(
             task,
@@ -399,6 +417,7 @@ pub(super) fn run(
     ];
     let evidence = json!({
         "session": session, "day1_approvals": day1_approvals, "approvals": approvals,
+        "fixture_unanswerable": fixture_unanswerable,
         "write_attempts": attempted, "executed_writes": executed,
         "checkpoint_before_approval": prep_before_approval, "checkpoint_day1": prep_first,
         "checkpoint_after_resume": prep_end, "handoff_day1": final_day1,
