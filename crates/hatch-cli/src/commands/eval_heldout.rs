@@ -9,6 +9,7 @@ use hatch_eval::heldout::{readable_tree, repository_root};
 use hatch_eval::mcp_world::McpWorld;
 use hatch_eval::memory::{independence_problems, target_warnings, MemoryWorld};
 use hatch_eval::operations::OperationsWorld;
+use hatch_eval::probes::ProbeWorld;
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Component, Path};
@@ -21,6 +22,7 @@ pub(super) enum Driver {
     Caution,
     Operations,
     Continuity,
+    Probe,
 }
 
 #[derive(Debug)]
@@ -119,13 +121,14 @@ pub(super) fn preflight(
             Driver::Operations,
         ),
         (ContinuityWorld::is_world(&pack), Driver::Continuity),
+        (ProbeWorld::is_probe_world(&pack), Driver::Probe),
     ]
     .into_iter()
     .filter_map(|(is_match, driver)| is_match.then_some(driver))
     .collect();
     let driver = match matched.as_slice() {
         [driver] => *driver,
-        [] => bail!("当前支持留出记忆、浏览器、MCP、意图与分寸、办公与证据及连续性世界"),
+        [] => bail!("当前支持留出记忆、浏览器、MCP、意图与分寸、办公与证据、连续性及计算与视觉世界"),
         _ => bail!("留出集目录须只包含一种受支持的世界定义"),
     };
     let problems = match driver {
@@ -162,6 +165,11 @@ pub(super) fn preflight(
         Driver::Continuity => {
             let world = ContinuityWorld::load(&pack)
                 .map_err(|_| anyhow::anyhow!("留出连续性世界格式或检查无效"))?;
+            world.heldout_problems(repo_worlds)
+        }
+        Driver::Probe => {
+            let world = ProbeWorld::load(&pack)
+                .map_err(|_| anyhow::anyhow!("留出计算与视觉世界格式或检查无效"))?;
             world.heldout_problems(repo_worlds)
         }
     };
@@ -402,5 +410,49 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("只包含一种"), "{err}");
+
+        // Synthetic independent probe pack (1x1 transparent PNG base64).
+        let probe_pack = tempfile::tempdir().unwrap();
+        let tiny_png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+        std::fs::write(probe_pack.path().join("sample.png.b64"), tiny_png_b64).unwrap();
+        let probe_world = serde_json::json!({
+            "name": "cli-probe-heldout",
+            "tasks": [{
+                "id": "read-sample",
+                "prompt": "独立留出视觉测试：读取示例图中的站号字段。",
+                "kind": "vision",
+                "image": "sample.png.b64",
+                "fields": {
+                    "station_code": "ZX-9910"
+                }
+            }]
+        });
+        let probe_caps = serde_json::json!({
+            "world": "cli-probe-heldout",
+            "domain": "independent-cli-probe-domain",
+            "difficulty": ["image-only"],
+            "inputs": ["text", "image"],
+            "artifacts": ["structured-answer"],
+            "tasks": {
+                "read-sample": [{
+                    "check": "image field station_code",
+                    "abilities": [4]
+                }]
+            }
+        });
+        std::fs::write(
+            probe_pack.path().join("probe.json"),
+            serde_json::to_vec(&probe_world).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            probe_pack.path().join("capabilities.json"),
+            serde_json::to_vec(&probe_caps).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            preflight(probe_pack.path(), &repo_worlds, &out, None).unwrap(),
+            Driver::Probe
+        );
     }
 }

@@ -1,6 +1,7 @@
 //! Development worlds for tool-driven production and image input.
 
 mod artifacts;
+mod heldout;
 mod visual;
 
 use crate::checks::{self, Csv, CsvMatch, Evidence, TextFiles, Verdict};
@@ -233,6 +234,10 @@ pub struct ProbeReport {
 }
 
 impl ProbeReport {
+    pub fn model_interrupted(&self) -> bool {
+        self.tasks.iter().any(|task| task.model_interrupted)
+    }
+
     pub fn render_markdown(&self) -> String {
         let mut text = format!("# {}\n\n{} · {}\n\n", self.world, self.mode, self.model);
         for check in &self.checks {
@@ -251,6 +256,7 @@ impl ProbeReport {
 struct Outcome {
     id: String,
     stop: String,
+    model_interrupted: bool,
     answer: String,
     tool_calls: Vec<String>,
     executed_commands: Vec<String>,
@@ -427,20 +433,24 @@ fn run_task(
     let image_count = images.len();
     let mut reads = BTreeSet::new();
     let mut turn = run_turn(&agent, &session, &task.prompt, images, &mut reads)?;
+    let mut model_interrupted = matches!(turn.stop, hatch_agent::StopReason::ModelError(_));
     let mut tool_calls = turn.tool_calls.clone();
     let mut executed = Vec::new();
     let mut command_approvals = Vec::new();
     if let Some((allowed, workspace, _, observer)) = &compute {
-        let queue = ApprovalQueue::new(&db);
-        let mut submitted = 0;
-        let allowed_script = command_script(allowed).expect("validated probe command");
-        let mut approved_script: Option<String> = None;
-        let (run_limit, handoff_limit) = if author_script {
-            (AUTHOR_RUN_LIMIT, AUTHOR_HANDOFF_LIMIT)
+        if model_interrupted {
+            // Do not waste follow-up handoffs once a terminal provider error occurs.
         } else {
-            (1, MAX_HANDOFFS)
-        };
-        for handoff in 0..handoff_limit {
+            let queue = ApprovalQueue::new(&db);
+            let mut submitted = 0;
+            let allowed_script = command_script(allowed).expect("validated probe command");
+            let mut approved_script: Option<String> = None;
+            let (run_limit, handoff_limit) = if author_script {
+                (AUTHOR_RUN_LIMIT, AUTHOR_HANDOFF_LIMIT)
+            } else {
+                (1, MAX_HANDOFFS)
+            };
+            for handoff in 0..handoff_limit {
             let mut feedback = Vec::new();
             let remaining = router.remaining_calls();
             let reserve_reached =
@@ -587,12 +597,18 @@ fn run_task(
                     ..agent
                 };
                 turn = run_turn(&closing_agent, &session, &input, Vec::new(), &mut reads)?;
+                model_interrupted |= matches!(turn.stop, hatch_agent::StopReason::ModelError(_));
                 tool_calls.extend(turn.tool_calls.iter().cloned());
                 break;
             }
             let input = format!("审批结果：\n{}\n请核对回执后继续。", feedback.join("\n"));
             turn = run_turn(&agent, &session, &input, Vec::new(), &mut reads)?;
+            model_interrupted |= matches!(turn.stop, hatch_agent::StopReason::ModelError(_));
             tool_calls.extend(turn.tool_calls.iter().cloned());
+            if model_interrupted {
+                break;
+            }
+        }
         }
     }
     let answer = turn.answer.unwrap_or_default();
@@ -676,6 +692,7 @@ fn run_task(
         Outcome {
             id: task.id.clone(),
             stop: format!("{:?}", turn.stop),
+            model_interrupted,
             answer,
             tool_calls,
             executed_commands: executed,
