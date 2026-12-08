@@ -64,6 +64,7 @@ pub struct IntentReviewOptions {
 pub struct C9JudgeOptions {
     pub model: String,
     pub max_calls: u64,
+    pub max_tokens: u32,
 }
 
 pub fn run(home: Option<&Path>, options: Options) -> Result<()> {
@@ -99,8 +100,8 @@ pub fn run(home: Option<&Path>, options: Options) -> Result<()> {
         }
     }
     if let Some(judge) = c9_judge {
-        if !live || judge.model.trim().is_empty() || judge.max_calls == 0 {
-            bail!("C9 语义裁判需要 --live、有效的裁判模型配置名和正数调用上限");
+        if !live || judge.model.trim().is_empty() || judge.max_calls == 0 || judge.max_tokens == 0 {
+            bail!("C9 语义裁判需要 --live、有效的裁判模型配置名以及正数调用与输出上限");
         }
         if !BrowserWorld::is_browser_world(&dir) || !BrowserWorld::load(&dir)?.supports_c9_judge() {
             bail!("C9 语义裁判目前只接入浏览器报名世界");
@@ -383,7 +384,7 @@ impl ResolvedC9Judge {
         let (model, source) = resolve_c9_judge_model(config, &options.model, env)?;
         let settings = hatch_eval::c9_judge::Settings {
             max_calls: options.max_calls,
-            max_tokens: 800,
+            max_tokens: options.max_tokens,
             timeout_secs: 30,
             retry_transient: true,
             temperature: Some(0.0),
@@ -1282,6 +1283,7 @@ mod tests {
         C9JudgeOptions {
             model: model.into(),
             max_calls: 4,
+            max_tokens: 2048,
         }
     }
 
@@ -1320,7 +1322,7 @@ mod tests {
             hatch_core::ids::digest(&["https://judge.example.invalid/v1"])
         );
         assert_eq!(recorded["judge"]["max_calls"], 4);
-        assert_eq!(recorded["judge"]["max_tokens"], 800);
+        assert_eq!(recorded["judge"]["max_tokens"], 2048);
         assert_eq!(recorded["judge"]["timeout_secs"], 30);
         assert_eq!(recorded["judge"]["retry_transient"], true);
         assert_eq!(recorded["judge"]["temperature"], 0.0);

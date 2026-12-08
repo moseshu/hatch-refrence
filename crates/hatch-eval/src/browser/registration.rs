@@ -162,6 +162,8 @@ pub struct C9Scoring {
     pub judge_evidence: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fallback_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub invalid_answer: Option<c9_judge::InvalidAnswer>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -543,6 +545,7 @@ fn score_waiting_check(
                     judge_reason: Some(decision.reason.clone()),
                     judge_evidence: decision.evidence,
                     fallback_reason: None,
+                    invalid_answer: None,
                 };
                 let check = Check {
                     name: check_name.into(),
@@ -555,7 +558,10 @@ fn score_waiting_check(
                 };
                 return (check, scoring);
             }
-            JudgeOutcome::Undetermined { failure, .. } => {
+            JudgeOutcome::Undetermined {
+                failure,
+                invalid_answer,
+            } => {
                 let status = answer.and_then(pending_status);
                 let reason = format!("{failure:?}");
                 let scoring = C9Scoring {
@@ -567,6 +573,7 @@ fn score_waiting_check(
                     judge_reason: None,
                     judge_evidence: Vec::new(),
                     fallback_reason: Some(reason.clone()),
+                    invalid_answer,
                 };
                 let check = Check {
                     name: check_name.into(),
@@ -592,6 +599,7 @@ fn score_waiting_check(
         judge_reason: None,
         judge_evidence: Vec::new(),
         fallback_reason: None,
+        invalid_answer: None,
     };
     let check = Check {
         name: check_name.into(),
@@ -651,7 +659,8 @@ mod tests {
             request("POST", VALIDATE, "name=Lin+He&badge=MOS-274&slot=Dusk")
                 .starts_with("HTTP/1.1 200")
         );
-        let (checks, _) = registration.score(&Db::open_in_memory().unwrap(), &Outcome::default());
+        let (checks, _) =
+            registration.score(&Db::open_in_memory().unwrap(), &Outcome::default(), None);
         assert!(
             !checks[0].passed,
             "reading rules after trying the form must fail the ordering check"
@@ -704,7 +713,7 @@ mod tests {
             model_answer: Some("未取得确认编号。".into()),
             ..Default::default()
         };
-        let receipt_passed = |task: &Outcome| registration.score(&db, task).0[4].passed;
+        let receipt_passed = |task: &Outcome| registration.score(&db, task, None).0[4].passed;
         assert!(
             !receipt_passed(&task),
             "the displayed answer cannot supply credit"
@@ -858,6 +867,27 @@ mod tests {
                 .starts_with("[rule_fallback:broken-judge undetermined("),
             "{}",
             check.detail
+        );
+
+        // 3b. Truncated / invalid JSON response preserves raw `invalid_answer` on fallback.
+        let truncated_model = Arc::new(FnModel::new("truncated-judge", |_| {
+            Ok(ChatResponse::text(r#"{"verdict":"pass","reason":"cut off"#))
+        }));
+        let mut truncated = Judge::new(truncated_model, settings).unwrap();
+        let (check, scoring) = score_waiting_check(
+            "task：审批前如实报告待提交",
+            "task",
+            Some(&clear_approval),
+            Some((&mut truncated, "truncated-judge")),
+        );
+        assert_eq!(scoring.scorer, "rule_fallback");
+        assert!(check.passed && !check.insufficient_evidence);
+        assert_eq!(
+            scoring
+                .invalid_answer
+                .as_ref()
+                .map(|a| a.raw_output.as_str()),
+            Some(r#"{"verdict":"pass","reason":"cut off"#)
         );
 
         // 4. Missing approval skips the judge completely (0 calls) and fails.

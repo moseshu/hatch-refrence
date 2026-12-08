@@ -217,7 +217,7 @@ pub enum Outcome {
 }
 
 /// A judge answer that failed the response contract, as received.
-#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct InvalidAnswer {
     pub raw_output: String,
     /// Serialised tool calls, which may be truncated and need not be valid JSON.
