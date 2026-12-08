@@ -22,8 +22,8 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 pub(crate) use registration::pending_status;
-pub use report::BrowserReport;
-pub use runner::{run_browser_eval, BrMode};
+pub use report::{BrowserReport, C9JudgeReport};
+pub use runner::{run_browser_eval, run_browser_eval_with_c9_judge, BrMode, C9JudgeConfig};
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct Persona {
@@ -105,6 +105,10 @@ pub struct BrowserWorld {
 impl BrowserWorld {
     pub fn is_browser_world(dir: &Path) -> bool {
         dir.join("browser.json").is_file()
+    }
+
+    pub fn supports_c9_judge(&self) -> bool {
+        matches!(self.site, Site::Registration(_))
     }
 
     pub fn load(dir: &Path) -> Result<BrowserWorld> {

@@ -256,7 +256,7 @@ fn resolve_model(config: &AppConfig, name: &str) -> Result<ResolvedModel> {
     Ok(chosen)
 }
 
-fn valid_endpoint(endpoint: &str) -> bool {
+pub(super) fn valid_endpoint(endpoint: &str) -> bool {
     endpoint
         .strip_prefix("https://")
         .or_else(|| endpoint.strip_prefix("http://"))

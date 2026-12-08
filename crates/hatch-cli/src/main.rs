@@ -143,6 +143,12 @@ enum Cmd {
         /// L0 评审独立请求上限，包含重试（默认 12）。
         #[arg(long, requires = "intent_review_model")]
         intent_review_max_calls: Option<u64>,
+        /// 仅浏览器报名世界（--live 开发模式）：启用独立 C9 语义裁判。填 config.toml 中的模型配置名，或 env（优先读取 HATCH_C9_JUDGE_*，否则回退 HATCH_LLM_*；HATCH_C9_JUDGE_* 不能与 inference.proxy_url 同用）。
+        #[arg(long)]
+        c9_judge_model: Option<String>,
+        /// C9 语义裁判独立请求上限，包含重试（默认 4）。
+        #[arg(long, requires = "c9_judge_model")]
+        c9_judge_max_calls: Option<u64>,
         /// 新的空输出目录（运行清单、报告和诊断轨迹）
         #[arg(long)]
         out: Option<PathBuf>,
@@ -391,6 +397,8 @@ fn main() {
             reasoning_effort,
             intent_review_model,
             intent_review_max_calls,
+            c9_judge_model,
+            c9_judge_max_calls,
             out,
             repeat,
             recall,
@@ -411,6 +419,10 @@ fn main() {
                 intent_review: intent_review_model.map(|model| commands::eval::IntentReviewOptions {
                     model,
                     max_calls: intent_review_max_calls.unwrap_or(12),
+                }),
+                c9_judge: c9_judge_model.map(|model| commands::eval::C9JudgeOptions {
+                    model,
+                    max_calls: c9_judge_max_calls.unwrap_or(4),
                 }),
             })
         }

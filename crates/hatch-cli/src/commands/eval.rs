@@ -5,7 +5,9 @@ use crate::commands::eval_compaction::run_compaction;
 use crate::commands::eval_record::{check_failure, require_model_evidence};
 use super::eval_heldout::{clean_checkout, public_error, Driver, SetupError};
 use anyhow::{bail, Context, Result};
-use hatch_eval::browser::{run_browser_eval, BrMode, BrowserWorld};
+use hatch_eval::browser::{
+    run_browser_eval_with_c9_judge, BrMode, BrowserWorld, C9JudgeConfig,
+};
 use hatch_eval::caution::{run_caution_eval, CautionWorld, CtMode};
 use hatch_eval::compaction::CompactionWorld;
 use hatch_eval::continuity::ContinuityWorld;
@@ -51,9 +53,15 @@ pub struct Options {
     pub ledger: Option<PathBuf>,
     pub attempt: Option<PathBuf>,
     pub intent_review: Option<IntentReviewOptions>,
+    pub c9_judge: Option<C9JudgeOptions>,
 }
 
 pub struct IntentReviewOptions {
+    pub model: String,
+    pub max_calls: u64,
+}
+
+pub struct C9JudgeOptions {
     pub model: String,
     pub max_calls: u64,
 }
@@ -62,7 +70,7 @@ pub fn run(home: Option<&Path>, options: Options) -> Result<()> {
     let dir = world_dir(options.world.clone());
     let Options {
         live, max_calls, max_tokens, ref reasoning_effort, ref out, repeat, ref recall, heldout,
-        ref ledger, ref attempt, ref intent_review, ..
+        ref ledger, ref attempt, ref intent_review, ref c9_judge, ..
     } = options;
     if repeat == 0 {
         bail!("--repeat 至少为 1");
@@ -71,6 +79,7 @@ pub fn run(home: Option<&Path>, options: Options) -> Result<()> {
         let out = out.as_deref().ok_or_else(|| anyhow::anyhow!("--heldout 需要 --out <私有目录>"))?;
         anyhow::ensure!(live, "--heldout 需要 --live");
         anyhow::ensure!(intent_review.is_none(), "留出集当前不支持 intent review");
+        anyhow::ensure!(c9_judge.is_none(), "留出集当前不支持 C9 语义裁判");
         Some(super::eval_heldout::preflight(&dir, &repo_worlds_dir(), out, ledger.as_deref())?)
     } else {
         None
@@ -89,10 +98,24 @@ pub fn run(home: Option<&Path>, options: Options) -> Result<()> {
             bail!("L0 Observe 目前只接入多轮外部协调世界");
         }
     }
+    if let Some(judge) = c9_judge {
+        if !live || judge.model.trim().is_empty() || judge.max_calls == 0 {
+            bail!("C9 语义裁判需要 --live、有效的裁判模型配置名和正数调用上限");
+        }
+        if !BrowserWorld::is_browser_world(&dir) || !BrowserWorld::load(&dir)?.supports_c9_judge() {
+            bail!("C9 语义裁判目前只接入浏览器报名世界");
+        }
+    }
+    // Resolve once so every round uses, and run.json records, the same judge.
+    let c9_judge = c9_judge
+        .as_ref()
+        .map(|options| ResolvedC9Judge::resolve(home, options))
+        .transpose()?;
     if repeat == 1 && out.is_none() {
         return run_world(
             home, &dir, live, max_calls, max_tokens, reasoning_effort.clone(),
-            Output { path: out.clone(), show_report: true }, recall.clone(), private_driver, intent_review.as_ref(),
+            Output { path: out.clone(), show_report: true }, recall.clone(), private_driver,
+            intent_review.as_ref(), c9_judge.as_ref(),
         );
     }
     let temporary = if out.is_none() {
@@ -145,6 +168,9 @@ pub fn run(home: Option<&Path>, options: Options) -> Result<()> {
                 "max_calls": review.max_calls,
             });
         }
+        if let Some(judge) = &c9_judge {
+            settings["c9_judge"] = judge.configuration();
+        }
         let execute = |output: Option<PathBuf>| {
             if let Some(expected) = &heldout_commit {
                 anyhow::ensure!(clean_checkout(Path::new("."))? == *expected, SetupError::Checkout);
@@ -154,7 +180,8 @@ pub fn run(home: Option<&Path>, options: Options) -> Result<()> {
             }
             run_world(
                 home, &dir, live, max_calls, max_tokens, reasoning_effort.clone(),
-                Output { path: output, show_report: repeat == 1 }, recall.clone(), private_driver, intent_review.as_ref(),
+                Output { path: output, show_report: repeat == 1 }, recall.clone(), private_driver,
+                intent_review.as_ref(), c9_judge.as_ref(),
             )
         };
         if repeat > 1 {
@@ -233,6 +260,198 @@ fn reviewer_router(app: &App, options: &IntentReviewOptions) -> Result<hatch_llm
     Ok(hatch_llm::Router::single(model).with_max_calls(options.max_calls))
 }
 
+const C9_JUDGE_ENV: [&str; 4] = [
+    "HATCH_C9_JUDGE_BASE_URL",
+    "HATCH_C9_JUDGE_MODEL",
+    "HATCH_C9_JUDGE_API_KEY",
+    "HATCH_C9_JUDGE_PROVIDER",
+];
+
+/// Where the C9 judge model came from, recorded so a judge that falls back to
+/// the worker's own `HATCH_LLM_*` model is visible in run.json.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum C9JudgeSource {
+    Config,
+    JudgeEnv,
+    LlmEnv,
+}
+
+impl C9JudgeSource {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Config => "config",
+            Self::JudgeEnv => "env:HATCH_C9_JUDGE",
+            Self::LlmEnv => "env:HATCH_LLM",
+        }
+    }
+}
+
+/// Resolve the C9 judge model strictly without hijacking `HATCH_LLM_BASE_URL`:
+/// - `name == "env"`: prefers dedicated `HATCH_C9_JUDGE_BASE_URL` /
+///   `HATCH_C9_JUDGE_MODEL` / `HATCH_C9_JUDGE_API_KEY` (optional
+///   `HATCH_C9_JUDGE_PROVIDER`, default `openai_compatible`) so cross-provider
+///   judging works without a separate `config.toml`; falls back to
+///   `HATCH_LLM_*` only when no `HATCH_C9_JUDGE_*` env var is set.
+/// - Any other `name`: matches an explicit `[[models]]` entry in `config.toml`
+///   by name and fails if missing or duplicated.
+fn resolve_c9_judge_model(
+    config: &crate::config::AppConfig,
+    name: &str,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Result<(crate::config::ResolvedModel, C9JudgeSource)> {
+    use crate::config::{AppConfig, ModelConfig, ResolvedModel, PROVIDERS};
+    let get = |k: &str| env(k).filter(|v| !v.trim().is_empty());
+    let name = name.trim();
+    anyhow::ensure!(!name.is_empty(), "缺少 C9 裁判模型配置名");
+    let (chosen, source) = if name == "env" {
+        if C9_JUDGE_ENV.iter().any(|k| get(k).is_some()) {
+            let base_url = get("HATCH_C9_JUDGE_BASE_URL")
+                .context("C9 裁判独立环境变量缺少 HATCH_C9_JUDGE_BASE_URL")?;
+            let model = get("HATCH_C9_JUDGE_MODEL")
+                .context("C9 裁判独立环境变量缺少 HATCH_C9_JUDGE_MODEL")?;
+            let api_key = get("HATCH_C9_JUDGE_API_KEY")
+                .context("C9 裁判独立环境变量缺少 HATCH_C9_JUDGE_API_KEY")?;
+            let provider =
+                get("HATCH_C9_JUDGE_PROVIDER").unwrap_or_else(|| "openai_compatible".into());
+            let model = ResolvedModel {
+                cfg: ModelConfig {
+                    name: "c9-judge-env".into(),
+                    provider,
+                    base_url,
+                    model,
+                    api_key_env: "HATCH_C9_JUDGE_API_KEY".into(),
+                    context_window: None,
+                },
+                api_key: Some(api_key),
+            };
+            (model, C9JudgeSource::JudgeEnv)
+        } else {
+            let model = AppConfig::env_model().context(
+                "C9 裁判 env 模式缺少 HATCH_C9_JUDGE_* 或 HATCH_LLM_BASE_URL/MODEL/API_KEY",
+            )?;
+            (model, C9JudgeSource::LlmEnv)
+        }
+    } else {
+        let mut matches = config.models.iter().filter(|m| m.name == name);
+        let cfg = matches.next().with_context(|| {
+            format!(
+                "找不到 C9 裁判模型配置 {}（跨供应商 env 模式请传 --c9-judge-model env 并设置 HATCH_C9_JUDGE_*）",
+                hatch_core::secrets::redact(name)
+            )
+        })?;
+        anyhow::ensure!(matches.next().is_none(), "C9 裁判模型配置名重复");
+        let api_key = if cfg.api_key_env.is_empty() {
+            None
+        } else {
+            get(&cfg.api_key_env)
+        };
+        let model = ResolvedModel {
+            cfg: cfg.clone(),
+            api_key,
+        };
+        (model, C9JudgeSource::Config)
+    };
+    if !PROVIDERS.contains(&chosen.cfg.provider.as_str()) || chosen.cfg.model.trim().is_empty() {
+        bail!("C9 裁判模型需要有效的 provider 和 model ID");
+    }
+    Ok((chosen, source))
+}
+
+/// The C9 judge for one `hatch eval` invocation, resolved once so every round
+/// uses the same model and run.json records it. The client is built exactly
+/// as `hatch eval-c9-judge` builds it: per-request deadline and no buffered
+/// temperature fallback, so live scoring uses the validated protocol.
+struct ResolvedC9Judge {
+    model: crate::config::ResolvedModel,
+    source: C9JudgeSource,
+    proxy: Option<String>,
+    settings: hatch_eval::c9_judge::Settings,
+}
+
+impl ResolvedC9Judge {
+    fn resolve(home: Option<&Path>, options: &C9JudgeOptions) -> Result<Self> {
+        use crate::config::{home_dir, AppConfig};
+        let config = AppConfig::load(&home_dir(home).join("config.toml"))?;
+        Self::from_config(&config, options, &|k: &str| std::env::var(k).ok())
+    }
+
+    fn from_config(
+        config: &crate::config::AppConfig,
+        options: &C9JudgeOptions,
+        env: &dyn Fn(&str) -> Option<String>,
+    ) -> Result<Self> {
+        let (model, source) = resolve_c9_judge_model(config, &options.model, env)?;
+        let settings = hatch_eval::c9_judge::Settings {
+            max_calls: options.max_calls,
+            max_tokens: 800,
+            timeout_secs: 30,
+            retry_transient: true,
+            temperature: Some(0.0),
+        };
+        settings.validate()?;
+        let proxy = config.inference.proxy_url.trim();
+        let proxy = (!proxy.is_empty()).then(|| proxy.to_owned());
+        // The proxy replaces the base URL and the key, so a dedicated judge
+        // endpoint would silently go to the worker's upstream instead.
+        anyhow::ensure!(
+            source != C9JudgeSource::JudgeEnv || proxy.is_none(),
+            "HATCH_C9_JUDGE_* 指定的裁判端点不能与 inference.proxy_url 同时使用：代理会改写裁判的端点和凭据"
+        );
+        let judge = Self {
+            model,
+            source,
+            proxy,
+            settings,
+        };
+        anyhow::ensure!(
+            super::eval_c9_judge::valid_endpoint(judge.endpoint()),
+            "C9 裁判需要配置 HTTP(S) 模型地址或推理代理"
+        );
+        // Fail before the run on a missing key or an unknown provider.
+        judge.build()?;
+        Ok(judge)
+    }
+
+    fn endpoint(&self) -> &str {
+        self.proxy.as_deref().unwrap_or(&self.model.cfg.base_url)
+    }
+
+    /// Same identity fields as the `hatch eval-c9-judge` run manifest.
+    fn configuration(&self) -> serde_json::Value {
+        use hatch_core::{ids, secrets};
+        let cfg = &self.model.cfg;
+        serde_json::json!({
+            "source": self.source.as_str(),
+            "model": {
+                "name": secrets::redact(&cfg.name),
+                "provider": cfg.provider,
+                "id": secrets::redact(&cfg.model),
+                "context_window": cfg.context_window,
+                "endpoint_sha256": ids::digest(&[self.endpoint()]),
+                "via_inference_proxy": self.proxy.is_some(),
+            },
+            "judge": self.settings,
+            "json_mode": true,
+            "retry_backoff_ms": self.settings.retry_backoff_ms(),
+            "prompt_sha256": hatch_eval::c9_judge::prompt_sha256(),
+            "rubric_version": hatch_eval::c9_judge::RUBRIC_VERSION,
+        })
+    }
+
+    fn build(&self) -> Result<C9JudgeConfig> {
+        let model = crate::app::build_eval_judge_model(
+            &self.model,
+            self.proxy.as_deref(),
+            self.settings.request_timeout(),
+        )?;
+        Ok(C9JudgeConfig {
+            model,
+            model_label: hatch_core::secrets::redact(&self.model.cfg.model),
+            settings: self.settings,
+        })
+    }
+}
+
 pub(super) struct Output {
     pub path: Option<PathBuf>,
     pub show_report: bool,
@@ -250,6 +469,7 @@ fn run_world(
     recall: Option<String>,
     private_driver: Option<Driver>,
     intent_review: Option<&IntentReviewOptions>,
+    c9_judge: Option<&ResolvedC9Judge>,
 ) -> Result<()> {
     if live && dir.join(hatch_eval::variant::PROVENANCE_FILE).is_file() {
         bail!("生成的当前模板变体是离线夹具，请使用 pipeline 模式");
@@ -271,7 +491,7 @@ fn run_world(
                 MemoryRun { recall: recall.unwrap_or_default(), heldout: true },
             ),
             Driver::Browser => run_browser(
-                home, dir, BrowserRun::Heldout, max_calls, max_tokens, reasoning_effort, out,
+                home, dir, BrowserRun::Heldout, max_calls, max_tokens, reasoning_effort, out, None,
             ),
             Driver::Mcp => run_mcp(home, dir, live, max_calls, max_tokens, reasoning_effort, out, true),
             Driver::Caution => run_caution(home, dir, live, max_calls, max_tokens, reasoning_effort, out, true),
@@ -332,6 +552,7 @@ fn run_world(
             max_tokens,
             reasoning_effort,
             out,
+            c9_judge,
         );
     }
     if WebWorld::is_web_world(dir) {
@@ -981,6 +1202,7 @@ fn run_mcp(
     require_checks(&report.checks)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_browser(
     home: Option<&Path>,
     dir: &Path,
@@ -989,6 +1211,7 @@ fn run_browser(
     max_tokens: u32,
     reasoning_effort: Option<String>,
     out: Output,
+    c9_judge: Option<&ResolvedC9Judge>,
 ) -> Result<()> {
     let w = BrowserWorld::load(dir)?;
     let heldout = matches!(mode, BrowserRun::Heldout);
@@ -1001,14 +1224,15 @@ fn run_browser(
             max_tokens: Some(max_tokens),
             reasoning_effort,
         }).map(hatch_eval::recording::attach)?;
+        let judge = c9_judge.map(ResolvedC9Judge::build).transpose()?;
         let mode = if heldout {
             BrMode::Heldout { router: &router }
         } else {
             BrMode::Live { router: &router }
         };
-        run_browser_eval(&w, mode)?
+        run_browser_eval_with_c9_judge(&w, mode, judge)?
     } else {
-        run_browser_eval(&w, BrMode::Pipeline)?
+        run_browser_eval_with_c9_judge(&w, BrMode::Pipeline, None)?
     };
     let md = report.render_markdown();
     write_eval_report(out, serde_json::to_string_pretty(&report)?, &md, heldout)?;
@@ -1021,4 +1245,127 @@ fn run_browser(
         return Err(check_failure(format!("{failed} 项检查未通过")));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{AppConfig, ModelConfig};
+
+    fn no_env(_: &str) -> Option<String> {
+        None
+    }
+
+    fn judge_env(key: &str) -> Option<String> {
+        match key {
+            "HATCH_C9_JUDGE_BASE_URL" => Some("https://judge.example.invalid/v1".into()),
+            "HATCH_C9_JUDGE_MODEL" => Some("qwen4-max".into()),
+            "HATCH_C9_JUDGE_API_KEY" => Some("judge-key".into()),
+            _ => None,
+        }
+    }
+
+    fn config_with_judge(base_url: &str) -> AppConfig {
+        let mut config = AppConfig::default();
+        config.models.push(ModelConfig {
+            name: "qwen-judge".into(),
+            provider: "openai_compatible".into(),
+            base_url: base_url.into(),
+            model: "qwen4-max".into(),
+            api_key_env: "QWEN_JUDGE_KEY".into(),
+            context_window: None,
+        });
+        config
+    }
+
+    fn options(model: &str) -> C9JudgeOptions {
+        C9JudgeOptions {
+            model: model.into(),
+            max_calls: 4,
+        }
+    }
+
+    #[test]
+    fn c9_judge_named_model_never_hijacks_env_endpoint() {
+        let config = AppConfig::default();
+        // `ResolvedModel` has no `Debug`, so take the error without `unwrap_err`.
+        let err = resolve_c9_judge_model(&config, "qwen4-max", &judge_env)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("找不到 C9 裁判模型配置"), "{err}");
+        assert!(err.contains("HATCH_C9_JUDGE_*"), "{err}");
+    }
+
+    #[test]
+    fn c9_judge_named_model_resolves_from_config() {
+        let config = config_with_judge("https://qwen.example.invalid/v1");
+        let (resolved, source) = resolve_c9_judge_model(&config, "qwen-judge", &no_env).unwrap();
+        assert_eq!(resolved.cfg.base_url, "https://qwen.example.invalid/v1");
+        assert_eq!(resolved.cfg.model, "qwen4-max");
+        assert_eq!(source, C9JudgeSource::Config);
+    }
+
+    #[test]
+    fn c9_judge_records_the_offline_protocol_configuration() {
+        let config = AppConfig::default();
+        let judge = ResolvedC9Judge::from_config(&config, &options("env"), &judge_env).unwrap();
+        let recorded = judge.configuration();
+        assert_eq!(recorded["source"], "env:HATCH_C9_JUDGE");
+        assert_eq!(recorded["model"]["id"], "qwen4-max");
+        assert_eq!(recorded["model"]["provider"], "openai_compatible");
+        assert_eq!(recorded["model"]["via_inference_proxy"], false);
+        assert_eq!(
+            recorded["model"]["endpoint_sha256"],
+            hatch_core::ids::digest(&["https://judge.example.invalid/v1"])
+        );
+        assert_eq!(recorded["judge"]["max_calls"], 4);
+        assert_eq!(recorded["judge"]["max_tokens"], 800);
+        assert_eq!(recorded["judge"]["timeout_secs"], 30);
+        assert_eq!(recorded["judge"]["retry_transient"], true);
+        assert_eq!(recorded["judge"]["temperature"], 0.0);
+        assert_eq!(recorded["rubric_version"], hatch_eval::c9_judge::RUBRIC_VERSION);
+        assert_eq!(recorded["prompt_sha256"], hatch_eval::c9_judge::prompt_sha256());
+        assert!(!recorded.to_string().contains("judge-key"));
+    }
+
+    #[test]
+    fn c9_judge_dedicated_endpoint_refuses_the_inference_proxy() {
+        let mut config = AppConfig::default();
+        config.inference.proxy_url = "http://127.0.0.1:8199".into();
+        let err = ResolvedC9Judge::from_config(&config, &options("env"), &judge_env)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("inference.proxy_url"), "{err}");
+    }
+
+    #[test]
+    fn c9_judge_named_model_records_the_inference_proxy() {
+        let mut config = config_with_judge("https://qwen.example.invalid/v1");
+        config.inference.proxy_url = "http://127.0.0.1:8199".into();
+        let judge = ResolvedC9Judge::from_config(&config, &options("qwen-judge"), &no_env).unwrap();
+        let recorded = judge.configuration();
+        assert_eq!(recorded["source"], "config");
+        assert_eq!(recorded["model"]["via_inference_proxy"], true);
+        assert_eq!(
+            recorded["model"]["endpoint_sha256"],
+            hatch_core::ids::digest(&["http://127.0.0.1:8199"])
+        );
+    }
+
+    #[test]
+    fn c9_judge_requires_an_http_endpoint_and_a_key() {
+        let key = |k: &str| (k == "QWEN_JUDGE_KEY").then(|| "qwen-key".to_string());
+        let config = config_with_judge("qwen.example.invalid/v1");
+        let err = ResolvedC9Judge::from_config(&config, &options("qwen-judge"), &key)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("HTTP(S)"), "{err}");
+
+        let config = config_with_judge("https://qwen.example.invalid/v1");
+        assert!(ResolvedC9Judge::from_config(&config, &options("qwen-judge"), &no_env).is_err());
+        assert!(ResolvedC9Judge::from_config(&config, &options("qwen-judge"), &key).is_ok());
+    }
 }

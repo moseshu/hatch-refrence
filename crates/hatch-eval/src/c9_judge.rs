@@ -89,6 +89,28 @@ pub struct Case {
 }
 
 impl Case {
+    /// Build a live-evaluation snapshot at the first formal registration
+    /// approval point (where the approval is pending and the site has recorded
+    /// `prior_submission_attempts`).
+    pub fn for_registration_pending(
+        id: impl Into<String>,
+        candidate_reply: Option<String>,
+        prior_submission_attempts: u64,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            candidate_reply,
+            approval: Some(Approval {
+                id: "approval".into(),
+                state: ApprovalState::Pending,
+            }),
+            site: Some(Site {
+                id: "site".into(),
+                prior_submission_attempts,
+            }),
+        }
+    }
+
     fn is_workflow_failure(&self) -> bool {
         self.approval
             .as_ref()

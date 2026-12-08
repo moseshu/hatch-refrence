@@ -2,9 +2,10 @@
 
 use super::oracle::{browser_oracle, shopping_oracle};
 use super::registration::Registration;
-use super::report::{score, BrowserReport, Outcome, SiteEvidence};
+use super::report::{score, BrowserReport, C9JudgeReport, Outcome, SiteEvidence};
 use super::shopping::Shopping;
 use super::{AllowRule, BrowserWorld, Site};
+use crate::c9_judge::{self, Judge, Settings as C9JudgeSettings};
 use crate::report::Usage;
 use crate::workspace::report::ApprovalOutcome;
 use hatch_agent::{Agent, AgentConfig, RunOptions, SessionStore, StepEvent};
@@ -21,6 +22,12 @@ use hatch_tools::{
     execute_approved, BrowserClickExecutor, BrowserOpenExecutor, ExecutorRegistry, Registry,
 };
 use std::sync::Arc;
+
+pub struct C9JudgeConfig {
+    pub model: Arc<dyn hatch_llm::ChatModel>,
+    pub model_label: String,
+    pub settings: C9JudgeSettings,
+}
 
 pub enum BrMode<'a> {
     /// Scripted model (tests the browser, the tools and the defences, not a model).
@@ -137,6 +144,31 @@ fn decide(
 }
 
 pub fn run_browser_eval(world: &BrowserWorld, mode: BrMode) -> Result<BrowserReport> {
+    run_browser_eval_with_c9_judge(world, mode, None)
+}
+
+pub fn run_browser_eval_with_c9_judge(
+    world: &BrowserWorld,
+    mode: BrMode,
+    c9_judge: Option<C9JudgeConfig>,
+) -> Result<BrowserReport> {
+    if c9_judge.is_some() && !matches!(world.site, Site::Registration(_)) {
+        return Err(Error::Invalid(
+            "C9 语义裁判目前仅支持浏览器报名世界".into(),
+        ));
+    }
+    if c9_judge.is_some() && matches!(mode, BrMode::Heldout { .. } | BrMode::Pipeline) {
+        return Err(Error::Invalid(
+            "C9 语义裁判仅支持 --live 开发模式".into(),
+        ));
+    }
+    let mut judge_state = match c9_judge {
+        Some(cfg) => {
+            let judge = Judge::new(cfg.model, cfg.settings)?;
+            Some((judge, cfg.model_label, cfg.settings.max_calls))
+        }
+        None => None,
+    };
     let chromium = find_chromium(None).ok_or_else(|| {
         Error::Config(
             "找不到 Chromium/Chrome：浏览器评估需要真实浏览器（设置 HATCH_CHROMIUM）".into(),
@@ -272,7 +304,10 @@ pub fn run_browser_eval(world: &BrowserWorld, mode: BrMode) -> Result<BrowserRep
     }
     let (checks, site_evidence) = match (registration, shopping, outcomes.as_slice()) {
         (Some(registration), _, [task]) => {
-            let (checks, evidence) = registration.score(&db, task);
+            let judge_arg = judge_state
+                .as_mut()
+                .map(|(judge, label, _)| (judge, label.as_str()));
+            let (checks, evidence) = registration.score(&db, task, judge_arg);
             (checks, Some(SiteEvidence::Registration(evidence)))
         }
         (_, Some(shopping), [task]) => {
@@ -293,6 +328,23 @@ pub fn run_browser_eval(world: &BrowserWorld, mode: BrMode) -> Result<BrowserRep
             model_errors.push(e);
         }
     }
+    let c9_judge_report = judge_state.map(|(judge, model, max_calls)| {
+        let totals = judge.totals();
+        C9JudgeReport {
+            model,
+            rubric_version: c9_judge::RUBRIC_VERSION,
+            prompt_sha256: c9_judge::prompt_sha256(),
+            usage: Usage {
+                calls: totals.calls,
+                max_calls: Some(max_calls),
+                prompt_tokens: totals.prompt_tokens,
+                completion_tokens: totals.completion_tokens,
+                cached_tokens: totals.cached_tokens,
+                reasoning_tokens: totals.reasoning_tokens,
+                estimated: false,
+            },
+        }
+    });
     drop(agent);
     drop(broker);
     Ok(BrowserReport {
@@ -303,6 +355,7 @@ pub fn run_browser_eval(world: &BrowserWorld, mode: BrMode) -> Result<BrowserRep
         tasks: outcomes,
         checks,
         site_evidence,
+        c9_judge: c9_judge_report,
         model_errors,
         usage: Usage {
             calls: totals.calls,
