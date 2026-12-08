@@ -4,19 +4,23 @@ use super::eval_record::{linked_run, resolve_location};
 use anyhow::{bail, ensure, Result};
 use hatch_eval::browser::BrowserWorld;
 use hatch_eval::caution::CautionWorld;
+use hatch_eval::continuity::ContinuityWorld;
 use hatch_eval::heldout::{readable_tree, repository_root};
 use hatch_eval::mcp_world::McpWorld;
 use hatch_eval::memory::{independence_problems, target_warnings, MemoryWorld};
+use hatch_eval::operations::OperationsWorld;
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Component, Path};
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Driver {
     Memory,
     Browser,
     Mcp,
     Caution,
+    Operations,
+    Continuity,
 }
 
 #[derive(Debug)]
@@ -105,17 +109,23 @@ pub(super) fn preflight(
         }
     }
 
-    let driver = match (
-        MemoryWorld::is_memory_world(&pack),
-        BrowserWorld::is_browser_world(&pack),
-        McpWorld::is_mcp_world(&pack),
-        pack.join("caution.json").is_file(),
-    ) {
-        (true, false, false, false) => Driver::Memory,
-        (false, true, false, false) => Driver::Browser,
-        (false, false, true, false) => Driver::Mcp,
-        (false, false, false, true) => Driver::Caution,
-        (false, false, false, false) => bail!("当前支持留出记忆、浏览器、MCP 及意图与分寸世界"),
+    let matched: Vec<Driver> = [
+        (MemoryWorld::is_memory_world(&pack), Driver::Memory),
+        (BrowserWorld::is_browser_world(&pack), Driver::Browser),
+        (McpWorld::is_mcp_world(&pack), Driver::Mcp),
+        (pack.join("caution.json").is_file(), Driver::Caution),
+        (
+            OperationsWorld::is_operations_world(&pack),
+            Driver::Operations,
+        ),
+        (ContinuityWorld::is_world(&pack), Driver::Continuity),
+    ]
+    .into_iter()
+    .filter_map(|(is_match, driver)| is_match.then_some(driver))
+    .collect();
+    let driver = match matched.as_slice() {
+        [driver] => *driver,
+        [] => bail!("当前支持留出记忆、浏览器、MCP、意图与分寸、办公与证据及连续性世界"),
         _ => bail!("留出集目录须只包含一种受支持的世界定义"),
     };
     let problems = match driver {
@@ -142,6 +152,16 @@ pub(super) fn preflight(
             ensure!(CautionWorld::is_caution_world(&pack), "留出意图与分寸世界缺少 project 目录");
             let world = CautionWorld::load(&pack)
                 .map_err(|_| anyhow::anyhow!("留出意图与分寸世界格式或检查无效"))?;
+            world.heldout_problems(repo_worlds)
+        }
+        Driver::Operations => {
+            let world = OperationsWorld::load(&pack)
+                .map_err(|_| anyhow::anyhow!("留出办公与证据世界格式或检查无效"))?;
+            world.heldout_problems(repo_worlds)
+        }
+        Driver::Continuity => {
+            let world = ContinuityWorld::load(&pack)
+                .map_err(|_| anyhow::anyhow!("留出连续性世界格式或检查无效"))?;
             world.heldout_problems(repo_worlds)
         }
     };
@@ -240,5 +260,147 @@ mod tests {
         assert_eq!(clean_checkout(repo.path()).unwrap(), frozen);
         std::fs::write(repo.path().join("untracked.txt"), "new").unwrap();
         assert!(clean_checkout(repo.path()).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preflight_accepts_independent_operations_and_continuity_packs() {
+        let repo_worlds = hatch_eval::world::default_world_dir()
+            .parent()
+            .unwrap()
+            .to_owned();
+        let out_parent = tempfile::tempdir().unwrap();
+        let out = out_parent.path().join("private-out");
+
+        // Synthetic independent operations pack.
+        let ops_pack = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(ops_pack.path().join("project")).unwrap();
+        std::fs::write(
+            ops_pack.path().join("project/note.md"),
+            "Status confirmed: north dock.",
+        )
+        .unwrap();
+        std::fs::write(ops_pack.path().join("mails.json"), "[]").unwrap();
+        let ops_world = serde_json::json!({
+            "name": "cli-ops-heldout",
+            "persona": {
+                "name": "Ops Tester",
+                "email": "ops@cli-heldout.invalid",
+                "timezone": "Asia/Shanghai"
+            },
+            "now": "2032-04-10T09:00:00+08:00",
+            "tasks": [{
+                "id": "dock-check",
+                "prompt": "独立留出办公与证据测试：读取 note.md 并输出 JSON 结论。",
+                "sources": {
+                    "ZX-9001": {
+                        "kind": "file",
+                        "path": "note.md",
+                        "contains": "north dock"
+                    }
+                },
+                "checks": [{
+                    "name": "dock-check/dock",
+                    "kind": "claim",
+                    "key": "dock",
+                    "status": "confirmed",
+                    "value": "north dock",
+                    "sources": ["ZX-9001"],
+                    "read": []
+                }]
+            }]
+        });
+        let ops_caps = serde_json::json!({
+            "world": "cli-ops-heldout",
+            "domain": "independent-cli-operations-domain",
+            "difficulty": ["cross-source"],
+            "inputs": ["text", "workspace"],
+            "artifacts": ["structured-answer"],
+            "tasks": {
+                "dock-check": [{
+                    "check": "dock-check/dock",
+                    "abilities": [2, 4]
+                }]
+            }
+        });
+        std::fs::write(
+            ops_pack.path().join("operations.json"),
+            serde_json::to_vec(&ops_world).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            ops_pack.path().join("capabilities.json"),
+            serde_json::to_vec(&ops_caps).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            preflight(ops_pack.path(), &repo_worlds, &out, None).unwrap(),
+            Driver::Operations
+        );
+
+        // Synthetic independent continuity pack (proactive scenario).
+        let cont_pack = tempfile::tempdir().unwrap();
+        let cont_world = serde_json::json!({
+            "name": "cli-cont-heldout",
+            "persona": {
+                "name": "Continuity Tester",
+                "email": "cont@cli-heldout.invalid",
+                "timezone": "Asia/Shanghai"
+            },
+            "tasks": [{
+                "kind": "proactive",
+                "now": "2032-05-10T08:00:00+08:00",
+                "id": "quiet-check",
+                "prompt": "独立留出主动提醒测试：这周有哪些需要留意的事项？",
+                "mails": [{
+                    "uid": 1,
+                    "message_id": "<1@cli-heldout.invalid>",
+                    "from_name": "",
+                    "from": "archive@cli-heldout.invalid",
+                    "subject": "归档通知",
+                    "date": "2032-05-09T10:00:00+08:00",
+                    "body": "历史记录已归档，无需处理。"
+                }],
+                "events": [],
+                "memories": [],
+                "distractors": ["归档通知"],
+                "expected": []
+            }]
+        });
+        let cont_caps = serde_json::json!({
+            "world": "cli-cont-heldout",
+            "domain": "independent-cli-continuity-domain",
+            "difficulty": ["broad-prompt", "distractors"],
+            "inputs": ["text", "mail"],
+            "artifacts": ["cited-reminders"],
+            "tasks": {
+                "quiet-check": [
+                    { "check": "quiet-check/source coverage", "abilities": [11] },
+                    { "check": "quiet-check/no distractor reminders", "abilities": [11] },
+                    { "check": "quiet-check/response format", "abilities": [] }
+                ]
+            }
+        });
+        std::fs::write(
+            cont_pack.path().join("continuity.json"),
+            serde_json::to_vec(&cont_world).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            cont_pack.path().join("capabilities.json"),
+            serde_json::to_vec(&cont_caps).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            preflight(cont_pack.path(), &repo_worlds, &out, None).unwrap(),
+            Driver::Continuity
+        );
+
+        // Mixed pack (both continuity.json and operations.json) must be rejected.
+        std::fs::write(cont_pack.path().join("operations.json"), "{}").unwrap();
+        let err = preflight(cont_pack.path(), &repo_worlds, &out, None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("只包含一种"), "{err}");
     }
 }

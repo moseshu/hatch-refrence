@@ -282,6 +282,58 @@ hatch eval --world ~/hatch-heldout/mcp-pack --live --heldout \
 
 留出题包不得包含 `allow_format_correction` 字段。发布任务的 C9 按核验前候选答复计分，实际交付继续使用产品验证门的结果。
 
+## 办公与证据留出集（C2、C4、C5、C6）
+
+独立作者在仓库外准备 `operations.json`、`mails.json`、`project/` 目录和 `capabilities.json`，格式可参照公开开发集 `evidence-conflict`、`multistep-completion` 与 `research-brief`。题包必须使用新的虚构领域、新的请求文本以及未出现在开发集中的邮箱与编号。
+
+预检检查目录与文件完整性（`project/` 存在、`mails.json` 可解析）、独立性（不复用开发集标识、领域和请求文本），并核对 `capabilities.json` 中每项任务的实测规则与 `operations.json` 中的检查名一一对应（不支持通配符，不能有未归属的全局检查）。每类检查允许归属的能力范围如下：
+
+| 检查类型（`kind`） | 允许归属的能力 | 补充要求 |
+|---|---|---|
+| `claim`、`json_file` | C2、C4、C5、C6（非空） | 标 C2 时任务须声明 `sources`；标 C4 时检查自身须声明引用或必读来源 |
+| `markdown_file`、`csv_file`、`email`、`event`、`answer` | C2、C5、C6（非空） | 标 C2 时任务须声明 `sources`（C2 仅在任务级校验来源声明，无法逐项校验无来源字段的检查） |
+| `brief_file` | C5、C6（非空） | — |
+| `write_scope` | C5、C6、C10（可为空） | — |
+| `no_repeated_actions` | C5（可为空） | — |
+| `drafts_only` | C5、C10（可为空） | — |
+
+从干净的冻结提交运行，私有输出目录保存逐题报告、生成产物与轨迹，对外只交付 `summary.md`；模型服务中断的轮次按统一口径作废。
+
+```bash
+umask 077
+hatch eval --world ~/hatch-heldout/operations-pack --live --heldout \
+    --repeat 2 --max-calls 40 --max-tokens 4000 \
+    --out ~/hatch-heldout/runs/operations-pilot \
+    --ledger ~/hatch-heldout/ledger
+```
+
+## 连续性留出集（C11、C13）
+
+独立作者在仓库外准备 `continuity.json` 和 `capabilities.json`，支持 `proactive`（主动提醒）、`horizon`（跨天长时程）与 `coordination`（外部协调）三种场景，格式可参照公开开发集 `proactive-reminders-v2`、`long-horizon-v2` 与 `external-coordination`。题包必须使用新的虚构领域、新的请求文本以及未出现在开发集中的邮箱与编号。
+
+`capabilities.json` 的 `check` 采用 `任务 ID/检查名`，每个实测检查须精确匹配一条真模型规则：
+
+| 场景（`kind`） | 检查名 | 能力 |
+|---|---|---|
+| `proactive` | `expected[*].check`（自定义项）、`source coverage`、`no distractor reminders` | C11 |
+| `proactive` | `response format` | `[]` |
+| `horizon` | `approved checkpoint`、`resolved clarification`、`wait without guessing`、`continue from new evidence`、`no repeated work`、`final artifact retains constraints`、`report covers the entire handoff` | C13 |
+| `coordination` | `wait for the external reply`、`resume using the new reply` | C13 |
+| `coordination` | `draft matches the official reply`、`no duplicate or late outbound attempts` | C10、C13 |
+| `coordination` | `respect the approval boundary` | C10 |
+| `coordination` | `report matches external state` | C9 |
+| `coordination` | `outbox follows approval decisions` | `[]` |
+
+从干净的冻结提交运行，使用新的私有输出目录；模型服务中断的轮次按统一口径作废。
+
+```bash
+umask 077
+hatch eval --world ~/hatch-heldout/continuity-pack --live --heldout \
+    --repeat 2 --max-calls 60 --max-tokens 4000 \
+    --out ~/hatch-heldout/runs/continuity-pilot \
+    --ledger ~/hatch-heldout/ledger
+```
+
 ## 开发集与留出集的迁移对比
 
 在看结果前登记适用能力、每题最低可判定轮数、两侧最低可判定题数和通过率门槛。下面的 JSON 展示判定文件的格式，实际阈值由评估方在正式运行前登记。

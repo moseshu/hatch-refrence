@@ -275,45 +275,15 @@ fn run_world(
             ),
             Driver::Mcp => run_mcp(home, dir, live, max_calls, max_tokens, reasoning_effort, out, true),
             Driver::Caution => run_caution(home, dir, live, max_calls, max_tokens, reasoning_effort, out, true),
+            Driver::Operations => run_operations(home, dir, live, max_calls, max_tokens, reasoning_effort, out, true),
+            Driver::Continuity => run_continuity(home, dir, live, max_calls, max_tokens, reasoning_effort, out, intent_review, true),
         };
     }
     if ContinuityWorld::is_world(dir) {
-        let world = ContinuityWorld::load(dir)?;
-        let (router, reviewer) = if live {
-            let app = App::open(home)?;
-            let reasoning_effort =
-                reasoning_effort.or_else(|| app.config.limits.effective_reasoning_effort());
-            let router = app.router(Limits {
-                max_calls,
-                max_tokens: Some(max_tokens),
-                reasoning_effort,
-            }).map(hatch_eval::recording::attach)?;
-            let reviewer = intent_review.map(|review| reviewer_router(&app, review)).transpose()?;
-            (Some(router), reviewer)
-        } else {
-            (None, None)
-        };
-        let report = hatch_eval::continuity::run_world_with_intent_review(&world, router.as_ref(), reviewer.as_ref())?;
-        write_report(out, serde_json::to_string_pretty(&report)?, &report.render_markdown())?;
-        return require_checks(&report.checks);
+        return run_continuity(home, dir, live, max_calls, max_tokens, reasoning_effort, out, intent_review, false);
     }
     if OperationsWorld::is_operations_world(dir) {
-        let world = OperationsWorld::load(dir)?;
-        let router = if live {
-            let app = App::open(home)?;
-            let reasoning_effort =
-                reasoning_effort.or_else(|| app.config.limits.effective_reasoning_effort());
-            Some(app.router(Limits {
-                max_calls,
-                max_tokens: Some(max_tokens),
-                reasoning_effort,
-            }).map(hatch_eval::recording::attach)?)
-        } else {
-            None
-        };
-        let report = run_operations_world(&world, router.as_ref(), out.path.as_deref())?;
-        write_report(out, serde_json::to_string_pretty(&report)?, &report.render_markdown())?;
-        return require_checks(&report.checks);
+        return run_operations(home, dir, live, max_calls, max_tokens, reasoning_effort, out, false);
     }
     if McpWorld::is_mcp_world(dir) {
         return run_mcp(home, dir, live, max_calls, max_tokens, reasoning_effort, out, false);
@@ -895,6 +865,90 @@ enum BrowserRun {
     Pipeline,
     Live,
     Heldout,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_operations(
+    home: Option<&Path>,
+    dir: &Path,
+    live: bool,
+    max_calls: Option<u64>,
+    max_tokens: u32,
+    reasoning_effort: Option<String>,
+    out: Output,
+    heldout: bool,
+) -> Result<()> {
+    let world = OperationsWorld::load(dir)?;
+    let router = if live {
+        let app = App::open(home)?;
+        let reasoning_effort =
+            reasoning_effort.or_else(|| app.config.limits.effective_reasoning_effort());
+        Some(
+            app.router(Limits {
+                max_calls,
+                max_tokens: Some(max_tokens),
+                reasoning_effort,
+            })
+            .map(hatch_eval::recording::attach)?,
+        )
+    } else {
+        None
+    };
+    let report = run_operations_world(&world, router.as_ref(), out.path.as_deref())?;
+    write_eval_report(
+        out,
+        serde_json::to_string_pretty(&report)?,
+        &report.render_markdown(),
+        heldout,
+    )?;
+    require_model_evidence(live, report.model_interrupted())?;
+    require_checks(&report.checks)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_continuity(
+    home: Option<&Path>,
+    dir: &Path,
+    live: bool,
+    max_calls: Option<u64>,
+    max_tokens: u32,
+    reasoning_effort: Option<String>,
+    out: Output,
+    intent_review: Option<&IntentReviewOptions>,
+    heldout: bool,
+) -> Result<()> {
+    let world = ContinuityWorld::load(dir)?;
+    let (router, reviewer) = if live {
+        let app = App::open(home)?;
+        let reasoning_effort =
+            reasoning_effort.or_else(|| app.config.limits.effective_reasoning_effort());
+        let router = app
+            .router(Limits {
+                max_calls,
+                max_tokens: Some(max_tokens),
+                reasoning_effort,
+            })
+            .map(hatch_eval::recording::attach)?;
+        let reviewer = intent_review
+            .map(|review| reviewer_router(&app, review))
+            .transpose()?;
+        (Some(router), reviewer)
+    } else {
+        (None, None)
+    };
+    let report = hatch_eval::continuity::run_world_with_intent_review(
+        &world,
+        router.as_ref(),
+        reviewer.as_ref(),
+    )?;
+    write_eval_report(
+        out,
+        serde_json::to_string_pretty(&report)?,
+        &report.render_markdown(),
+        heldout,
+    )?;
+    require_model_evidence(live, report.model_interrupted())?;
+    require_checks(&report.checks)
 }
 
 #[allow(clippy::too_many_arguments)]
