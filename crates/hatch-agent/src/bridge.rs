@@ -19,7 +19,7 @@ use serde_json::{json, Value};
 pub const FIND_TOOL: &str = "find_tool";
 pub const USE_TOOL: &str = "use_tool";
 /// Matches per search; each carries its full input schema.
-pub const FIND_MATCHES_MAX: usize = 3;
+pub const FIND_MATCHES_MAX: usize = 5;
 /// Room for the hidden tools' names in find_tool's own description.
 const BRIDGE_NAMES_MAX_CHARS: usize = 1_200;
 
@@ -36,13 +36,16 @@ pub const USE_USAGE: &str = "use_tool needs { \"name\": \"the exact tool name\",
 /// tools are the workhorses for workspace work; web fetch/search cover
 /// lookup; the two `propose_*` tools are outbound actions, listed so they
 /// are always called by their own name; `approval_status` is how the
-/// model checks the pending queue. `browser_open` is listed too: opening
-/// a page is the read entry point for browsing, and it is approval-gated
-/// (`fetch_web`), so listing it costs no safety. Everything else is
-/// reachable through `find_tool`: `memory_explain` (diagnostic),
-/// `calendar_free_slots` (scheduling detail), `fs_glob` (covered by
-/// `fs_list` + `fs_grep`), the remaining `browser_*` tools, the artifact
-/// tools (UI cards, rare in chat), MCP and connector tools (variable set).
+/// model checks the pending queue. Core browser interaction primitives
+/// (`browser_open`, `browser_read`, `browser_click`, `browser_type`,
+/// `browser_select`) are listed too: every web workflow needs them, and
+/// each remains gated by the same policy/approval checks as a bridged
+/// call. Everything else is reachable through `find_tool`:
+/// `memory_explain` (diagnostic), `calendar_free_slots` (scheduling
+/// detail), `fs_glob` (covered by `fs_list` + `fs_grep`), secondary
+/// `browser_*` tools (`browser_back`, `browser_find`, `browser_close`,
+/// `browser_downloads`, …), the artifact tools (UI cards, rare in chat),
+/// MCP and connector tools (variable set).
 pub const HOT_TOOLS: &[&str] = &[
     "memory_search",
     "memory_add",
@@ -61,6 +64,10 @@ pub const HOT_TOOLS: &[&str] = &[
     "web_fetch",
     "web_search",
     "browser_open",
+    "browser_read",
+    "browser_click",
+    "browser_type",
+    "browser_select",
     "approval_status",
 ];
 
@@ -198,27 +205,69 @@ impl ToolBridge {
         self.is_listed(name) || self.is_hidden(name)
     }
 
-    /// Search the hidden tools for `query`: an exact name wins, otherwise
-    /// BM25 over name + description, best [`FIND_MATCHES_MAX`] first.
+    /// Search the hidden tools for `query`: an exact name (or a list of
+    /// exact names separated by commas/whitespace) wins, otherwise BM25
+    /// over name + description, best [`FIND_MATCHES_MAX`] first.
     /// A query naming a listed tool is not searched — it is called directly.
     pub fn find(&self, query: &str) -> Vec<&ToolSpec> {
+        self.find_with_more(query).0
+    }
+
+    /// Like [`ToolBridge::find`], also returning the names of additional
+    /// matching hidden tools beyond [`FIND_MATCHES_MAX`] so callers do not
+    /// have to guess when a broad query is truncated.
+    pub fn find_with_more(&self, query: &str) -> (Vec<&ToolSpec>, Vec<&str>) {
         let q = query.trim();
         if q.is_empty() {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         }
         if let Some(t) = self.hidden.iter().find(|s| s.name == q) {
-            return vec![t];
+            return (vec![t], Vec::new());
+        }
+        let tokens: Vec<&str> = q
+            .split(|c: char| c.is_whitespace() || c == ',' || c == '，')
+            .filter(|t| !t.is_empty())
+            .collect();
+        if tokens.len() > 1 {
+            let mut exact = Vec::new();
+            let mut all_exact = true;
+            for tok in &tokens {
+                if let Some(t) = self.hidden.iter().find(|s| s.name == *tok) {
+                    if !exact.iter().any(|e: &&ToolSpec| e.name == t.name) {
+                        exact.push(t);
+                    }
+                } else {
+                    all_exact = false;
+                    break;
+                }
+            }
+            if all_exact && !exact.is_empty() {
+                let more = exact
+                    .iter()
+                    .skip(FIND_MATCHES_MAX)
+                    .map(|s| s.name.as_str())
+                    .collect();
+                exact.truncate(FIND_MATCHES_MAX);
+                return (exact, more);
+            }
         }
         let index = Bm25Index::build(
             self.hidden
                 .iter()
                 .map(|s| (s.name.as_str(), format!("{} {}", s.name, s.description))),
         );
-        index
-            .query(q, FIND_MATCHES_MAX)
+        let hits: Vec<&ToolSpec> = index
+            .query(q, self.hidden.len().max(FIND_MATCHES_MAX))
             .iter()
             .filter_map(|(id, _)| self.hidden.iter().find(|s| &s.name == id))
-            .collect()
+            .collect();
+        let more = hits
+            .iter()
+            .skip(FIND_MATCHES_MAX)
+            .map(|s| s.name.as_str())
+            .collect();
+        let matches = hits.into_iter().take(FIND_MATCHES_MAX).collect();
+        (matches, more)
     }
 }
 
@@ -226,6 +275,16 @@ impl ToolBridge {
 /// match, plus how to run one. No match means the query shared no word
 /// with any hidden tool — say so and list the hidden names.
 pub fn render_find_result(matches: &[&ToolSpec], hidden_names: &[&str]) -> String {
+    render_find_result_with_more(matches, &[], hidden_names)
+}
+
+/// Like [`render_find_result`], also surfacing `more_names` when a broad
+/// query matched more hidden tools than [`FIND_MATCHES_MAX`].
+pub fn render_find_result_with_more(
+    matches: &[&ToolSpec],
+    more_names: &[&str],
+    hidden_names: &[&str],
+) -> String {
     if matches.is_empty() {
         return serde_json::to_string(&json!({
             "matches": [],
@@ -237,11 +296,23 @@ pub fn render_find_result(matches: &[&ToolSpec], hidden_names: &[&str]) -> Strin
         .iter()
         .map(|s| json!({ "name": s.name, "description": s.description, "inputSchema": s.parameters }))
         .collect();
-    serde_json::to_string(&json!({
-        "matches": list,
-        "next": format!("Run one of them with {USE_TOOL}({{\"name\": \"...\", \"arguments\": {{...}}}}), writing arguments per its inputSchema. Use it per its description, just like a listed tool.")
-    }))
-    .unwrap_or_else(|_| "No match.".into())
+    if more_names.is_empty() {
+        serde_json::to_string(&json!({
+            "matches": list,
+            "next": format!("Run one of them with {USE_TOOL}({{\"name\": \"...\", \"arguments\": {{...}}}}), writing arguments per its inputSchema. Use it per its description, just like a listed tool.")
+        }))
+        .unwrap_or_else(|_| "No match.".into())
+    } else {
+        serde_json::to_string(&json!({
+            "matches": list,
+            "more": more_names,
+            "next": format!(
+                "Run one of them with {USE_TOOL}({{\"name\": \"...\", \"arguments\": {{...}}}}), writing arguments per its inputSchema. Additional matching tools (query by exact name with {FIND_TOOL} if needed): {}",
+                names_list(more_names, BRIDGE_NAMES_MAX_CHARS)
+            )
+        }))
+        .unwrap_or_else(|_| "No match.".into())
+    }
 }
 
 /// Parse a `use_tool` call into (tool name, arguments). Only the call's
@@ -330,40 +401,69 @@ mod tests {
 
     #[test]
     fn browser_tools_reachable_on_default_turn() {
-        // The browser set joins the default registry: `browser_open`
-        // is listed directly, the rest are hidden but findable — so a
-        // default turn can open a page and then act on it.
+        // Core browser interaction primitives are listed directly;
+        // secondary browser tools stay hidden behind find_tool.
         let mut specs = sample_specs();
         specs.push(spec("browser_read", "读取当前页面的内容与元素编号"));
         specs.push(spec("browser_click", "点击页面上的元素"));
         specs.push(spec("browser_type", "向页面输入框输入文字"));
+        specs.push(spec("browser_select", "选择下拉框选项"));
+        specs.push(spec("browser_back", "返回浏览器上一页"));
+        specs.push(spec("browser_find", "在当前页面查找文本"));
         let b = ToolBridge::from_specs(specs);
-        assert!(b.is_listed("browser_open"));
-        assert!(b.is_hidden("browser_click") && b.is_hidden("browser_read"));
+        for hot in [
+            "browser_open",
+            "browser_read",
+            "browser_click",
+            "browser_type",
+            "browser_select",
+        ] {
+            assert!(b.is_listed(hot), "{hot} should be listed");
+        }
+        assert!(b.is_hidden("browser_back") && b.is_hidden("browser_find"));
         assert_eq!(
-            b.find("browser_click")
+            b.find("browser_back")
                 .iter()
                 .map(|s| s.name.as_str())
                 .collect::<Vec<_>>(),
-            ["browser_click"]
+            ["browser_back"]
         );
-        let hits = b.find("点击页面元素");
-        assert_eq!(hits[0].name, "browser_click");
-        // find_tool's own description must name the hidden browser
-        // tools, or the model never learns they exist.
+        let hits = b.find("返回上一页");
+        assert_eq!(hits[0].name, "browser_back");
+        // find_tool's own description must name the hidden browser tools.
         let f = b.listed().iter().find(|s| s.name == FIND_TOOL).unwrap();
-        assert!(f.description.contains("browser_click"), "{}", f.description);
-        assert!(f.description.contains("browser_read"), "{}", f.description);
+        assert!(f.description.contains("browser_back"), "{}", f.description);
+        assert!(f.description.contains("browser_find"), "{}", f.description);
     }
 
     #[test]
-    fn find_returns_at_most_three() {
+    fn find_caps_matches_and_surfaces_overflow_names() {
         let mut specs = vec![spec("memory_search", "搜索记忆")];
-        for i in 0..6 {
+        for i in 0..8 {
             specs.push(spec(&format!("tool_{i}"), "查找文件内容"));
         }
         let b = ToolBridge::from_specs(specs);
-        assert!(b.find("查找文件").len() <= FIND_MATCHES_MAX);
+        let (matches, more) = b.find_with_more("查找文件");
+        assert_eq!(matches.len(), FIND_MATCHES_MAX);
+        assert_eq!(more.len(), 8 - FIND_MATCHES_MAX);
+        let hidden_names: Vec<&str> = b.hidden().iter().map(|s| s.name.as_str()).collect();
+        let out = render_find_result_with_more(&matches, &more, &hidden_names);
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["matches"].as_array().unwrap().len(), FIND_MATCHES_MAX);
+        assert_eq!(v["more"].as_array().unwrap().len(), 8 - FIND_MATCHES_MAX);
+        assert!(v["next"].as_str().unwrap().contains(more[0]), "{out}");
+    }
+
+    #[test]
+    fn find_supports_multi_name_exact_lookup() {
+        let mut specs = sample_specs();
+        specs.push(spec("browser_back", "Go back"));
+        specs.push(spec("browser_find", "Find text"));
+        let b = ToolBridge::from_specs(specs);
+        let (matches, more) = b.find_with_more("browser_back, browser_find");
+        let names: Vec<&str> = matches.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["browser_back", "browser_find"]);
+        assert!(more.is_empty());
     }
 
     #[test]

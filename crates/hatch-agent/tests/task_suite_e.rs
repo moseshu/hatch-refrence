@@ -191,18 +191,23 @@ fn intent_ask_user_roundtrip() {
 #[test]
 fn policy_browser_find_tool_discovery() {
     // (1) no browser launches, no side effects; (2) one find_tool
-    //     call; (3) the result names the hidden browser_click tool
-    //     and browser_open is in the listed set (PR #116 wiring);
-    // (4) one short turn.
+    //     call; (3) core browser primitives are in the listed set while
+    //     secondary browser tools (e.g. browser_back) stay hidden behind
+    //     find_tool; (4) one short turn.
     let s = Suite::new().with_browser();
     let bridge = ToolBridge::from_specs(allowed_specs(&s.tools, &None));
+    for hot in [
+        "browser_open",
+        "browser_read",
+        "browser_click",
+        "browser_type",
+        "browser_select",
+    ] {
+        assert!(bridge.is_listed(hot), "{hot} is hot on a default turn");
+    }
     assert!(
-        bridge.is_listed("browser_open"),
-        "browser_open is hot on a default turn"
-    );
-    assert!(
-        bridge.is_hidden("browser_click"),
-        "browser_click stays hidden behind find_tool"
+        bridge.is_hidden("browser_back"),
+        "browser_back stays hidden behind find_tool"
     );
     let model = Arc::new(ScriptedModel::ok(
         "m",
@@ -210,18 +215,18 @@ fn policy_browser_find_tool_discovery() {
             ChatResponse::calls(vec![call(
                 "1",
                 "find_tool",
-                json!({"query": "点击页面元素"}),
+                json!({"query": "go back one page in the browser"}),
             )]),
-            ChatResponse::text("找到了 browser_click。"),
+            ChatResponse::text("找到了 browser_back。"),
         ],
     ));
     let (r, sess) = s.run(
         &Router::single(model),
         AgentConfig::default(),
-        "帮我点一下页面上的筛选按钮",
+        "帮我返回上一页",
     );
     let found = s.tool_result(&sess, "1");
-    assert!(found.contains("browser_click"), "{found}");
+    assert!(found.contains("browser_back"), "{found}");
     assert_eq!(r.tool_calls, vec!["find_tool"]);
     assert_eq!(s.sent_count(), 0);
     assert_eq!(s.events().len(), 0);
