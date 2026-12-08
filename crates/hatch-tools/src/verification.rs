@@ -353,6 +353,71 @@ fn collect_declared_paths(v: &Value, out: &mut Vec<String>) {
     }
 }
 
+/// Optional tool argument allowing the model to explicitly declare which
+/// earlier failed approval this corrected call replaces. Stripped before the
+/// arguments reach the remote server and stored under [`PAYLOAD_CORRECTS_KEY`]
+/// on the approval payload for dispatch-layer validation.
+pub const CORRECTS_APPROVAL_ARG: &str = "corrects_approval";
+/// Field inside an approval payload holding the declared prior approval ID.
+pub const PAYLOAD_CORRECTS_KEY: &str = "corrects";
+
+/// Whether hatch adds `corrects_approval` to this tool's schema: the schema
+/// must describe an object, and the tool must not define a property of the
+/// same name itself (that one belongs to the tool and is passed through).
+fn advertises_corrects_approval(schema: &Value) -> bool {
+    let Some(obj) = schema.as_object() else {
+        return false;
+    };
+    let is_object = obj.get("type").and_then(Value::as_str) == Some("object")
+        || (obj.get("type").is_none() && obj.contains_key("properties"));
+    is_object
+        && match obj.get("properties") {
+            None => true,
+            Some(Value::Object(props)) => !props.contains_key(CORRECTS_APPROVAL_ARG),
+            Some(_) => false,
+        }
+}
+
+/// Add the optional `corrects_approval` parameter to an object JSON Schema.
+/// Schemas that are not objects, or define the name themselves, are unchanged.
+pub fn with_corrects_approval_param(schema: &Value) -> Value {
+    let mut out = schema.clone();
+    if !advertises_corrects_approval(schema) {
+        return out;
+    }
+    if let Some(obj) = out.as_object_mut() {
+        let props = obj
+            .entry("properties")
+            .or_insert_with(|| serde_json::json!({}));
+        if let Some(map) = props.as_object_mut() {
+            map.insert(
+                CORRECTS_APPROVAL_ARG.into(),
+                serde_json::json!({
+                    "type": "string",
+                    "description": "Optional approval ID (e.g. apr_...) of an earlier executed call that returned an error and is being corrected by this call."
+                }),
+            );
+        }
+    }
+    out
+}
+
+/// Strip the hatch-added `corrects_approval` from tool arguments so it never
+/// reaches the remote tool, returning `(cleaned_args, optional_approval_id)`.
+/// When `schema` defines the name itself, the arguments pass through intact.
+pub fn extract_corrects_approval(schema: &Value, args: &Value) -> (Value, Option<String>) {
+    let mut cleaned = args.clone();
+    if !advertises_corrects_approval(schema) {
+        return (cleaned, None);
+    }
+    let corrects = cleaned
+        .as_object_mut()
+        .and_then(|map| map.remove(CORRECTS_APPROVAL_ARG))
+        .and_then(|v| v.as_str().map(|s| s.trim().to_string()))
+        .filter(|s| !s.is_empty());
+    (cleaned, corrects)
+}
+
 /// Whether an unapproved direct tool call needs an independent completion check.
 pub fn requires_evidence(class: hatch_policy::ActionClass) -> bool {
     use hatch_policy::ActionClass::*;
@@ -366,6 +431,42 @@ pub fn requires_evidence(class: hatch_policy::ActionClass) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn corrects_approval_is_added_and_stripped_only_where_hatch_owns_it() {
+        let schema = json!({"type": "object", "properties": {"item": {"type": "string"}}});
+        let spec = with_corrects_approval_param(&schema);
+        assert!(spec["properties"][CORRECTS_APPROVAL_ARG].is_object());
+        assert_eq!(spec["properties"]["item"], schema["properties"]["item"]);
+        let (args, link) =
+            extract_corrects_approval(&schema, &json!({"item": "A", "corrects_approval": " apr_1 "}));
+        assert_eq!(args, json!({"item": "A"}));
+        assert_eq!(link.as_deref(), Some("apr_1"));
+        let (args, link) =
+            extract_corrects_approval(&schema, &json!({"item": "A", "corrects_approval": 7}));
+        assert_eq!(args, json!({"item": "A"}));
+        assert_eq!(link, None);
+
+        // An object schema without properties gets them.
+        let bare = json!({"type": "object"});
+        assert!(with_corrects_approval_param(&bare)["properties"][CORRECTS_APPROVAL_ARG].is_object());
+
+        // Not an object schema: unchanged, arguments untouched.
+        for schema in [json!({}), json!({"type": "string"}), json!(true)] {
+            assert_eq!(with_corrects_approval_param(&schema), schema);
+            let args = json!({"corrects_approval": "apr_1"});
+            assert_eq!(extract_corrects_approval(&schema, &args), (args.clone(), None));
+        }
+
+        // The tool's own property of the same name belongs to the tool.
+        let native = json!({
+            "type": "object",
+            "properties": {"corrects_approval": {"type": "integer"}}
+        });
+        assert_eq!(with_corrects_approval_param(&native), native);
+        let args = json!({"corrects_approval": "apr_1"});
+        assert_eq!(extract_corrects_approval(&native, &args), (args.clone(), None));
+    }
 
     #[test]
     fn result_reports_error_covers_envelopes_and_prefixes() {

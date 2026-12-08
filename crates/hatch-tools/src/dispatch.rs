@@ -18,8 +18,8 @@ use hatch_core::{CancelToken, Error, Result, Trust};
 use hatch_llm::ToolCall;
 use hatch_memory::People;
 use hatch_policy::{
-    floor_reading, recheck_class, ActionClass, ActionRequest, ApprovalQueue, ApprovalStatus,
-    Decision, FloorReading, Gatekeeper, GrantStore, NewApproval, SubmitOutcome,
+    floor_reading, recheck_class, ActionClass, ActionLedger, ActionRequest, ApprovalQueue,
+    ApprovalStatus, Decision, FloorReading, Gatekeeper, GrantStore, NewApproval, SubmitOutcome,
 };
 use hatch_store::Db;
 
@@ -315,6 +315,94 @@ impl From<Error> for RoutingError {
     }
 }
 
+/// Validate an explicit `payload.corrects` link declared by the model.
+/// When valid, attach this approval to the prior approval's `#retry-` chain
+/// and annotate the preview so the user sees the correction relationship.
+/// When invalid, strip the link and record an audit entry.
+fn link_correction(
+    db: &Db,
+    executors: &ExecutorRegistry,
+    q: &ApprovalQueue<'_>,
+    approval: &mut NewApproval,
+) -> Result<()> {
+    let Some(raw) = approval
+        .payload
+        .get(crate::verification::PAYLOAD_CORRECTS_KEY)
+        .cloned()
+    else {
+        return Ok(());
+    };
+    let raw_id = raw.as_str().map(str::trim).unwrap_or("");
+    let reject = |approval: &mut NewApproval, reason: &str| -> Result<()> {
+        if let Some(obj) = approval.payload.as_object_mut() {
+            obj.remove(crate::verification::PAYLOAD_CORRECTS_KEY);
+        }
+        db.audit(
+            &approval.origin,
+            "correction_link_rejected",
+            &format!("{} -> {} ({reason})", approval.kind, raw_id),
+        )?;
+        Ok(())
+    };
+    if raw_id.is_empty() {
+        return reject(approval, "empty_id");
+    }
+    let prior = match q.get(raw_id) {
+        Ok(prior) => prior,
+        Err(Error::NotFound(_)) => return reject(approval, "not_found"),
+        Err(error) => return Err(error),
+    };
+    if prior.origin != approval.origin {
+        return reject(approval, "origin_mismatch");
+    }
+    if prior.kind != approval.kind {
+        return reject(approval, "kind_mismatch");
+    }
+    if prior.status != ApprovalStatus::Executed {
+        return reject(approval, "not_executed");
+    }
+    if !prior.payload_intact() {
+        return reject(approval, "payload_tampered");
+    }
+    let targets_match = executors.get(&approval.kind).is_some_and(|exec| {
+        matches!(
+            (
+                exec.correction_target(&prior.payload),
+                exec.correction_target(&approval.payload),
+            ),
+            (Some(a), Some(b)) if a == b
+        )
+    });
+    if !targets_match {
+        return reject(approval, "target_mismatch");
+    }
+    let receipt = ActionLedger::new(db)
+        .result(&prior.idempotency_key)?
+        .unwrap_or_default();
+    if receipt.trim().is_empty() || !crate::verification::result_reports_error(&receipt) {
+        return reject(approval, "prior_not_errored");
+    }
+    let base = prior
+        .idempotency_key
+        .split("#retry-")
+        .next()
+        .unwrap_or(&prior.idempotency_key);
+    // Derive the suffix from this call's own stable key, so an identical
+    // resubmission of the same correction lands on the same key and the
+    // idempotency check below treats it as a duplicate, not a new action.
+    let suffix = hatch_core::ids::stable_id("fix", &[&prior.id, &approval.idempotency_key]);
+    approval.idempotency_key = format!("{base}#retry-{suffix}");
+    // The link is only as good as the user's check of it: show what the
+    // failed call was, not just its ID.
+    approval.preview.push_str(&format!(
+        "\n\n纠正此前执行报错的审批：{}（{}）\n原请求：{}",
+        prior.id,
+        prior.title,
+        prior.preview.replace('\n', "；")
+    ));
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn route_action_after_review(
     db: &Db,
@@ -327,6 +415,7 @@ fn route_action_after_review(
     auto_send_block: Option<DispatchResult>,
 ) -> std::result::Result<RouteOutcome, RoutingError> {
     let q = ApprovalQueue::new(db);
+    link_correction(db, executors, &q, &mut approval)?;
     if let Some(existing) = q.by_key(&approval.idempotency_key)? {
         // An execution that completed but reported an in-band error
         // (e.g. an MCP `isError` result) definitively did not take

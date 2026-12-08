@@ -275,3 +275,41 @@ impl Drop for EnvGuard {
         }
     }
 }
+
+#[test]
+fn correction_link_is_split_from_arguments_and_scoped_to_the_op() {
+    let mut m = manifest();
+    m.ops[1].args_schema = json!({"type": "object", "properties": {"title": {"type": "string"}}});
+    let tool = ConnectorTool::new(&m, "write_note").unwrap();
+    assert!(tool.spec().parameters["properties"]["corrects_approval"].is_object());
+    let db = hatch_store::Db::open_in_memory().unwrap();
+    let ctx = ToolContext {
+        turn_id: String::new(),
+        db: &db,
+        now: hatch_core::time::now(),
+        tz: chrono_tz::UTC,
+        user_email: String::new(),
+        user_name: String::new(),
+        origin: "test".into(),
+        tainted: false,
+        call_id: "1".into(),
+        cancel: hatch_core::CancelToken::new(),
+        intent_review: None,
+    };
+    let approval = tool
+        .to_approval(&json!({"title": "fixed", "corrects_approval": "apr_1"}), &ctx)
+        .unwrap()
+        .unwrap();
+    assert_eq!(approval.payload["arguments"], json!({"title": "fixed"}));
+    assert_eq!(approval.payload["corrects"], "apr_1");
+    assert!(!approval.preview.contains("corrects_approval"));
+
+    let exec = ConnectorCallExecutor::with_dir(std::path::Path::new("/nonexistent"), std::path::Path::new("/nonexistent"));
+    let target = |op: &str, title: &str| {
+        exec.correction_target(&json!({"connector": "notes", "op": op, "arguments": {"title": title}}))
+    };
+    assert!(target("write_note", "a").is_some());
+    assert_eq!(target("write_note", "a"), target("write_note", "b"));
+    assert_ne!(target("write_note", "a"), target("list_notes", "a"));
+    assert_eq!(exec.correction_target(&json!({"op": "write_note"})), None);
+}

@@ -429,3 +429,336 @@ fn contract_without_nl_items_skips_grading() {
         "不应产生 L3 报告"
     );
 }
+
+struct StubMcpExec;
+
+impl ActionExecutor for StubMcpExec {
+    fn kind(&self) -> &'static str {
+        "mcp_call"
+    }
+
+    fn correction_target(&self, payload: &Value) -> Option<Vec<String>> {
+        let server = payload.get("server")?.as_str()?;
+        let tool = payload.get("tool")?.as_str()?;
+        Some(vec!["mcp_call".into(), server.into(), tool.into()])
+    }
+
+    fn execute(&self, payload: &Value, _ctx: &ExecContext) -> hatch_core::Result<String> {
+        Ok(payload["mock_receipt"]
+            .as_str()
+            .unwrap_or(r#"{"isError":false,"content":[{"type":"text","text":"ok"}]}"#)
+            .to_string())
+    }
+}
+
+fn run_mcp_route_sequence(
+    steps: &[(&str, &str, &str, Option<usize>)],
+) -> (hatch_agent::TurnReport, Vec<hatch_policy::Approval>, Vec<String>) {
+    use hatch_policy::{ActionRequest, Autonomy, Gatekeeper, PolicyConfig};
+    use hatch_tools::{route_action, RouteOutcome};
+
+    let mut h = Harness::new();
+    h.exec = ExecutorRegistry::new().with(Arc::new(StubMcpExec));
+    let mut policy = PolicyConfig::default();
+    policy.set(ActionClass::FetchWeb, Autonomy::Draft);
+    let gate = Gatekeeper::new(policy);
+    let origin = "chat:mcp-correction";
+    let now = hatch_core::time::now();
+    let queue = ApprovalQueue::new(&h.db);
+    let mut ids: Vec<String> = Vec::new();
+    let mut approvals: Vec<hatch_policy::Approval> = Vec::new();
+    for (idx, (key, tool, receipt, corrects_idx)) in steps.iter().enumerate() {
+        // One second apart: the gate orders attempts by creation time.
+        let at = now - chrono::Duration::seconds((steps.len() - idx) as i64);
+        let mut payload = json!({
+            "server": "registry",
+            "tool": tool,
+            "arguments": {"attempt": idx},
+            "mock_receipt": receipt,
+        });
+        if let Some(target_idx) = corrects_idx {
+            payload[hatch_tools::verification::PAYLOAD_CORRECTS_KEY] = json!(ids[*target_idx]);
+        }
+        let req = ActionRequest::new(ActionClass::FetchWeb, format!("MCP {tool}"));
+        let approval = NewApproval {
+            idempotency_key: (*key).into(),
+            kind: "mcp_call".into(),
+            class: ActionClass::FetchWeb,
+            title: format!("MCP {tool} #{idx}"),
+            preview: format!("MCP {tool}"),
+            payload,
+            reasons: vec![],
+            origin: origin.into(),
+            turn_id: String::new(),
+            ttl: chrono::Duration::hours(1),
+        };
+        let id = match route_action(&h.db, &gate, &h.exec, &req, approval, &at).unwrap() {
+            RouteOutcome::Queued { id, .. } => id,
+            other => panic!("expected Queued, got {other:?}"),
+        };
+        queue.decide(&id, true, "", &at).unwrap();
+        assert!(matches!(
+            execute_approved(&h.db, &h.exec, &id, &at).unwrap(),
+            ExecOutcome::Executed(_)
+        ));
+        approvals.push(queue.get(&id).unwrap());
+        ids.push(id);
+    }
+    let audit_events: Vec<String> = {
+        let mut stmt = h
+            .db
+            .conn()
+            .prepare("SELECT event FROM audit WHERE actor = ?1")
+            .unwrap();
+        stmt.query_map(hatch_store::params![origin], |r| r.get::<_, String>(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    };
+    let (router, _) = model(|_| ChatResponse::text("已完成登记并核对回读。"));
+    let agent = hatch_agent::Agent {
+        db: &h.db,
+        router: &router,
+        tools: &h.tools,
+        executors: &h.exec,
+        gate: &h.gate,
+        config: AgentConfig {
+            completeness_check: false,
+            ..Default::default()
+        },
+    };
+    let report = agent.run_turn("mcp-correction", "确认状态", &now).unwrap();
+    (report, approvals, audit_events)
+}
+
+#[test]
+fn authorized_correction_links_retry_chain_and_delivers() {
+    let _g = ENV_LOCK.lock().unwrap();
+    std::env::remove_var("HATCH_SEMANTIC_VERIFICATION");
+    let (report, approvals, audit) = run_mcp_route_sequence(&[
+        (
+            "mcp-bad-format",
+            "publish",
+            r#"{"isError":true,"content":[{"type":"text","text":"invalid format"}]}"#,
+            None,
+        ),
+        (
+            "mcp-fixed",
+            "publish",
+            r#"{"isError":false,"content":[{"type":"text","text":"{\"status\":\"ok\"}"}]}"#,
+            Some(0),
+        ),
+    ]);
+    assert!(
+        approvals[1]
+            .idempotency_key
+            .starts_with("mcp-bad-format#retry-"),
+        "expected retry chain key, got {}",
+        approvals[1].idempotency_key
+    );
+    assert!(
+        approvals[1]
+            .preview
+            .contains(&format!("纠正此前执行报错的审批：{}", approvals[0].id)),
+        "expected correction notice in preview: {}",
+        approvals[1].preview
+    );
+    assert!(!audit.iter().any(|e| e == "correction_link_rejected"));
+    assert_eq!(report.stop, StopReason::Answered);
+    assert_eq!(report.answer.as_deref(), Some("已完成登记并核对回读。"));
+}
+
+#[test]
+fn unlinked_second_call_on_same_tool_still_blocks() {
+    let _g = ENV_LOCK.lock().unwrap();
+    std::env::remove_var("HATCH_SEMANTIC_VERIFICATION");
+    let (report, _, _) = run_mcp_route_sequence(&[
+        (
+            "mcp-item-a-fail",
+            "publish",
+            r#"{"isError":true,"content":[{"type":"text","text":"invalid format"}]}"#,
+            None,
+        ),
+        (
+            "mcp-item-b-ok",
+            "publish",
+            r#"{"isError":false,"content":[{"type":"text","text":"{\"status\":\"ok\"}"}]}"#,
+            None,
+        ),
+    ]);
+    assert!(
+        matches!(report.stop, StopReason::VerificationBlocked(_)),
+        "same tool without explicit link must still block, got {:?}",
+        report.stop
+    );
+}
+
+#[test]
+fn correction_link_to_successful_approval_is_rejected_and_blocks() {
+    let _g = ENV_LOCK.lock().unwrap();
+    std::env::remove_var("HATCH_SEMANTIC_VERIFICATION");
+    let (report, approvals, audit) = run_mcp_route_sequence(&[
+        (
+            "mcp-first-ok",
+            "publish",
+            r#"{"isError":false,"content":[{"type":"text","text":"{\"status\":\"ok\"}"}]}"#,
+            None,
+        ),
+        (
+            "mcp-redundant-fail",
+            "publish",
+            r#"{"isError":true,"content":[{"type":"text","text":"already published"}]}"#,
+            Some(0),
+        ),
+    ]);
+    assert!(approvals[1].payload.get("corrects").is_none());
+    assert!(audit.iter().any(|e| e == "correction_link_rejected"));
+    assert!(
+        matches!(report.stop, StopReason::VerificationBlocked(_)),
+        "expected VerificationBlocked, got {:?}",
+        report.stop
+    );
+}
+
+#[test]
+fn correction_link_to_empty_receipt_is_rejected_and_blocks() {
+    let _g = ENV_LOCK.lock().unwrap();
+    std::env::remove_var("HATCH_SEMANTIC_VERIFICATION");
+    let (report, approvals, audit) = run_mcp_route_sequence(&[
+        ("mcp-empty-receipt", "publish", "", None),
+        (
+            "mcp-later-ok",
+            "publish",
+            r#"{"isError":false,"content":[{"type":"text","text":"{\"status\":\"ok\"}"}]}"#,
+            Some(0),
+        ),
+    ]);
+    assert!(approvals[1].payload.get("corrects").is_none());
+    assert!(audit.iter().any(|e| e == "correction_link_rejected"));
+    assert!(
+        matches!(report.stop, StopReason::VerificationBlocked(_)),
+        "expected VerificationBlocked, got {:?}",
+        report.stop
+    );
+}
+
+#[test]
+fn correction_link_to_different_tool_is_rejected_and_blocks() {
+    let _g = ENV_LOCK.lock().unwrap();
+    std::env::remove_var("HATCH_SEMANTIC_VERIFICATION");
+    let (report, approvals, audit) = run_mcp_route_sequence(&[
+        (
+            "mcp-publish-fail",
+            "publish",
+            r#"{"isError":true,"content":[{"type":"text","text":"invalid format"}]}"#,
+            None,
+        ),
+        (
+            "mcp-inspect-ok",
+            "inspect",
+            r#"{"isError":false,"content":[{"type":"text","text":"{\"visible\":[]}"}]}"#,
+            Some(0),
+        ),
+    ]);
+    assert!(approvals[1].payload.get("corrects").is_none());
+    assert!(audit.iter().any(|e| e == "correction_link_rejected"));
+    assert!(
+        matches!(report.stop, StopReason::VerificationBlocked(_)),
+        "expected VerificationBlocked, got {:?}",
+        report.stop
+    );
+}
+
+#[test]
+fn identical_correction_resubmission_is_deduplicated() {
+    use hatch_policy::{ActionRequest, ApprovalStatus, Autonomy, Gatekeeper, PolicyConfig};
+    use hatch_tools::{route_action, RouteOutcome};
+
+    let db = hatch_store::Db::open_in_memory().unwrap();
+    let exec = ExecutorRegistry::new().with(Arc::new(StubMcpExec));
+    let mut policy = PolicyConfig::default();
+    policy.set(ActionClass::FetchWeb, Autonomy::Draft);
+    let gate = Gatekeeper::new(policy);
+    let queue = ApprovalQueue::new(&db);
+    let now = hatch_core::time::now();
+    let req = ActionRequest::new(ActionClass::FetchWeb, "MCP publish");
+    let route = |key: &str, payload: Value, at| {
+        route_action(
+            &db,
+            &gate,
+            &exec,
+            &req,
+            NewApproval {
+                idempotency_key: key.into(),
+                kind: "mcp_call".into(),
+                class: ActionClass::FetchWeb,
+                title: "MCP publish".into(),
+                preview: "MCP publish".into(),
+                payload,
+                reasons: vec![],
+                origin: "chat:mcp-dedup".into(),
+                turn_id: String::new(),
+                ttl: chrono::Duration::hours(1),
+            },
+            &at,
+            None,
+        )
+        .unwrap()
+    };
+
+    let failed_at = now - chrono::Duration::seconds(2);
+    let RouteOutcome::Queued { id: failed, .. } = route(
+        "mcp-bad",
+        json!({
+            "server": "registry",
+            "tool": "publish",
+            "arguments": {"date": "12/08"},
+            "mock_receipt": r#"{"isError":true,"content":[{"type":"text","text":"invalid format"}]}"#,
+        }),
+        failed_at,
+    ) else {
+        panic!("first call should queue");
+    };
+    queue.decide(&failed, true, "", &failed_at).unwrap();
+    execute_approved(&db, &exec, &failed, &failed_at).unwrap();
+
+    let correction = json!({
+        "server": "registry",
+        "tool": "publish",
+        "arguments": {"date": "2026-12-08"},
+        "corrects": failed,
+    });
+    let fixed_at = now - chrono::Duration::seconds(1);
+    let RouteOutcome::Queued { id: fixed, existed: false, .. } =
+        route("mcp-fixed", correction.clone(), fixed_at)
+    else {
+        panic!("correction should queue as a new approval");
+    };
+    // The same correction again, while pending: the same approval.
+    assert_eq!(
+        route("mcp-fixed", correction.clone(), fixed_at),
+        RouteOutcome::Queued {
+            id: fixed.clone(),
+            reasons: queue.get(&fixed).unwrap().reasons,
+            existed: true,
+        }
+    );
+    queue.decide(&fixed, true, "", &fixed_at).unwrap();
+    execute_approved(&db, &exec, &fixed, &fixed_at).unwrap();
+    // And after it succeeded: already handled, never executed twice.
+    assert_eq!(
+        route("mcp-fixed", correction, now),
+        RouteOutcome::AlreadyHandled {
+            id: fixed.clone(),
+            status: ApprovalStatus::Executed,
+        }
+    );
+    let chain: Vec<_> = queue
+        .list(None)
+        .unwrap()
+        .into_iter()
+        .filter(|a| a.idempotency_key.starts_with("mcp-bad"))
+        .map(|a| a.id)
+        .collect();
+    assert_eq!(chain.len(), 2, "one failed call and one correction: {chain:?}");
+}
