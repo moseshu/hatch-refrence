@@ -48,6 +48,12 @@ pub fn validate_image(data_b64: &str, declared: &str) -> Result<(), String> {
     }
 }
 
+/// Decode standard base64, the encoding used for image data in turns
+/// and fixtures. Returns `None` when the text is not valid base64.
+pub fn decode_base64(data: &str) -> Option<Vec<u8>> {
+    base64::engine::general_purpose::STANDARD.decode(data).ok()
+}
+
 /// Encode raw image bytes for a turn: sniff the type, enforce the size
 /// cap, base64-encode. Returns `(base64, media_type)`.
 pub fn encode_image(bytes: &[u8]) -> Result<(String, &'static str), String> {

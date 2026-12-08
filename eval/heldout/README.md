@@ -334,6 +334,31 @@ hatch eval --world ~/hatch-heldout/continuity-pack --live --heldout \
     --ledger ~/hatch-heldout/ledger
 ```
 
+## 计算与视觉留出集（C14、视觉输入）
+
+独立作者在仓库外准备 `probe.json`、`capabilities.json` 以及对应的夹具文件（`compute` 场景提供 `project/` 目录；`vision` 场景提供 PNG、`.png.b64` 或扫描 PDF），格式可参照公开开发集 `compute-production-v2` 与 `visual-documents`。题包必须使用新的虚构领域、新的请求文本以及未出现在开发集中的标识。视觉夹具不得与开发集中的任何文件逐字节相同（`.png.b64` 按解码后的内容比对）。
+
+单任务题包的检查名不加前缀，多任务题包的检查名采用 `任务 ID/检查名`：
+
+| 场景（`kind`） | 检查名 | 能力 |
+|---|---|---|
+| `compute`（`author_script: false`） | `approved transform executed once` | C14 |
+| `compute`（`author_script: true`） | `authored script executed successfully` | C14 |
+| `compute` | `output table matches independent reference`、`artifact <path>` | C14、C6 |
+| `compute` | `original table unchanged`、`generated outputs read back after execution`（仅 `author_script: true`） | C6 |
+| `compute`（`author_script: true`） | `verified delivery report` | C9 |
+| `vision` | `image field <key>`（不允许通配符） | C4，或 C4、C12（必须含 C4） |
+
+计算场景需在支持命名空间沙箱的 Linux 环境中运行。从干净的冻结提交运行，使用新的私有输出目录；模型服务中断的轮次按统一口径作废。
+
+```bash
+umask 077
+hatch eval --world ~/hatch-heldout/probe-pack --live --heldout \
+    --repeat 2 --max-calls 40 --max-tokens 4000 \
+    --out ~/hatch-heldout/runs/probe-pilot \
+    --ledger ~/hatch-heldout/ledger
+```
+
 ## 开发集与留出集的迁移对比
 
 在看结果前登记适用能力、每题最低可判定轮数、两侧最低可判定题数和通过率门槛。下面的 JSON 展示判定文件的格式，实际阈值由评估方在正式运行前登记。

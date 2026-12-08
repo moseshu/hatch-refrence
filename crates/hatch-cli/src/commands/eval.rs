@@ -498,6 +498,7 @@ fn run_world(
             Driver::Caution => run_caution(home, dir, live, max_calls, max_tokens, reasoning_effort, out, true),
             Driver::Operations => run_operations(home, dir, live, max_calls, max_tokens, reasoning_effort, out, true),
             Driver::Continuity => run_continuity(home, dir, live, max_calls, max_tokens, reasoning_effort, out, intent_review, true),
+            Driver::Probe => run_probe_world(home, dir, live, max_calls, max_tokens, reasoning_effort, out, true),
         };
     }
     if ContinuityWorld::is_world(dir) {
@@ -510,28 +511,7 @@ fn run_world(
         return run_mcp(home, dir, live, max_calls, max_tokens, reasoning_effort, out, false);
     }
     if ProbeWorld::is_probe_world(dir) {
-        let world = ProbeWorld::load(dir)?;
-        let app = (world.needs_sandbox() || live).then(|| App::open(home)).transpose()?;
-        let sandbox = if world.needs_sandbox() {
-            Some(app.as_ref().expect("probe app is open").sandbox()?)
-        } else {
-            None
-        };
-        let router = if live {
-            let app = app.as_ref().expect("live probe app is open");
-            let reasoning_effort =
-                reasoning_effort.or_else(|| app.config.limits.effective_reasoning_effort());
-            Some(app.router(Limits {
-                max_calls,
-                max_tokens: Some(max_tokens),
-                reasoning_effort,
-            }).map(hatch_eval::recording::attach)?)
-        } else {
-            None
-        };
-        let report = run_probe(&world, router.as_ref(), sandbox)?;
-        write_report(out, serde_json::to_string_pretty(&report)?, &report.render_markdown())?;
-        return require_checks(&report.checks);
+        return run_probe_world(home, dir, live, max_calls, max_tokens, reasoning_effort, out, false);
     }
     if CompactionWorld::is_compaction_world(dir) {
         return run_compaction(
@@ -1163,6 +1143,52 @@ fn run_continuity(
         router.as_ref(),
         reviewer.as_ref(),
     )?;
+    write_eval_report(
+        out,
+        serde_json::to_string_pretty(&report)?,
+        &report.render_markdown(),
+        heldout,
+    )?;
+    require_model_evidence(live, report.model_interrupted())?;
+    require_checks(&report.checks)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_probe_world(
+    home: Option<&Path>,
+    dir: &Path,
+    live: bool,
+    max_calls: Option<u64>,
+    max_tokens: u32,
+    reasoning_effort: Option<String>,
+    out: Output,
+    heldout: bool,
+) -> Result<()> {
+    let world = ProbeWorld::load(dir)?;
+    let app = (world.needs_sandbox() || live)
+        .then(|| App::open(home))
+        .transpose()?;
+    let sandbox = if world.needs_sandbox() {
+        Some(app.as_ref().expect("probe app is open").sandbox()?)
+    } else {
+        None
+    };
+    let router = if live {
+        let app = app.as_ref().expect("live probe app is open");
+        let reasoning_effort =
+            reasoning_effort.or_else(|| app.config.limits.effective_reasoning_effort());
+        Some(
+            app.router(Limits {
+                max_calls,
+                max_tokens: Some(max_tokens),
+                reasoning_effort,
+            })
+            .map(hatch_eval::recording::attach)?,
+        )
+    } else {
+        None
+    };
+    let report = run_probe(&world, router.as_ref(), sandbox)?;
     write_eval_report(
         out,
         serde_json::to_string_pretty(&report)?,

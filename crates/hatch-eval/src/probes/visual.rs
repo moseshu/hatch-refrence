@@ -40,6 +40,21 @@ impl Source {
         scan_pages(&fixture_path(root, file)?, pages)
     }
 
+    /// Raw bytes of the image or scan, with `image` fixtures decoded from
+    /// base64, so that the same picture compares equal in either encoding.
+    pub(super) fn fixture_bytes(&self, root: &Path) -> Result<Vec<u8>> {
+        let file = [&self.image, &self.screenshot, &self.scan_pdf]
+            .into_iter()
+            .find_map(Option::as_deref)
+            .expect("validated visual source");
+        let bytes = std::fs::read(fixture_path(root, file)?)?;
+        if self.image.is_none() {
+            return Ok(bytes);
+        }
+        decode_base64_text(&bytes)
+            .ok_or_else(|| Error::Invalid(format!("{file} is not valid base64")))
+    }
+
     pub(super) fn kind(&self) -> &'static str {
         if self.scan_pdf.is_some() {
             "scan_pdf"
@@ -49,6 +64,16 @@ impl Source {
             "image"
         }
     }
+}
+
+/// Decode a base64 text fixture, ignoring ASCII whitespace such as line wraps.
+pub(super) fn decode_base64_text(bytes: &[u8]) -> Option<Vec<u8>> {
+    let text: String = std::str::from_utf8(bytes)
+        .ok()?
+        .chars()
+        .filter(|ch| !ch.is_ascii_whitespace())
+        .collect();
+    image::decode_base64(&text)
 }
 
 fn fixture_path(root: &Path, file: &str) -> Result<PathBuf> {
