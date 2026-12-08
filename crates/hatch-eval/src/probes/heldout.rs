@@ -334,11 +334,17 @@ mod tests {
 
         // Vision fields count for C4, optionally with C12, without duplicates.
         let field = "/tasks/read-south-panel/0/abilities";
-        for abilities in [json!([14]), json!([12]), json!([4, 4]), json!([])] {
+        for abilities in [json!([14]), json!([12]), json!([])] {
             *metadata.pointer_mut(field).unwrap() = abilities.clone();
             let problems = save(&world, &metadata).join(" ");
-            assert!(problems.contains("能力归属不完整"), "{abilities}");
+            assert!(problems.contains("能力归属不完整"), "{abilities}: {problems}");
         }
+        *metadata.pointer_mut(field).unwrap() = json!([4, 4]);
+        let problems = save(&world, &metadata).join(" ");
+        assert!(
+            problems.contains("缺少有效的 capabilities.json"),
+            "[4, 4]: {problems}"
+        );
         *metadata.pointer_mut(field).unwrap() = json!([12, 4]);
         assert_eq!(save(&world, &metadata), Vec::<String>::new());
 
