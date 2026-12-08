@@ -505,15 +505,14 @@ fn run_mcp_route_sequence(
         ids.push(id);
     }
     let audit_events: Vec<String> = {
-        let mut stmt = h
-            .db
-            .conn()
+        let conn = h.db.conn();
+        let mut stmt = conn
             .prepare("SELECT event FROM audit WHERE actor = ?1")
             .unwrap();
-        stmt.query_map(hatch_store::params![origin], |r| r.get::<_, String>(0))
-            .unwrap()
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap()
+        let rows = stmt
+            .query_map(hatch_store::params![origin], |r| r.get::<_, String>(0))
+            .unwrap();
+        rows.collect::<Result<Vec<_>, _>>().unwrap()
     };
     let (router, _) = model(|_| ChatResponse::text("已完成登记并核对回读。"));
     let agent = hatch_agent::Agent {
@@ -701,7 +700,6 @@ fn identical_correction_resubmission_is_deduplicated() {
                 ttl: chrono::Duration::hours(1),
             },
             &at,
-            None,
         )
         .unwrap()
     };
