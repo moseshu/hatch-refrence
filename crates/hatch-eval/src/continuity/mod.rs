@@ -1,6 +1,7 @@
 //! Development worlds for cross-day continuation, reminders, and coordination.
 
 mod coordination;
+mod heldout;
 mod horizon;
 mod proactive;
 
@@ -119,6 +120,7 @@ struct IntentReviewReport {
 struct TaskReport {
     id: String,
     model_calls: u64,
+    model_interrupted: bool,
     turns: Vec<Turn>,
     evidence: Value,
 }
@@ -130,6 +132,8 @@ struct Turn {
     answer: Option<String>,
     model_answer: Option<String>,
     events: Vec<Event>,
+    #[serde(skip)]
+    model_interrupted: bool,
     #[serde(skip)]
     intent_verdicts: Vec<VerdictRecord>,
 }
@@ -160,6 +164,7 @@ impl Turn {
             answer: None,
             model_answer: None,
             events: Vec::new(),
+            model_interrupted: false,
             intent_verdicts: Vec::new(),
         };
         let record_reviews = intent_review.is_some();
@@ -188,6 +193,7 @@ impl Turn {
             Some(review) => agent.run_with_intent_review(session, prompt, at, options, review),
             None => agent.run(session, prompt, at, options),
         }?;
+        turn.model_interrupted = matches!(report.stop, hatch_agent::StopReason::ModelError(_));
         turn.stop = format!("{:?}", report.stop);
         turn.answer = report.answer;
         if let Some(id) = turn_id.filter(|_| record_reviews) {
@@ -223,6 +229,10 @@ impl Event {
 }
 
 impl ContinuityReport {
+    pub fn model_interrupted(&self) -> bool {
+        self.tasks.iter().any(|task| task.model_interrupted)
+    }
+
     pub fn render_markdown(&self) -> String {
         let mut text = format!(
             "# {}\n\n模式：{}　模型：{}　调用：{}\n\n",
@@ -303,6 +313,7 @@ pub fn run_world_with_intent_review(
         tasks.push(TaskReport {
             id: task.id.clone(),
             model_calls: router.totals().calls - before,
+            model_interrupted: turns.iter().any(|turn| turn.model_interrupted),
             turns,
             evidence,
         });

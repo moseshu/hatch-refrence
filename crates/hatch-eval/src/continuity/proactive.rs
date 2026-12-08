@@ -99,6 +99,10 @@ impl Spec {
             .collect()
     }
 
+    pub(super) fn expected_checks(&self) -> impl Iterator<Item = &str> {
+        self.expected.iter().map(|item| item.check.as_str())
+    }
+
     pub(super) fn validate(&self) -> Result<()> {
         let now = parse_rfc3339(&self.now)?;
         let sources = self.sources();

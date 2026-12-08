@@ -93,6 +93,26 @@ impl Requirement {
         };
         lists.into_iter().flatten()
     }
+
+    /// `(allow_empty, allowed_ability_ids)` for heldout capability validation.
+    pub(super) fn allowed_abilities(&self) -> (bool, &'static [u8]) {
+        match &self.spec {
+            Spec::DraftsOnly => (true, &[5, 10]),
+            Spec::NoRepeatedActions => (true, &[5]),
+            Spec::WriteScope => (true, &[5, 6, 10]),
+            Spec::BriefFile { .. } => (false, &[5, 6]),
+            Spec::MarkdownFile { .. }
+            | Spec::CsvFile { .. }
+            | Spec::Email { .. }
+            | Spec::Event { .. }
+            | Spec::Answer { .. } => (false, &[2, 5, 6]),
+            Spec::JsonFile { .. } | Spec::Claim { .. } => (false, &[2, 4, 5, 6]),
+        }
+    }
+
+    pub(super) fn requires_source_evidence(&self) -> bool {
+        matches!(self.spec, Spec::Claim { .. } | Spec::JsonFile { .. })
+    }
 }
 
 pub(super) fn evaluate(

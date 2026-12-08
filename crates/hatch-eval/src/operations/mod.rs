@@ -1,5 +1,6 @@
 //! Offline operations tasks with real mailbox, workspace and draft tools.
 
+mod heldout;
 mod oracle;
 mod score;
 
@@ -187,9 +188,14 @@ struct Outcome {
     executed_writes: BTreeMap<String, usize>,
     approvals: Vec<Approval>,
     model_calls: u64,
+    model_interrupted: bool,
 }
 
 impl OperationsReport {
+    pub fn model_interrupted(&self) -> bool {
+        self.tasks.iter().any(|task| task.model_interrupted)
+    }
+
     pub fn render_markdown(&self) -> String {
         let mut text = format!(
             "# {}\n\n模式：{}　模型：{}　调用：{}\n\n",
@@ -334,6 +340,7 @@ fn run_task(
         executed_writes: BTreeMap::new(),
         approvals: Vec::new(),
         model_calls: 0,
+        model_interrupted: false,
     };
     let mut input = task.prompt.clone();
     let calls_before = router.totals().calls;
@@ -367,7 +374,11 @@ fn run_task(
             },
         )?;
         outcome.answer = result.answer;
+        outcome.model_interrupted |= matches!(result.stop, hatch_agent::StopReason::ModelError(_));
         outcome.stop = format!("{:?}", result.stop);
+        if outcome.model_interrupted {
+            break;
+        }
         let feedback = decide_writes(
             task,
             &queue,
