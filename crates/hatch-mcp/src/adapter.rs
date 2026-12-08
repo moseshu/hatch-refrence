@@ -20,6 +20,9 @@ use hatch_core::{ids, Error, Result};
 use hatch_llm::ToolSpec;
 use hatch_policy::{ActionClass, NewApproval};
 use hatch_tools::executors::ExecContext;
+use hatch_tools::verification::{
+    extract_corrects_approval, with_corrects_approval_param, PAYLOAD_CORRECTS_KEY,
+};
 use hatch_tools::{ActionExecutor, PlannedAction, Tool, ToolContext, ToolOutput};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -55,7 +58,7 @@ impl Tool for McpTool {
         ToolSpec {
             name: Self::tool_name(&self.server, &self.info.name),
             description: format!("[{}] {}", self.server, self.info.description),
-            parameters: self.info.input_schema.clone(),
+            parameters: with_corrects_approval_param(&self.info.input_schema),
         }
     }
 
@@ -80,7 +83,12 @@ impl Tool for McpTool {
     }
 
     fn to_approval(&self, args: &Value, ctx: &ToolContext) -> Result<Option<NewApproval>> {
-        let payload = json!({"server": self.server, "tool": self.info.name, "arguments": args});
+        let (clean_args, corrects) = extract_corrects_approval(&self.info.input_schema, args);
+        let mut payload =
+            json!({"server": self.server, "tool": self.info.name, "arguments": clean_args});
+        if let Some(id) = corrects {
+            payload[PAYLOAD_CORRECTS_KEY] = json!(id);
+        }
         Ok(Some(NewApproval {
             turn_id: String::new(),
             idempotency_key: ids::stable_id(
@@ -92,7 +100,7 @@ impl Tool for McpTool {
             title: format!("MCP {}: {}", self.server, self.info.name),
             preview: format!(
                 "MCP 服务器 {}\n工具 {}\n参数：{}",
-                self.server, self.info.name, args
+                self.server, self.info.name, clean_args
             ),
             payload,
             reasons: vec![],
@@ -146,6 +154,12 @@ impl ActionExecutor for McpCallExecutor {
         "mcp_call"
     }
 
+    fn correction_target(&self, payload: &Value) -> Option<Vec<String>> {
+        let server = payload.get("server")?.as_str()?;
+        let tool = payload.get("tool")?.as_str()?;
+        Some(vec!["mcp_call".into(), server.into(), tool.into()])
+    }
+
     fn execute(&self, payload: &Value, _ctx: &ExecContext) -> Result<String> {
         let server = payload
             .get("server")
@@ -175,5 +189,35 @@ impl ActionExecutor for McpCallExecutor {
         // NOTE: the returned string is untrusted server output. Callers must
         // treat it as Trust::Untrusted; this executor does not launder it.
         serde_json::to_string(&result).map_err(Error::from)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn correction_target_names_the_server_tool() {
+        let exec = McpCallExecutor::new();
+        let target = |server: &str, tool: &str, args: Value| {
+            exec.correction_target(&json!({"server": server, "tool": tool, "arguments": args}))
+        };
+        assert_eq!(
+            target("registry", "publish", json!({"date": "12/08"})),
+            Some(vec!["mcp_call".into(), "registry".into(), "publish".into()])
+        );
+        assert_eq!(
+            target("registry", "publish", json!({"date": "12/08"})),
+            target("registry", "publish", json!({"date": "2026-12-08"}))
+        );
+        assert_ne!(
+            target("registry", "publish", json!({})),
+            target("registry", "inspect", json!({}))
+        );
+        assert_ne!(
+            target("registry", "publish", json!({})),
+            target("mirror", "publish", json!({}))
+        );
+        assert_eq!(exec.correction_target(&json!({"tool": "publish"})), None);
     }
 }

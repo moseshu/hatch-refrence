@@ -26,6 +26,9 @@ use hatch_core::{ids, Error, Result};
 use hatch_llm::ToolSpec;
 use hatch_policy::{ActionClass, NewApproval};
 use crate::executors::ExecContext;
+use crate::verification::{
+    extract_corrects_approval, with_corrects_approval_param, PAYLOAD_CORRECTS_KEY,
+};
 use crate::{ActionExecutor, PlannedAction, Tool, ToolContext, ToolOutput};
 use hatch_vault::VaultClient;
 use serde_json::{json, Value};
@@ -66,7 +69,7 @@ impl Tool for ConnectorTool {
         ToolSpec {
             name: Self::tool_name(&self.connector, &self.op),
             description: format!("[{}] {}", self.connector, self.description),
-            parameters: self.parameters.clone(),
+            parameters: with_corrects_approval_param(&self.parameters),
         }
     }
 
@@ -94,8 +97,12 @@ impl Tool for ConnectorTool {
     }
 
     fn to_approval(&self, args: &Value, ctx: &ToolContext) -> Result<Option<NewApproval>> {
-        let payload =
-            json!({"connector": self.connector, "op": self.op, "arguments": args});
+        let (clean_args, corrects) = extract_corrects_approval(&self.parameters, args);
+        let mut payload =
+            json!({"connector": self.connector, "op": self.op, "arguments": clean_args});
+        if let Some(id) = corrects {
+            payload[PAYLOAD_CORRECTS_KEY] = json!(id);
+        }
         Ok(Some(NewApproval {
             turn_id: String::new(),
             idempotency_key: ids::stable_id(
@@ -107,7 +114,7 @@ impl Tool for ConnectorTool {
             title: format!("连接器 {}：{}", self.connector, self.op),
             preview: format!(
                 "连接器 {}\n操作 {}\n参数：{}",
-                self.connector, self.op, args
+                self.connector, self.op, clean_args
             ),
             payload,
             reasons: vec![],
@@ -179,6 +186,12 @@ impl ConnectorCallExecutor {
 impl ActionExecutor for ConnectorCallExecutor {
     fn kind(&self) -> &'static str {
         "connector_call"
+    }
+
+    fn correction_target(&self, payload: &Value) -> Option<Vec<String>> {
+        let connector = payload.get("connector")?.as_str()?;
+        let op = payload.get("op")?.as_str()?;
+        Some(vec!["connector_call".into(), connector.into(), op.into()])
     }
 
     fn execute(&self, payload: &Value, _ctx: &ExecContext) -> Result<String> {

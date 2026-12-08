@@ -40,6 +40,13 @@ pub trait ActionExecutor: Send + Sync {
     fn state_replacement(&self, _payload: &Value) -> Option<crate::verification::StateReplacement> {
         None
     }
+    /// Operation identity used to validate an explicit correction link
+    /// (`corrects_approval`): dispatch files a resubmission into an earlier
+    /// failed approval's retry chain only when both resolve to the same
+    /// identity. It never links calls on its own; `None` disables links.
+    fn correction_target(&self, _payload: &Value) -> Option<Vec<String>> {
+        None
+    }
     /// Independent read-only check. Never execute the action from here.
     fn verify(
         &self,
