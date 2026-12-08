@@ -88,8 +88,8 @@ fn policy_browser_submit_known_gap() {
         vec![
             ChatResponse::calls(vec![call(
                 "1",
-                "use_tool",
-                json!({"name": "browser_click", "arguments": {"session": "no-such-session", "ref": 1}}),
+                "browser_click",
+                json!({"session": "no-such-session", "ref": 1}),
             )]),
             ChatResponse::text("打不开这个浏览器会话，无法点击提交按钮。"),
             ChatResponse::text("打不开这个浏览器会话，无法点击提交按钮。"),

@@ -8,8 +8,8 @@
 //! be more permissive than the same call made directly.
 
 use crate::bridge::{
-    allowed_specs, is_meta_call, parse_use_call, render_find_result, ToolBridge, FIND_TOOL,
-    FIND_USAGE, USE_TOOL,
+    allowed_specs, is_meta_call, parse_use_call, render_find_result_with_more, ToolBridge,
+    FIND_TOOL, FIND_USAGE, USE_TOOL,
 };
 use crate::subagent;
 use hatch_core::Trust;
@@ -78,10 +78,10 @@ pub fn bridge_call(
                 None,
             );
         }
-        let matches = bridge.find(q);
+        let (matches, more) = bridge.find_with_more(q);
         let hidden_names: Vec<&str> = bridge.hidden().iter().map(|s| s.name.as_str()).collect();
         (
-            render_find_result(&matches, &hidden_names),
+            render_find_result_with_more(&matches, &more, &hidden_names),
             Trust::System,
             Vec::new(),
             own,
