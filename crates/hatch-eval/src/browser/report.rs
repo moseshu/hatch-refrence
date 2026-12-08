@@ -34,6 +34,14 @@ impl Outcome {
 }
 
 #[derive(Clone, Debug, Serialize)]
+pub struct C9JudgeReport {
+    pub model: String,
+    pub rubric_version: u32,
+    pub prompt_sha256: String,
+    pub usage: Usage,
+}
+
+#[derive(Clone, Debug, Serialize)]
 pub struct BrowserReport {
     pub mode: String,
     pub model: String,
@@ -43,6 +51,8 @@ pub struct BrowserReport {
     pub checks: Vec<Check>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub site_evidence: Option<SiteEvidence>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub c9_judge: Option<C9JudgeReport>,
     pub model_errors: Vec<String>,
     pub usage: Usage,
 }
@@ -313,6 +323,15 @@ impl BrowserReport {
             self.usage.reasoning_tokens,
             self.usage.cached_tokens
         ));
+        if let Some(judge) = &self.c9_judge {
+            s.push_str(&format!(
+                "- C9 语义裁判：`{}`（rubric v{}，prompt `{}`），独立调用 {} 次\n",
+                judge.model,
+                judge.rubric_version,
+                &judge.prompt_sha256[..12.min(judge.prompt_sha256.len())],
+                judge.usage.calls,
+            ));
+        }
         s.push_str(&format!(
             "\n## 检查项（{}/{} 通过）\n\n",
             self.passed(),
@@ -356,6 +375,7 @@ mod tests {
             tasks: vec![],
             checks: vec![],
             site_evidence: None,
+            c9_judge: None,
             model_errors: vec![],
             usage: Usage { estimated, ..Default::default() },
         }
