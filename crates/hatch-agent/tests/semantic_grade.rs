@@ -29,6 +29,10 @@ fn verify_file_rewrite(
     drift: Option<&str>,
     version_gap: bool,
 ) -> (hatch_agent::TurnReport, String, String) {
+    // A panicking semantic test may leave its switches set; this
+    // scenario runs with semantic grading off.
+    std::env::remove_var("HATCH_SEMANTIC_VERIFICATION");
+    std::env::remove_var("HATCH_ACCEPTANCE_ENFORCE");
     let mut h = Harness::new();
     h.exec = ExecutorRegistry::new().with(Arc::new(WriteFileExecutor));
     let dir = tempfile::tempdir().unwrap();
@@ -90,7 +94,7 @@ fn verify_file_rewrite(
 
 #[test]
 fn final_file_version_follows_execution_order() {
-    let _g = ENV_LOCK.lock().unwrap();
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (report, _, v2) = verify_file_rewrite(None, false);
     assert_eq!(report.stop, StopReason::Answered);
     assert_eq!(report.verification.len(), 1);
@@ -100,7 +104,7 @@ fn final_file_version_follows_execution_order() {
 
 #[test]
 fn changed_final_file_version_blocks_the_turn() {
-    let _g = ENV_LOCK.lock().unwrap();
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (report, _, v2) = verify_file_rewrite(Some("unapproved version"), false);
     assert!(matches!(report.stop, StopReason::VerificationBlocked(_)));
     assert_eq!(report.verification.len(), 1);
@@ -110,7 +114,7 @@ fn changed_final_file_version_blocks_the_turn() {
 
 #[test]
 fn file_versions_with_a_gap_keep_both_checks() {
-    let _g = ENV_LOCK.lock().unwrap();
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (report, v1, v2) = verify_file_rewrite(None, true);
     assert!(matches!(report.stop, StopReason::VerificationBlocked(_)));
     assert_eq!(report.verification.len(), 2);
@@ -258,7 +262,7 @@ fn nl(id: &str, expected: &str) -> AcceptanceItem {
 
 #[test]
 fn contract_rubric_and_observed_evidence_observe_does_not_block() {
-    let _g = ENV_LOCK.lock().unwrap();
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     std::env::set_var("HATCH_SEMANTIC_VERIFICATION", "1");
     std::env::remove_var("HATCH_ACCEPTANCE_ENFORCE");
     let h = harness(true);
@@ -287,7 +291,7 @@ fn contract_rubric_and_observed_evidence_observe_does_not_block() {
 
 #[test]
 fn enforced_l3_fail_blocks_the_turn() {
-    let _g = ENV_LOCK.lock().unwrap();
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     std::env::set_var("HATCH_SEMANTIC_VERIFICATION", "1");
     std::env::set_var("HATCH_ACCEPTANCE_ENFORCE", "l3");
     let h = harness(true);
@@ -313,7 +317,7 @@ fn enforced_l3_fail_blocks_the_turn() {
 
 #[test]
 fn payload_fallback_evidence_and_goal_rubric_without_contract() {
-    let _g = ENV_LOCK.lock().unwrap();
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     std::env::set_var("HATCH_SEMANTIC_VERIFICATION", "1");
     std::env::remove_var("HATCH_ACCEPTANCE_ENFORCE");
     let h = harness(false); // executor has no observed projection
@@ -347,7 +351,7 @@ fn payload_fallback_evidence_and_goal_rubric_without_contract() {
 
 #[test]
 fn bound_plan_supplies_the_rubric() {
-    let _g = ENV_LOCK.lock().unwrap();
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     std::env::set_var("HATCH_SEMANTIC_VERIFICATION", "1");
     std::env::remove_var("HATCH_ACCEPTANCE_ENFORCE");
     let h = harness(true);
@@ -394,7 +398,7 @@ fn bound_plan_supplies_the_rubric() {
 
 #[test]
 fn contract_without_nl_items_skips_grading() {
-    let _g = ENV_LOCK.lock().unwrap();
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     std::env::set_var("HATCH_SEMANTIC_VERIFICATION", "1");
     std::env::remove_var("HATCH_ACCEPTANCE_ENFORCE");
     let h = harness(true);
@@ -457,6 +461,7 @@ fn run_mcp_route_sequence(
     use hatch_policy::{ActionRequest, Autonomy, Gatekeeper, PolicyConfig};
     use hatch_tools::{route_action, RouteOutcome};
 
+    std::env::remove_var("HATCH_ACCEPTANCE_ENFORCE");
     let mut h = Harness::new();
     h.exec = ExecutorRegistry::new().with(Arc::new(StubMcpExec));
     let mut policy = PolicyConfig::default();
@@ -515,24 +520,18 @@ fn run_mcp_route_sequence(
         rows.collect::<Result<Vec<_>, _>>().unwrap()
     };
     let (router, _) = model(|_| ChatResponse::text("已完成登记并核对回读。"));
-    let agent = hatch_agent::Agent {
-        db: &h.db,
-        router: &router,
-        tools: &h.tools,
-        executors: &h.exec,
-        gate: &h.gate,
-        config: AgentConfig {
-            completeness_check: false,
-            ..Default::default()
-        },
+    let config = AgentConfig {
+        origin: Some(origin.into()),
+        completeness_check: false,
+        ..Default::default()
     };
-    let report = agent.run_turn("mcp-correction", "确认状态", &now).unwrap();
+    let (report, _) = h.run(router, config, "确认状态");
     (report, approvals, audit_events)
 }
 
 #[test]
 fn authorized_correction_links_retry_chain_and_delivers() {
-    let _g = ENV_LOCK.lock().unwrap();
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     std::env::remove_var("HATCH_SEMANTIC_VERIFICATION");
     let (report, approvals, audit) = run_mcp_route_sequence(&[
         (
@@ -569,7 +568,7 @@ fn authorized_correction_links_retry_chain_and_delivers() {
 
 #[test]
 fn unlinked_second_call_on_same_tool_still_blocks() {
-    let _g = ENV_LOCK.lock().unwrap();
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     std::env::remove_var("HATCH_SEMANTIC_VERIFICATION");
     let (report, _, _) = run_mcp_route_sequence(&[
         (
@@ -594,7 +593,7 @@ fn unlinked_second_call_on_same_tool_still_blocks() {
 
 #[test]
 fn correction_link_to_successful_approval_is_rejected_and_blocks() {
-    let _g = ENV_LOCK.lock().unwrap();
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     std::env::remove_var("HATCH_SEMANTIC_VERIFICATION");
     let (report, approvals, audit) = run_mcp_route_sequence(&[
         (
@@ -621,7 +620,7 @@ fn correction_link_to_successful_approval_is_rejected_and_blocks() {
 
 #[test]
 fn correction_link_to_empty_receipt_is_rejected_and_blocks() {
-    let _g = ENV_LOCK.lock().unwrap();
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     std::env::remove_var("HATCH_SEMANTIC_VERIFICATION");
     let (report, approvals, audit) = run_mcp_route_sequence(&[
         ("mcp-empty-receipt", "publish", "", None),
@@ -643,7 +642,7 @@ fn correction_link_to_empty_receipt_is_rejected_and_blocks() {
 
 #[test]
 fn correction_link_to_different_tool_is_rejected_and_blocks() {
-    let _g = ENV_LOCK.lock().unwrap();
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     std::env::remove_var("HATCH_SEMANTIC_VERIFICATION");
     let (report, approvals, audit) = run_mcp_route_sequence(&[
         (
