@@ -149,6 +149,9 @@ enum Cmd {
         /// C9 语义裁判独立请求上限，包含重试（默认 4）。
         #[arg(long, requires = "c9_judge_model")]
         c9_judge_max_calls: Option<u64>,
+        /// C9 语义裁判每次请求的输出 token 上限（默认 2048，为推理模型预留思考与 JSON 空间）。
+        #[arg(long, requires = "c9_judge_model")]
+        c9_judge_max_tokens: Option<u32>,
         /// 新的空输出目录（运行清单、报告和诊断轨迹）
         #[arg(long)]
         out: Option<PathBuf>,
@@ -399,6 +402,7 @@ fn main() {
             intent_review_max_calls,
             c9_judge_model,
             c9_judge_max_calls,
+            c9_judge_max_tokens,
             out,
             repeat,
             recall,
@@ -423,6 +427,7 @@ fn main() {
                 c9_judge: c9_judge_model.map(|model| commands::eval::C9JudgeOptions {
                     model,
                     max_calls: c9_judge_max_calls.unwrap_or(4),
+                    max_tokens: c9_judge_max_tokens.unwrap_or(2048),
                 }),
             })
         }
