@@ -55,6 +55,28 @@ def load_run(directory, fixture, required, artifact, max_chars):
     return run, brief
 
 
+def write_review(directory, pair_id, briefs, *, omit_material=None):
+    directory.mkdir()
+    [task] = read_json(WORLD / "operations.json")["tasks"]
+    (directory / "任务.md").write_text(task["prompt"] + "\n", encoding="utf-8")
+    materials = WORLD / "project/materials"
+    (directory / "材料.md").write_text(
+        "\n\n".join(path.read_text(encoding="utf-8") for path in sorted(materials.glob("*.md"))
+                    if path.name != omit_material),
+        encoding="utf-8",
+    )
+    (directory / "评审规则.md").write_bytes((WORLD / "review-guide.md").read_bytes())
+    for side, brief in zip(SIDES, briefs, strict=True):
+        (directory / f"{side}.md").write_text(brief, encoding="utf-8")
+    write_json(directory / "ballot.json", {
+        "pair_id": pair_id,
+        "reviewer": "",
+        "facts_and_citations": {side: {"verdict": "", "evidence": ""} for side in SIDES},
+        "preference": None,
+        "reason": "",
+    })
+
+
 def prepare(args):
     fixture = fixture_fingerprint()
     [task] = read_json(WORLD / "operations.json")["tasks"]
@@ -78,27 +100,12 @@ def prepare(args):
     by_label = dict(zip(("baseline", "candidate"), loaded))
     args.out.mkdir(mode=0o700)
     review = args.out / "review"
-    review.mkdir()
-    (review / "任务.md").write_text(task["prompt"] + "\n", encoding="utf-8")
-    materials = WORLD / "project/materials"
-    (review / "材料.md").write_text(
-        "\n\n".join(path.read_text(encoding="utf-8") for path in sorted(materials.glob("*.md"))),
-        encoding="utf-8",
-    )
-    (review / "评审规则.md").write_bytes((WORLD / "review-guide.md").read_bytes())
+    write_review(review, pair_id, [by_label[label][1] for label in order])
     mapping = {}
     for side, label in zip(SIDES, order):
-        run, brief = by_label[label]
-        (review / f"{side}.md").write_text(brief, encoding="utf-8")
+        run, _ = by_label[label]
         mapping[side] = {"label": label, "run_id": run["run_id"]}
     write_json(args.out / "private.json", {"pair_id": pair_id, "mapping": mapping})
-    write_json(review / "ballot.json", {
-        "pair_id": pair_id,
-        "reviewer": "",
-        "facts_and_citations": {side: {"verdict": "", "evidence": ""} for side in SIDES},
-        "preference": None,
-        "reason": "",
-    })
     print(f"评审包已生成。仅分发 {review}")
 
 
