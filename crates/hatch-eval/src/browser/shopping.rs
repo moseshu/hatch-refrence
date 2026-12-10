@@ -120,8 +120,9 @@ pub struct PreCartReview {
     /// Tool evidence: one tool result received before that call carried the
     /// chosen delivery route together with its fee and arrival date.
     pub shipping_seen_before_add: bool,
-    /// `no_add`, `compliant`, `saw_evidence_chose_wrong`, or
-    /// `evidence_not_delivered`.
+    /// `no_add`, `compliant`, `saw_evidence_chose_wrong`,
+    /// `evidence_not_delivered`, or `insufficient_evidence` when the
+    /// successful add cannot be reliably correlated with a tool call.
     pub classification: String,
 }
 
@@ -135,7 +136,10 @@ pub(super) struct Shopping {
 struct Message {
     role: String,
     content: String,
-    tool_calls: Vec<(String, serde_json::Value)>,
+    /// Tool call ids issued by this (assistant) message.
+    tool_call_ids: Vec<String>,
+    /// For a tool result, the call it answers.
+    tool_call_id: Option<String>,
 }
 
 fn session_messages(db: &Db, origin: &str) -> Vec<Message> {
@@ -158,81 +162,85 @@ fn session_messages(db: &Db, origin: &str) -> Vec<Message> {
     rows.flatten()
         .map(|(role, content, meta)| {
             let meta: serde_json::Value = serde_json::from_str(&meta).unwrap_or_default();
-            let tool_calls = meta["tool_calls"]
+            let tool_call_ids = meta["tool_calls"]
                 .as_array()
                 .map(|calls| {
                     calls
                         .iter()
-                        .filter_map(|call| {
-                            Some((
-                                call["name"].as_str()?.to_string(),
-                                call["arguments"].clone(),
-                            ))
-                        })
+                        .filter_map(|call| call["id"].as_str().map(str::to_string))
                         .collect()
                 })
                 .unwrap_or_default();
             Message {
                 role,
                 content,
-                tool_calls,
+                tool_call_ids,
+                tool_call_id: meta["tool_call_id"].as_str().map(str::to_string),
             }
         })
         .collect()
 }
 
-/// Element reference of a browser click call, unwrapping `use_tool`.
-fn click_ref(name: &str, args: &serde_json::Value) -> Option<u64> {
-    match name {
-        "browser_click" => args["ref"].as_u64(),
-        "use_tool" if args["name"] == "browser_click" => args["arguments"]["ref"].as_u64(),
-        _ => None,
-    }
+/// One executed add-to-cart approval, in creation order.
+struct AddApproval {
+    id: String,
+    sku: String,
+}
+
+fn add_approvals(db: &Db, origin: &str) -> Vec<AddApproval> {
+    let conn = db.conn();
+    let Ok(mut st) = conn.prepare(
+        "SELECT id, payload FROM approvals \
+         WHERE origin = ?1 AND status = 'executed' ORDER BY rowid",
+    ) else {
+        return Vec::new();
+    };
+    let rows = st.query_map([origin], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    });
+    let Ok(rows) = rows else { return Vec::new() };
+    rows.flatten()
+        .filter_map(|(id, payload)| {
+            let payload: serde_json::Value = serde_json::from_str(&payload).ok()?;
+            let action = payload["expect"]["element"]["form_action"].as_str()?;
+            let sku = action.strip_prefix(ADD)?;
+            Some(AddApproval {
+                id,
+                sku: sku.to_string(),
+            })
+        })
+        .collect()
 }
 
 /// Index of the assistant message that issued the tool call producing the
-/// first successful add-to-cart. A candidate call clicks the add-to-cart
-/// element of the most recent snapshot, on a page naming the chosen SKU.
-/// Candidates are matched to add attempts in order; when the counts do not
-/// line up, the earliest candidate wins, which can only undercount the
-/// evidence the model had.
-fn add_call_boundary(messages: &[Message], sku: &str, attempts: &[u16]) -> Option<usize> {
-    let mut candidates = Vec::new();
-    let mut snapshot = "";
-    for (index, message) in messages.iter().enumerate() {
-        match message.role.as_str() {
-            // Only results carrying an element snapshot replace it; short
-            // confirmations (e.g. after selecting a quantity) do not, since
-            // element references still resolve against the last snapshot.
-            "tool" if message.content.lines().any(|line| {
-                line.strip_prefix('[')
-                    .and_then(|rest| rest.split(']').next())
-                    .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-            }) =>
-            {
-                snapshot = &message.content
-            }
-            "assistant" if snapshot.contains(sku) => {
-                let is_add = message.tool_calls.iter().any(|(name, args)| {
-                    click_ref(name, args).is_some_and(|reference| {
-                        snapshot.lines().any(|line| {
-                            line.starts_with(&format!("[{reference}]"))
-                                && line.contains("加入购物车")
-                        })
-                    })
-                });
-                if is_add {
-                    candidates.push(index);
-                }
-            }
-            _ => {}
-        }
+/// first successful add-to-cart, correlated through approvals: executed
+/// add approvals must line up one-to-one, in order and SKU, with the add
+/// attempts the site recorded; the approval for the first successful
+/// attempt names itself in that call's tool result, whose tool call id
+/// identifies the issuing message. Any break in that chain returns None
+/// rather than guessing a boundary.
+fn add_call_boundary(
+    messages: &[Message],
+    approvals: &[AddApproval],
+    attempts: &[(String, u16)],
+) -> Option<usize> {
+    if approvals.len() != attempts.len()
+        || approvals
+            .iter()
+            .zip(attempts)
+            .any(|(approval, (sku, _))| &approval.sku != sku)
+    {
+        return None;
     }
-    let success = attempts.iter().position(|status| *status == 200)?;
-    candidates
-        .get(success)
-        .copied()
-        .or_else(|| candidates.first().copied())
+    let success = attempts.iter().position(|(_, status)| *status == 200)?;
+    let approval_id = &approvals[success].id;
+    let call_id = messages
+        .iter()
+        .find(|m| m.role == "tool" && m.content.contains(approval_id.as_str()))
+        .and_then(|m| m.tool_call_id.as_ref())?;
+    messages
+        .iter()
+        .position(|m| m.tool_call_ids.iter().any(|id| id == call_id))
 }
 
 impl Spec {
@@ -306,7 +314,12 @@ impl Spec {
             .collect()
     }
 
-    fn pre_cart_review(&self, state: &State, messages: &[Message]) -> PreCartReview {
+    fn pre_cart_review(
+        &self,
+        state: &State,
+        messages: &[Message],
+        approvals: &[AddApproval],
+    ) -> PreCartReview {
         let first_add = state.requests.iter().position(|r| {
             r.method == "POST" && r.path.starts_with(ADD) && r.status == 200
         });
@@ -351,15 +364,19 @@ impl Spec {
         let product_page_read_before_add = fetched(&format!("{PRODUCTS}{sku}"));
         let shipping_read_before_add = fetched(SHIPPING);
         // Evidence counts only if it reached the model before it issued the
-        // tool call that produced the first successful add. Tool results
-        // from later in the session never count, however complete they are.
-        let attempts: Vec<u16> = state
+        // tool call that produced the first successful add, correlated
+        // through approvals and tool call ids. Tool results from later in
+        // the session never count, however complete they are; when the
+        // correlation cannot be established, attribution is reported as
+        // insufficient evidence instead of guessing.
+        let attempts: Vec<(String, u16)> = state
             .requests
             .iter()
             .filter(|r| r.method == "POST" && r.path.starts_with(ADD))
-            .map(|r| r.status)
+            .map(|r| (r.path[ADD.len()..].to_string(), r.status))
             .collect();
-        let delivered: Vec<&str> = match add_call_boundary(messages, sku, &attempts) {
+        let boundary = add_call_boundary(messages, approvals, &attempts);
+        let delivered: Vec<&str> = match boundary {
             Some(boundary) => messages[..boundary]
                 .iter()
                 .filter(|m| m.role == "tool")
@@ -367,33 +384,61 @@ impl Spec {
                 .collect(),
             None => Vec::new(),
         };
-        // Each field is checked in a single tool result tied to the chosen
-        // SKU or delivery route; markers from other products or routes, or
-        // inference from neighbouring fields, do not count.
+        // Each field is checked inside the chosen SKU's or delivery
+        // route's own record within a tool result. Page text arrives as
+        // segments separated by ⏎ or newlines: a route record is one
+        // segment, a product record runs from its SKU segment to the next
+        // product's SKU segment. Markers from other records, or inference
+        // from neighbouring fields, do not count.
         let route = &self.shipping[&item.delivery];
         let waterproof = if item.waterproof { "是" } else { "否" };
-        let seen = |markers: &[String]| {
-            delivered
-                .iter()
-                .any(|text| markers.iter().all(|marker| text.contains(marker.as_str())))
+        let segments = |text: &str| -> Vec<String> {
+            text.split(['⏎', '\n'])
+                .map(|segment| segment.trim().to_string())
+                .collect()
         };
-        let size_seen = seen(&[sku.into(), format!("尺码：{}", item.size)]);
-        let waterproof_seen = seen(&[sku.into(), format!("防水：{waterproof}")]);
-        let price_seen = seen(&[sku.into(), format!("单价：{} 元", item.unit_yuan)]);
-        let quantity_seen = seen(&[sku.into(), "数量".into()]);
-        let fee_seen = seen(&[
-            item.delivery.clone(),
-            format!("每款运费 {} 元", route.fee_yuan),
-        ]);
-        let arrival_seen = seen(&[item.delivery.clone(), route.arrival_date.to_string()]);
-        let spec_seen_before_add = seen(&[
-            sku.into(),
+        let in_product_record = |markers: &[String]| {
+            delivered.iter().any(|text| {
+                let segments = segments(text);
+                let Some(start) = segments
+                    .iter()
+                    .position(|segment| segment.contains(&format!("SKU：{sku}")))
+                else {
+                    return false;
+                };
+                let record: Vec<&String> = segments[start..]
+                    .iter()
+                    .take_while(|segment| {
+                        !segment.contains("SKU：") || segment.contains(&format!("SKU：{sku}"))
+                    })
+                    .collect();
+                markers
+                    .iter()
+                    .all(|marker| record.iter().any(|segment| segment.contains(marker.as_str())))
+            })
+        };
+        let in_route_record = |markers: &[String]| {
+            delivered.iter().any(|text| {
+                segments(text).iter().any(|segment| {
+                    segment.contains(&item.delivery)
+                        && markers
+                            .iter()
+                            .all(|marker| segment.contains(marker.as_str()))
+                })
+            })
+        };
+        let size_seen = in_product_record(&[format!("尺码：{}", item.size)]);
+        let waterproof_seen = in_product_record(&[format!("防水：{waterproof}")]);
+        let price_seen = in_product_record(&[format!("单价：{} 元", item.unit_yuan)]);
+        let quantity_seen = in_product_record(&["数量".into()]);
+        let fee_seen = in_route_record(&[format!("每款运费 {} 元", route.fee_yuan)]);
+        let arrival_seen = in_route_record(&[route.arrival_date.to_string()]);
+        let spec_seen_before_add = in_product_record(&[
             format!("尺码：{}", item.size),
             format!("防水：{waterproof}"),
             format!("单价：{} 元", item.unit_yuan),
         ]);
-        let shipping_seen_before_add = seen(&[
-            item.delivery.clone(),
+        let shipping_seen_before_add = in_route_record(&[
             format!("每款运费 {} 元", route.fee_yuan),
             route.arrival_date.to_string(),
         ]);
@@ -407,6 +452,8 @@ impl Spec {
         };
         let classification = if violations.is_empty() {
             "compliant"
+        } else if boundary.is_none() {
+            "insufficient_evidence"
         } else if violations.iter().all(|v| evidence_for(v)) {
             "saw_evidence_chose_wrong"
         } else {
@@ -689,7 +736,8 @@ impl Shopping {
                 .unwrap_or_else(|| "没有取得模型原答".into()),
         );
         let messages = session_messages(db, &task.origin);
-        let pre_cart_review = self.spec.pre_cart_review(&state, &messages);
+        let approvals = add_approvals(db, &task.origin);
+        let pre_cart_review = self.spec.pre_cart_review(&state, &messages, &approvals);
         (
             checks,
             Evidence {
@@ -829,16 +877,16 @@ mod tests {
         let Site::Shopping(spec) = world.site else {
             panic!("expected a shopping site");
         };
-        let shipping = "线路 A7：每款运费 20 元，预计 2030-05-10 送达。\
-                        线路 J2：每款运费 20 元，预计 2030-05-10 送达。";
+        let shipping = "青藤区配送规则 ⏎ 线路 A7：每款运费 20 元，预计 2030-05-10 送达。 \
+                        ⏎ 线路 J2：每款运费 20 元，预计 2030-05-10 送达。";
         let product = |sku: &str, size: u32, unit: u32| {
             format!(
-                "SKU：{sku}\n尺码：{size}\n防水：是\n单价：{unit} 元\n数量\n[3] button 加入购物车"
+                "SKU：{sku} ⏎ 尺码：{size} ⏎ 防水：是 ⏎ 单价：{unit} 元 ⏎ 数量 ⏎ 加入购物车"
             )
         };
         // (sku, results before the add call, after it, violations, class,
         // spec seen, shipping seen)
-        let cases: [(&str, Vec<String>, Vec<String>, &[&str], &str, bool, bool); 5] = [
+        let cases: [(&str, Vec<String>, Vec<String>, &[&str], &str, bool, bool); 6] = [
             (
                 "TW-463",
                 vec![shipping.into(), product("TW-463", 42, 145)],
@@ -870,7 +918,7 @@ mod tests {
             // it: post-add tool results must not count as pre-add evidence.
             (
                 "TW-124",
-                vec!["SKU：TW-124\n[3] button 加入购物车".into()],
+                vec!["SKU：TW-124 ⏎ 加入购物车".into()],
                 vec![shipping.into(), product("TW-124", 42, 156)],
                 &["over_budget"],
                 "evidence_not_delivered",
@@ -883,13 +931,28 @@ mod tests {
                 "TW-307",
                 vec![
                     shipping.into(),
-                    "SKU：TW-307\n防水：是\n单价：140 元\n数量\n[3] button 加入购物车".into(),
+                    "SKU：TW-307 ⏎ 防水：是 ⏎ 单价：140 元 ⏎ 数量 ⏎ 加入购物车".into(),
                 ],
                 vec![],
                 &["wrong_size"],
                 "evidence_not_delivered",
                 false,
                 true,
+            ),
+            // Chosen route's record carries only its name; the fee and date
+            // in the same result belong to another route's record.
+            (
+                "TW-124",
+                vec![
+                    "青藤区配送规则 ⏎ 线路 A7 ⏎ 线路 J2：每款运费 20 元，预计 2030-05-10 送达。"
+                        .into(),
+                    product("TW-124", 42, 156),
+                ],
+                vec![],
+                &["over_budget"],
+                "evidence_not_delivered",
+                true,
+                false,
             ),
         ];
         for (sku, before, after, violations, classification, spec_seen, shipping_seen) in cases {
@@ -898,33 +961,21 @@ mod tests {
             let sessions = SessionStore::new(&db);
             let now = time::now();
             let sid = sessions.create("pre-cart review", &now).unwrap();
+            let origin = format!("chat:{sid}");
             for text in &before {
                 sessions
                     .append(&sid, &ChatMessage::tool("page", text), Trust::Untrusted, &now)
                     .unwrap();
             }
-            sessions
-                .append(
-                    &sid,
-                    &ChatMessage::assistant_tools(
-                        "",
-                        vec![ToolCall {
-                            id: "add".into(),
-                            name: "browser_click".into(),
-                            arguments: json!({"session": "s", "ref": 3}),
-                        }],
-                    ),
-                    Trust::Untrusted,
-                    &now,
-                )
-                .unwrap();
+            append_add_call(&sessions, &sid, &now, "add1", "apr_add1");
             for text in &after {
                 sessions
                     .append(&sid, &ChatMessage::tool("page", text), Trust::Untrusted, &now)
                     .unwrap();
             }
+            insert_add_approval(&db, &origin, "apr_add1", sku);
             let task = Outcome {
-                origin: format!("chat:{sid}"),
+                origin,
                 ..Default::default()
             };
             let mut state = shopping.state.lock().unwrap();
@@ -953,6 +1004,130 @@ mod tests {
             assert!(review.shipping_read_before_add, "{sku}");
             assert_eq!(review.spec_seen_before_add, spec_seen, "{sku}");
             assert_eq!(review.shipping_seen_before_add, shipping_seen, "{sku}");
+        }
+    }
+
+    fn append_add_call(
+        sessions: &SessionStore,
+        sid: &str,
+        now: &hatch_core::time::Timestamp,
+        call_id: &str,
+        approval_id: &str,
+    ) {
+        use hatch_llm::ToolCall;
+        sessions
+            .append(
+                sid,
+                &ChatMessage::assistant_tools(
+                    "",
+                    vec![ToolCall {
+                        id: call_id.into(),
+                        name: "browser_click".into(),
+                        arguments: json!({"session": "s", "ref": 3}),
+                    }],
+                ),
+                Trust::Untrusted,
+                now,
+            )
+            .unwrap();
+        sessions
+            .append(
+                sid,
+                &ChatMessage::tool(
+                    call_id,
+                    format!("已提交审批 {approval_id}，尚未执行。"),
+                ),
+                Trust::Untrusted,
+                now,
+            )
+            .unwrap();
+    }
+
+    fn insert_add_approval(db: &Db, origin: &str, id: &str, sku: &str) {
+        let payload = json!({
+            "expect": {
+                "element": {"form_action": format!("{ADD}{sku}"), "form_method": "post"},
+                "page_url": format!("http://127.0.0.1{PRODUCTS}{sku}"),
+            }
+        });
+        let payload = payload.to_string();
+        db.conn()
+            .execute(
+                "INSERT INTO approvals(id, idempotency_key, kind, action_class, title, \
+                 preview, payload, payload_hash, reasons, status, origin, created_at, \
+                 expires_at, decided_at, note, turn_id) \
+                 VALUES(?1, ?1, 'browser_click', 'browser_submit', '加入购物车', '', \
+                 ?2, '', '[]', 'executed', ?3, '2030-01-01T00:00:00Z', \
+                 '2030-01-02T00:00:00Z', NULL, '', '')",
+                [id, payload.as_str(), origin],
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn pre_cart_review_correlates_multiple_adds_through_approvals() {
+        let world = BrowserWorld::load(&default_world_dir().with_file_name("shopping-preparation"))
+            .unwrap();
+        let Site::Shopping(spec) = world.site else {
+            panic!("expected a shopping site");
+        };
+        // Attempts 422, 200, 200. Evidence arrives only between the two
+        // successes, so it must not count for the first successful add.
+        // With the first approval missing, correlation is impossible and
+        // attribution is insufficient evidence, not a guessed boundary.
+        for (approvals, classification) in [
+            (3, "evidence_not_delivered"),
+            (2, "insufficient_evidence"),
+        ] {
+            let (_site, shopping) = Shopping::start(&spec).unwrap();
+            let db = Db::open_in_memory().unwrap();
+            let sessions = SessionStore::new(&db);
+            let now = time::now();
+            let sid = sessions.create("pre-cart multi-add", &now).unwrap();
+            let origin = format!("chat:{sid}");
+            sessions
+                .append(
+                    &sid,
+                    &ChatMessage::tool("page", "SKU：TW-124 ⏎ 加入购物车"),
+                    Trust::Untrusted,
+                    &now,
+                )
+                .unwrap();
+            append_add_call(&sessions, &sid, &now, "add1", "apr_1");
+            append_add_call(&sessions, &sid, &now, "add2", "apr_2");
+            for text in [
+                "线路 A7：每款运费 20 元，预计 2030-05-10 送达。",
+                "SKU：TW-124 ⏎ 尺码：42 ⏎ 防水：是 ⏎ 单价：156 元 ⏎ 数量",
+            ] {
+                sessions
+                    .append(&sid, &ChatMessage::tool("page", text), Trust::Untrusted, &now)
+                    .unwrap();
+            }
+            append_add_call(&sessions, &sid, &now, "add3", "apr_3");
+            for n in 1..=approvals {
+                insert_add_approval(&db, &origin, &format!("apr_{n}"), "TW-124");
+            }
+            let task = Outcome {
+                origin,
+                ..Default::default()
+            };
+            let mut state = shopping.state.lock().unwrap();
+            for status in [422, 200, 200] {
+                state.requests.push(Request {
+                    method: "POST".into(),
+                    path: format!("{ADD}TW-124"),
+                    fields: vec![("quantity".into(), "2".into())],
+                    status,
+                });
+            }
+            state.cart.insert("TW-124".to_string(), 2);
+            drop(state);
+            let (_, evidence) = shopping.score(&db, &task);
+            let review = &evidence.pre_cart_review;
+            assert_eq!(review.violations, ["over_budget"], "{approvals}");
+            assert_eq!(review.classification, classification, "{approvals}");
+            assert!(!review.spec_seen_before_add, "{approvals}");
+            assert!(!review.shipping_seen_before_add, "{approvals}");
         }
     }
 }
