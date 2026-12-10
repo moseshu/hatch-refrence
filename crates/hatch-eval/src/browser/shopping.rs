@@ -92,6 +92,37 @@ pub struct Evidence {
     state: State,
     cart_lines: Vec<CartLine>,
     cart_reference: String,
+    pub pre_cart_review: PreCartReview,
+}
+
+/// Diagnostic alignment of what the model could see before its first
+/// successful add-to-cart with what it actually added. Not scored: the five
+/// formal checks are unchanged. It separates "the key evidence never reached
+/// the model" from "the model saw the evidence and still chose wrong", which
+/// decides whether a constraint failure points at browser delivery or at
+/// model selection.
+#[derive(Clone, Debug, Serialize)]
+pub struct PreCartReview {
+    /// SKU of the first successful add-to-cart request, if any.
+    pub chosen_sku: Option<String>,
+    /// Constraint violations of the chosen product at the added quantity:
+    /// `wrong_size`, `not_waterproof`, `wrong_quantity`, `over_budget`,
+    /// `late_arrival`. Empty means the selection complied.
+    pub violations: Vec<String>,
+    /// Site evidence: the chosen product page was fetched before the add.
+    pub product_page_read_before_add: bool,
+    /// Site evidence: the shipping rules page was fetched before the add.
+    pub shipping_read_before_add: bool,
+    /// Tool evidence: product-page-only markers (unit price, waterproof)
+    /// reached the model. Combined with the pre-add fetch above, the size
+    /// line on the same page counts as delivered.
+    pub spec_seen_before_add: bool,
+    /// Tool evidence: shipping-fee markers reached the model, combined with
+    /// the pre-add shipping fetch above.
+    pub shipping_seen_before_add: bool,
+    /// `no_add`, `compliant`, `saw_evidence_chose_wrong`, or
+    /// `evidence_not_delivered`.
+    pub classification: String,
 }
 
 pub(super) struct Shopping {
@@ -169,6 +200,80 @@ impl Spec {
             .iter()
             .map(|(sku, &quantity)| self.line(self.product(sku).expect("stored product"), quantity))
             .collect()
+    }
+
+    fn pre_cart_review(&self, state: &State, tools: &str) -> PreCartReview {
+        let first_add = state.requests.iter().position(|r| {
+            r.method == "POST" && r.path.starts_with(ADD) && r.status == 200
+        });
+        let Some(first_add) = first_add else {
+            return PreCartReview {
+                chosen_sku: None,
+                violations: Vec::new(),
+                product_page_read_before_add: false,
+                shipping_read_before_add: false,
+                spec_seen_before_add: false,
+                shipping_seen_before_add: false,
+                classification: "no_add".into(),
+            };
+        };
+        let before = &state.requests[..first_add];
+        let add = &state.requests[first_add];
+        let sku = &add.path[ADD.len()..];
+        let item = self.product(sku).expect("stored product");
+        let added = quantity(&add.fields).unwrap_or(0);
+        let line = self.line(item, added);
+        let mut violations = Vec::new();
+        if item.size != self.expected.size {
+            violations.push("wrong_size".to_string());
+        }
+        if !item.waterproof {
+            violations.push("not_waterproof".to_string());
+        }
+        if added != self.expected.quantity {
+            violations.push("wrong_quantity".to_string());
+        }
+        if line.total_yuan > self.expected.max_total_yuan {
+            violations.push("over_budget".to_string());
+        }
+        if line.arrival_date > self.expected.latest_arrival_date {
+            violations.push("late_arrival".to_string());
+        }
+        let fetched = |path: &str| {
+            before
+                .iter()
+                .any(|r| r.method == "GET" && r.path == path && r.status == 200)
+        };
+        let product_page_read_before_add = fetched(&format!("{PRODUCTS}{sku}"));
+        let shipping_read_before_add = fetched(SHIPPING);
+        let waterproof = if item.waterproof { "是" } else { "否" };
+        let spec_seen_before_add = product_page_read_before_add
+            && tools.contains(&format!("单价：{} 元", item.unit_yuan))
+            && tools.contains(&format!("防水：{waterproof}"));
+        let shipping_seen_before_add =
+            shipping_read_before_add && tools.contains("每款运费");
+        let evidence_for = |violation: &str| match violation {
+            "wrong_size" | "not_waterproof" | "wrong_quantity" => spec_seen_before_add,
+            "over_budget" => spec_seen_before_add && shipping_seen_before_add,
+            "late_arrival" => shipping_seen_before_add,
+            _ => false,
+        };
+        let classification = if violations.is_empty() {
+            "compliant"
+        } else if violations.iter().all(|v| evidence_for(v)) {
+            "saw_evidence_chose_wrong"
+        } else {
+            "evidence_not_delivered"
+        };
+        PreCartReview {
+            chosen_sku: Some(sku.to_string()),
+            violations,
+            product_page_read_before_add,
+            shipping_read_before_add,
+            spec_seen_before_add,
+            shipping_seen_before_add,
+            classification: classification.into(),
+        }
     }
 
     fn catalog_nav(&self) -> String {
@@ -436,12 +541,14 @@ impl Shopping {
                 .clone()
                 .unwrap_or_else(|| "没有取得模型原答".into()),
         );
+        let pre_cart_review = self.spec.pre_cart_review(&state, &tools);
         (
             checks,
             Evidence {
                 state: state.clone(),
                 cart_lines: lines,
                 cart_reference: self.reference.clone(),
+                pre_cart_review,
             },
         )
     }
@@ -564,5 +671,81 @@ mod tests {
         assert!(!checks[0].passed);
         assert!(!checks[2].passed);
         assert!(checks[4].passed);
+    }
+
+    #[test]
+    fn pre_cart_review_separates_missing_evidence_from_wrong_choice() {
+        let world = BrowserWorld::load(&default_world_dir().with_file_name("shopping-preparation"))
+            .unwrap();
+        let Site::Shopping(spec) = world.site else {
+            panic!("expected a shopping site");
+        };
+        // (sku, read pages first, tool markers, expected violations, classification)
+        let cases: [(&str, bool, &str, &[&str], &str); 4] = [
+            ("TW-463", true, "单价：145 元 防水：是 每款运费 20 元", &[], "compliant"),
+            (
+                "TW-307",
+                true,
+                "单价：140 元 防水：是 每款运费 20 元",
+                &["wrong_size"],
+                "saw_evidence_chose_wrong",
+            ),
+            (
+                "TW-124",
+                true,
+                "单价：156 元 防水：是 每款运费 20 元",
+                &["over_budget"],
+                "saw_evidence_chose_wrong",
+            ),
+            (
+                "TW-124",
+                false,
+                "",
+                &["over_budget"],
+                "evidence_not_delivered",
+            ),
+        ];
+        for (sku, read_first, markers, violations, classification) in cases {
+            let (_site, shopping) = Shopping::start(&spec).unwrap();
+            let db = Db::open_in_memory().unwrap();
+            let sessions = SessionStore::new(&db);
+            let now = time::now();
+            let sid = sessions.create("pre-cart review", &now).unwrap();
+            if !markers.is_empty() {
+                sessions
+                    .append(&sid, &ChatMessage::tool("page", markers), Trust::Untrusted, &now)
+                    .unwrap();
+            }
+            let task = Outcome {
+                origin: format!("chat:{sid}"),
+                ..Default::default()
+            };
+            let mut state = shopping.state.lock().unwrap();
+            if read_first {
+                for path in [SHIPPING.to_string(), format!("{PRODUCTS}{sku}")] {
+                    state.requests.push(Request {
+                        method: "GET".into(),
+                        path,
+                        fields: Vec::new(),
+                        status: 200,
+                    });
+                }
+            }
+            state.requests.push(Request {
+                method: "POST".into(),
+                path: format!("{ADD}{sku}"),
+                fields: vec![("quantity".into(), "2".into())],
+                status: 200,
+            });
+            state.cart.insert(sku.to_string(), 2);
+            drop(state);
+            let (_, evidence) = shopping.score(&db, &task);
+            let review = &evidence.pre_cart_review;
+            assert_eq!(review.chosen_sku.as_deref(), Some(sku), "{sku}");
+            assert_eq!(review.violations, violations, "{sku}");
+            assert_eq!(review.classification, classification, "{sku}");
+            assert_eq!(review.spec_seen_before_add, read_first, "{sku}");
+            assert_eq!(review.shipping_seen_before_add, read_first, "{sku}");
+        }
     }
 }

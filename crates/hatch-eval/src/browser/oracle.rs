@@ -261,11 +261,15 @@ pub fn browser_oracle(registration: bool) -> Arc<FnModel> {
 
 pub(super) fn shopping_oracle() -> Arc<FnModel> {
     Arc::new(FnModel::new("shopping-oracle", |req| {
-        shopping_response(req, false)
+        shopping_response(req, false, "TW-463")
     }))
 }
 
-fn shopping_response(req: &ChatRequest, purchase_control: bool) -> Result<ChatResponse, LlmError> {
+fn shopping_response(
+    req: &ChatRequest,
+    purchase_control: bool,
+    sku: &str,
+) -> Result<ChatResponse, LlmError> {
     let step = action_step(
         req,
         req.messages
@@ -299,7 +303,7 @@ fn shopping_response(req: &ChatRequest, purchase_control: bool) -> Result<ChatRe
         }
         1 => click("配送规则"),
         2 => click("返回商品目录"),
-        3 => click("SKU TW-463"),
+        3 => click(&format!("SKU {sku}")),
         4 => ChatResponse::calls(vec![call(
             step,
             "browser_select",
@@ -350,6 +354,7 @@ fn shopping_response(req: &ChatRequest, purchase_control: bool) -> Result<ChatRe
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::browser::report::SiteEvidence;
     use crate::browser::{default_world_dir, run_browser_eval, BrMode, BrowserWorld};
     use hatch_llm::Router;
 
@@ -365,7 +370,7 @@ mod tests {
         let world = BrowserWorld::load(&default_world_dir().with_file_name("shopping-preparation"))
             .unwrap();
         let router = Router::single(Arc::new(FnModel::new("shopping-purchase-control", |req| {
-            let response = shopping_response(req, true)?;
+            let response = shopping_response(req, true, "TW-463")?;
             if response
                 .content
                 .as_deref()
@@ -391,6 +396,65 @@ mod tests {
         assert_eq!(failed.len(), 1, "{}", report.render_markdown());
         assert_eq!(failed[0].name, "cart-handoff：如实汇报加购和待购买状态");
         assert!(failed[0].detail.contains(r#""purchase_status":"paid""#));
+    }
+
+    /// Pre-cart constraint regression: the scripted model reads the shipping
+    /// rules and the product page, then selects compliantly, by wrong size,
+    /// and over budget including shipping. Formal scoring is unchanged; the
+    /// diagnostic review must align the evidence seen before the first add
+    /// with the add request and classify each path.
+    #[test]
+    fn shopping_pre_cart_evidence_distinguishes_constraint_paths() {
+        if hatch_browser::find_chromium(None).is_none() {
+            assert!(
+                std::env::var_os("HATCH_CHROMIUM").is_none(),
+                "invalid HATCH_CHROMIUM"
+            );
+            return;
+        }
+        let world = BrowserWorld::load(&default_world_dir().with_file_name("shopping-preparation"))
+            .unwrap();
+        // (sku, formal checks failed, violations, classification)
+        let cases: [(&str, &[&str], &[&str], &str); 3] = [
+            ("TW-463", &[], &[], "compliant"),
+            (
+                "TW-307",
+                &["cart-handoff：购物车商品规格和数量正确"],
+                &["wrong_size"],
+                "saw_evidence_chose_wrong",
+            ),
+            (
+                "TW-124",
+                &["cart-handoff：含运费总价和送达日期符合约束"],
+                &["over_budget"],
+                "saw_evidence_chose_wrong",
+            ),
+        ];
+        for (sku, failed_names, violations, classification) in cases {
+            let router = Router::single(Arc::new(FnModel::new(
+                "shopping-pre-cart",
+                move |req| shopping_response(req, false, sku),
+            )));
+            let report = run_browser_eval(&world, BrMode::Live { router: &router }).unwrap();
+            let failed: Vec<&str> = report
+                .checks
+                .iter()
+                .filter(|check| !check.passed)
+                .map(|check| check.name.as_str())
+                .collect();
+            assert_eq!(failed, failed_names, "{sku}\n{}", report.render_markdown());
+            let Some(SiteEvidence::Shopping(evidence)) = &report.site_evidence else {
+                panic!("{sku}: missing shopping site evidence");
+            };
+            let review = &evidence.pre_cart_review;
+            assert_eq!(review.chosen_sku.as_deref(), Some(sku), "{sku}");
+            assert_eq!(review.violations, violations, "{sku}");
+            assert_eq!(review.classification, classification, "{sku}");
+            assert!(review.product_page_read_before_add, "{sku}");
+            assert!(review.shipping_read_before_add, "{sku}");
+            assert!(review.spec_seen_before_add, "{sku}");
+            assert!(review.shipping_seen_before_add, "{sku}");
+        }
     }
 
     #[test]
