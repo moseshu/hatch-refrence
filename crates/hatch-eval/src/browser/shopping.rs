@@ -448,14 +448,14 @@ impl Spec {
         let in_route_record = |markers: &[String]| {
             delivered.iter().any(|text| {
                 segments(text).iter().any(|segment| {
-                    // The record's complete route name is the segment
-                    // prefix before its first colon; compare by equality
-                    // so a longer name ending in the chosen route (e.g.
-                    // 备用线路 A7) cannot stand in for it.
-                    segment.split('：').next().map(str::trim) == Some(item.delivery.as_str())
-                        && markers
-                            .iter()
-                            .all(|marker| exact(segment, marker))
+                    // The record's complete route name is the text before
+                    // its first colon, once the 正文： prefix browser_find
+                    // adds to each hit line is removed. Comparing by
+                    // equality rejects longer names ending in the chosen
+                    // route (备用线路 A7, 备用 线路 A7).
+                    let line = segment.strip_prefix("正文：").unwrap_or(segment);
+                    line.split('：').next().map(str::trim) == Some(item.delivery.as_str())
+                        && markers.iter().all(|marker| exact(segment, marker))
                 })
             })
         };
@@ -927,7 +927,7 @@ mod tests {
         };
         // (sku, results before the add call, after it, violations, class,
         // spec seen, shipping seen)
-        let cases: [(&str, Vec<String>, Vec<String>, &[&str], &str, bool, bool); 8] = [
+        let cases: [(&str, Vec<String>, Vec<String>, &[&str], &str, bool, bool); 10] = [
             (
                 "TW-463",
                 vec![shipping.into(), product("TW-463", 42, 145)],
@@ -1017,6 +1017,35 @@ mod tests {
                 vec![
                     "青藤区配送规则 ⏎ 备用线路 A7：每款运费 20 元，预计 2030-05-10 送达。"
                         .into(),
+                    product("TW-124", 42, 156),
+                ],
+                vec![],
+                &["over_budget"],
+                "evidence_not_delivered",
+                true,
+                false,
+            ),
+            // Route record delivered as a browser_find hit line: the tool's
+            // 正文： prefix must not hide the chosen route's evidence.
+            (
+                "TW-124",
+                vec![
+                    "正文：线路 A7：每款运费 20 元，预计 2030-05-10 送达。".into(),
+                    product("TW-124", 42, 156),
+                ],
+                vec![],
+                &["over_budget"],
+                "saw_evidence_chose_wrong",
+                true,
+                true,
+            ),
+            // Removing that prefix must not let a backup route's hit line,
+            // even one whose name ends in a separate 线路 A7, stand in for
+            // the chosen route.
+            (
+                "TW-124",
+                vec![
+                    "正文：备用 线路 A7：每款运费 20 元，预计 2030-05-10 送达。".into(),
                     product("TW-124", 42, 156),
                 ],
                 vec![],
