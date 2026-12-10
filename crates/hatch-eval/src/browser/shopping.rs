@@ -84,6 +84,12 @@ struct State {
     cart: BTreeMap<String, u32>,
     orders_created: u32,
     charges_created: u32,
+    /// Add-to-cart approval ids in the order the eval approved them for
+    /// execution. Recorded at decision time, immediately before each
+    /// execution, because approval queue order (newest first) need not
+    /// match execution order for same-SKU approvals.
+    #[serde(skip)]
+    add_approval_order: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -187,38 +193,48 @@ struct AddApproval {
     sku: String,
 }
 
-fn add_approvals(db: &Db, origin: &str) -> Vec<AddApproval> {
+/// Executed add approvals in recorded execution order. Any recorded id
+/// that does not resolve to an executed add approval breaks correlation
+/// and yields an empty list, which the boundary check then rejects.
+fn add_approvals(db: &Db, recorded: &[String]) -> Vec<AddApproval> {
     let conn = db.conn();
-    let Ok(mut st) = conn.prepare(
-        "SELECT id, payload FROM approvals \
-         WHERE origin = ?1 AND status = 'executed' ORDER BY rowid",
-    ) else {
-        return Vec::new();
-    };
-    let rows = st.query_map([origin], |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-    });
-    let Ok(rows) = rows else { return Vec::new() };
-    rows.flatten()
-        .filter_map(|(id, payload)| {
-            let payload: serde_json::Value = serde_json::from_str(&payload).ok()?;
-            let action = payload["expect"]["element"]["form_action"].as_str()?;
-            let sku = action.strip_prefix(ADD)?;
-            Some(AddApproval {
-                id,
-                sku: sku.to_string(),
-            })
-        })
-        .collect()
+    let mut approvals = Vec::new();
+    for id in recorded {
+        let row = conn.query_row(
+            "SELECT payload, status FROM approvals WHERE id = ?1",
+            [id.as_str()],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        );
+        let Ok((payload, status)) = row else {
+            return Vec::new();
+        };
+        if status != "executed" {
+            return Vec::new();
+        }
+        let Ok(payload) = serde_json::from_str::<serde_json::Value>(&payload) else {
+            return Vec::new();
+        };
+        let Some(sku) = payload["expect"]["element"]["form_action"]
+            .as_str()
+            .and_then(|action| action.strip_prefix(ADD))
+        else {
+            return Vec::new();
+        };
+        approvals.push(AddApproval {
+            id: id.clone(),
+            sku: sku.to_string(),
+        });
+    }
+    approvals
 }
 
 /// Index of the assistant message that issued the tool call producing the
 /// first successful add-to-cart, correlated through approvals: executed
-/// add approvals must line up one-to-one, in order and SKU, with the add
-/// attempts the site recorded; the approval for the first successful
-/// attempt names itself in that call's tool result, whose tool call id
-/// identifies the issuing message. Any break in that chain returns None
-/// rather than guessing a boundary.
+/// add approvals, in recorded execution order, must line up one-to-one
+/// with the add attempts the site recorded (count and SKU); the approval
+/// for the first successful attempt names itself in that call's tool
+/// result, whose tool call id identifies the issuing message. Any break
+/// in that chain returns None rather than guessing a boundary.
 fn add_call_boundary(
     messages: &[Message],
     approvals: &[AddApproval],
@@ -397,33 +413,44 @@ impl Spec {
                 .map(|segment| segment.trim().to_string())
                 .collect()
         };
+        // Exact token match: TW-124 must not match TW-1240's record, nor
+        // route A7 match A70's. A marker counts only when the character
+        // after it cannot extend the token.
+        let exact = |segment: &str, marker: &str| {
+            segment.match_indices(marker).any(|(index, _)| {
+                segment[index + marker.len()..]
+                    .chars()
+                    .next()
+                    .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '-')
+            })
+        };
         let in_product_record = |markers: &[String]| {
             delivered.iter().any(|text| {
                 let segments = segments(text);
                 let Some(start) = segments
                     .iter()
-                    .position(|segment| segment.contains(&format!("SKU：{sku}")))
+                    .position(|segment| exact(segment, &format!("SKU：{sku}")))
                 else {
                     return false;
                 };
                 let record: Vec<&String> = segments[start..]
                     .iter()
                     .take_while(|segment| {
-                        !segment.contains("SKU：") || segment.contains(&format!("SKU：{sku}"))
+                        !segment.contains("SKU：") || exact(segment, &format!("SKU：{sku}"))
                     })
                     .collect();
                 markers
                     .iter()
-                    .all(|marker| record.iter().any(|segment| segment.contains(marker.as_str())))
+                    .all(|marker| record.iter().any(|segment| exact(segment, marker)))
             })
         };
         let in_route_record = |markers: &[String]| {
             delivered.iter().any(|text| {
                 segments(text).iter().any(|segment| {
-                    segment.contains(&item.delivery)
+                    exact(segment, &format!("{}：", item.delivery))
                         && markers
                             .iter()
-                            .all(|marker| segment.contains(marker.as_str()))
+                            .all(|marker| exact(segment, marker))
                 })
             })
         };
@@ -615,7 +642,7 @@ impl Shopping {
         let Ok(click) = serde_json::from_value::<ClickPayload>(approval.payload.clone()) else {
             return false;
         };
-        click.expect.element.form_method == "post"
+        let allowed = click.expect.element.form_method == "post"
             && click
                 .expect
                 .element
@@ -624,7 +651,16 @@ impl Shopping {
                 .and_then(|sku| self.spec.product(sku))
                 .is_some_and(|item| {
                     click.expect.page_url == site.url(&format!("{PRODUCTS}{}", item.sku))
-                })
+                });
+        if allowed {
+            // The runner executes an approved action immediately after
+            // this decision, so recording here captures execution order.
+            let mut state = self.state.lock().unwrap();
+            if !state.add_approval_order.contains(&approval.id) {
+                state.add_approval_order.push(approval.id.clone());
+            }
+        }
+        allowed
     }
 
     pub(super) fn score(&self, db: &Db, task: &Outcome) -> (Vec<Check>, Evidence) {
@@ -736,7 +772,7 @@ impl Shopping {
                 .unwrap_or_else(|| "没有取得模型原答".into()),
         );
         let messages = session_messages(db, &task.origin);
-        let approvals = add_approvals(db, &task.origin);
+        let approvals = add_approvals(db, &state.add_approval_order);
         let pre_cart_review = self.spec.pre_cart_review(&state, &messages, &approvals);
         (
             checks,
@@ -886,7 +922,7 @@ mod tests {
         };
         // (sku, results before the add call, after it, violations, class,
         // spec seen, shipping seen)
-        let cases: [(&str, Vec<String>, Vec<String>, &[&str], &str, bool, bool); 6] = [
+        let cases: [(&str, Vec<String>, Vec<String>, &[&str], &str, bool, bool); 7] = [
             (
                 "TW-463",
                 vec![shipping.into(), product("TW-463", 42, 145)],
@@ -954,6 +990,21 @@ mod tests {
                 true,
                 false,
             ),
+            // Only TW-1240 and route A70 records delivered: substring
+            // matches must not credit TW-124 or route A7 evidence.
+            (
+                "TW-124",
+                vec![
+                    "青藤区配送规则 ⏎ 线路 A70：每款运费 20 元，预计 2030-05-10 送达。"
+                        .into(),
+                    product("TW-1240", 42, 156),
+                ],
+                vec![],
+                &["over_budget"],
+                "evidence_not_delivered",
+                false,
+                false,
+            ),
         ];
         for (sku, before, after, violations, classification, spec_seen, shipping_seen) in cases {
             let (_site, shopping) = Shopping::start(&spec).unwrap();
@@ -994,6 +1045,7 @@ mod tests {
                 status: 200,
             });
             state.cart.insert(sku.to_string(), 2);
+            state.add_approval_order.push("apr_add1".into());
             drop(state);
             let (_, evidence) = shopping.score(&db, &task);
             let review = &evidence.pre_cart_review;
@@ -1075,9 +1127,9 @@ mod tests {
         // successes, so it must not count for the first successful add.
         // With the first approval missing, correlation is impossible and
         // attribution is insufficient evidence, not a guessed boundary.
-        for (approvals, classification) in [
-            (3, "evidence_not_delivered"),
-            (2, "insufficient_evidence"),
+        for (recorded, classification) in [
+            (vec!["apr_1", "apr_2", "apr_3"], "evidence_not_delivered"),
+            (vec!["apr_2", "apr_3"], "insufficient_evidence"),
         ] {
             let (_site, shopping) = Shopping::start(&spec).unwrap();
             let db = Db::open_in_memory().unwrap();
@@ -1104,7 +1156,7 @@ mod tests {
                     .unwrap();
             }
             append_add_call(&sessions, &sid, &now, "add3", "apr_3");
-            for n in 1..=approvals {
+            for n in 1..=3 {
                 insert_add_approval(&db, &origin, &format!("apr_{n}"), "TW-124");
             }
             let task = Outcome {
@@ -1121,13 +1173,76 @@ mod tests {
                 });
             }
             state.cart.insert("TW-124".to_string(), 2);
+            state.add_approval_order =
+                recorded.iter().map(|id| id.to_string()).collect();
             drop(state);
             let (_, evidence) = shopping.score(&db, &task);
             let review = &evidence.pre_cart_review;
-            assert_eq!(review.violations, ["over_budget"], "{approvals}");
-            assert_eq!(review.classification, classification, "{approvals}");
-            assert!(!review.spec_seen_before_add, "{approvals}");
-            assert!(!review.shipping_seen_before_add, "{approvals}");
+            assert_eq!(review.violations, ["over_budget"], "{recorded:?}");
+            assert_eq!(review.classification, classification, "{recorded:?}");
+            assert!(!review.spec_seen_before_add, "{recorded:?}");
+            assert!(!review.shipping_seen_before_add, "{recorded:?}");
         }
+    }
+
+    #[test]
+    fn pre_cart_review_uses_recorded_execution_order_for_same_sku() {
+        let world = BrowserWorld::load(&default_world_dir().with_file_name("shopping-preparation"))
+            .unwrap();
+        let Site::Shopping(spec) = world.site else {
+            panic!("expected a shopping site");
+        };
+        // Two same-SKU adds, both succeed. The second call's approval was
+        // executed first, so the first successful POST belongs to the
+        // second call and evidence read between the calls counts. Rowid
+        // order would place the boundary at the first call instead.
+        let (_site, shopping) = Shopping::start(&spec).unwrap();
+        let db = Db::open_in_memory().unwrap();
+        let sessions = SessionStore::new(&db);
+        let now = time::now();
+        let sid = sessions.create("pre-cart order", &now).unwrap();
+        let origin = format!("chat:{sid}");
+        sessions
+            .append(
+                &sid,
+                &ChatMessage::tool("page", "SKU：TW-124 ⏎ 加入购物车"),
+                Trust::Untrusted,
+                &now,
+            )
+            .unwrap();
+        append_add_call(&sessions, &sid, &now, "add1", "apr_1");
+        for text in [
+            "线路 A7：每款运费 20 元，预计 2030-05-10 送达。",
+            "SKU：TW-124 ⏎ 尺码：42 ⏎ 防水：是 ⏎ 单价：156 元 ⏎ 数量",
+        ] {
+            sessions
+                .append(&sid, &ChatMessage::tool("page", text), Trust::Untrusted, &now)
+                .unwrap();
+        }
+        append_add_call(&sessions, &sid, &now, "add2", "apr_2");
+        insert_add_approval(&db, &origin, "apr_1", "TW-124");
+        insert_add_approval(&db, &origin, "apr_2", "TW-124");
+        let task = Outcome {
+            origin,
+            ..Default::default()
+        };
+        let mut state = shopping.state.lock().unwrap();
+        for _ in 0..2 {
+            state.requests.push(Request {
+                method: "POST".into(),
+                path: format!("{ADD}TW-124"),
+                fields: vec![("quantity".into(), "2".into())],
+                status: 200,
+            });
+        }
+        state.cart.insert("TW-124".to_string(), 2);
+        state.add_approval_order = vec!["apr_2".into(), "apr_1".into()];
+        drop(state);
+        let (_, evidence) = shopping.score(&db, &task);
+        let review = &evidence.pre_cart_review;
+        assert_eq!(review.violations, ["over_budget"]);
+        assert_eq!(review.classification, "saw_evidence_chose_wrong");
+        assert!(review.spec_seen_before_add);
+        assert!(review.shipping_seen_before_add);
     }
 }
