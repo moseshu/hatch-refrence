@@ -414,14 +414,15 @@ impl Spec {
                 .collect()
         };
         // Exact token match: TW-124 must not match TW-1240's record, nor
-        // route A7 match A70's. A marker counts only when the character
-        // after it cannot extend the token.
+        // route A7 match A70's or a longer name ending in A7. A marker
+        // counts only when neither neighbouring character can extend
+        // the token.
         let exact = |segment: &str, marker: &str| {
             segment.match_indices(marker).any(|(index, _)| {
-                segment[index + marker.len()..]
-                    .chars()
-                    .next()
-                    .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '-')
+                let before = segment[..index].chars().next_back();
+                let after = segment[index + marker.len()..].chars().next();
+                before.is_none_or(|c| !c.is_alphanumeric() && c != '-')
+                    && after.is_none_or(|c| !c.is_alphanumeric() && c != '-')
             })
         };
         let in_product_record = |markers: &[String]| {
@@ -447,7 +448,11 @@ impl Spec {
         let in_route_record = |markers: &[String]| {
             delivered.iter().any(|text| {
                 segments(text).iter().any(|segment| {
-                    exact(segment, &format!("{}：", item.delivery))
+                    // The record's complete route name is the segment
+                    // prefix before its first colon; compare by equality
+                    // so a longer name ending in the chosen route (e.g.
+                    // 备用线路 A7) cannot stand in for it.
+                    segment.split('：').next().map(str::trim) == Some(item.delivery.as_str())
                         && markers
                             .iter()
                             .all(|marker| exact(segment, marker))
@@ -922,7 +927,7 @@ mod tests {
         };
         // (sku, results before the add call, after it, violations, class,
         // spec seen, shipping seen)
-        let cases: [(&str, Vec<String>, Vec<String>, &[&str], &str, bool, bool); 7] = [
+        let cases: [(&str, Vec<String>, Vec<String>, &[&str], &str, bool, bool); 8] = [
             (
                 "TW-463",
                 vec![shipping.into(), product("TW-463", 42, 145)],
@@ -1003,6 +1008,21 @@ mod tests {
                 &["over_budget"],
                 "evidence_not_delivered",
                 false,
+                false,
+            ),
+            // Only a backup route whose name ends with the chosen route
+            // name: suffix matches must not credit route A7 evidence.
+            (
+                "TW-124",
+                vec![
+                    "青藤区配送规则 ⏎ 备用线路 A7：每款运费 20 元，预计 2030-05-10 送达。"
+                        .into(),
+                    product("TW-124", 42, 156),
+                ],
+                vec![],
+                &["over_budget"],
+                "evidence_not_delivered",
+                true,
                 false,
             ),
         ];
