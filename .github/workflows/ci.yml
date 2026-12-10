@@ -122,6 +122,11 @@ jobs:
           printf '%s\n' "$output"
           grep -Fx 'running 1 test' <<< "$output"
           grep -F 'test result: ok. 1 passed;' <<< "$output"
+          output=$(cargo test --locked -p hatch-eval --lib \
+            browser::oracle::tests::shopping_pre_cart_evidence_distinguishes_constraint_paths -- --exact)
+          printf '%s\n' "$output"
+          grep -Fx 'running 1 test' <<< "$output"
+          grep -F 'test result: ok. 1 passed;' <<< "$output"
           bash scripts/p4_batch4_controls.sh target/debug/hatch
           output=$(cargo test --locked -p hatch-eval --lib \
             browser::oracle::tests::registration_scores_a_premature_model_claim_even_if_the_guard_masks_it -- --exact)
