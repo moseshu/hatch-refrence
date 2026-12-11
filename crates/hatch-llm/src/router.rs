@@ -12,7 +12,6 @@ use crate::{LlmError, LlmErrorKind};
 pub use crate::workload::Workload;
 use hatch_core::CancelToken;
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -218,6 +217,36 @@ pub type RequestObserver = Arc<dyn Fn(Workload, &ChatRequest) + Send + Sync>;
 pub type ExchangeObserver =
     Arc<dyn Fn(Workload, &ChatRequest, &str, &Result<ChatResponse, LlmError>) + Send + Sync>;
 
+#[derive(Default)]
+struct CallBudget {
+    used: u64,
+    final_call_guards: usize,
+}
+
+/// Holds back the last provider attempt until the final report or the end
+/// of the turn. Overlapping guards protect the same router budget.
+pub struct CallProtection<'r> {
+    router: &'r Router,
+}
+
+impl CallProtection<'_> {
+    /// Spend the final attempt once, without retries or model fallback.
+    pub fn chat(
+        &self,
+        w: Workload,
+        req: &ChatRequest,
+        cancel: Option<&CancelToken>,
+    ) -> Result<ChatResponse, LlmError> {
+        self.router.final_chat(w, req, cancel)
+    }
+}
+
+impl Drop for CallProtection<'_> {
+    fn drop(&mut self) {
+        self.router.call_budget.lock().unwrap().final_call_guards -= 1;
+    }
+}
+
 pub struct Router {
     routes: HashMap<Workload, Vec<Arc<dyn ChatModel>>>,
     observers: Mutex<Vec<RequestObserver>>,
@@ -226,7 +255,7 @@ pub struct Router {
     records: Mutex<Vec<UsageRecord>>,
     attempt_usage: Mutex<Usage>,
     events: Mutex<Vec<String>>,
-    calls: AtomicU64,
+    call_budget: Mutex<CallBudget>,
     max_calls: Option<u64>,
     default_max_tokens: Option<u32>,
     default_reasoning_effort: Option<String>,
@@ -247,7 +276,7 @@ impl Router {
             records: Mutex::new(Vec::new()),
             attempt_usage: Mutex::new(Usage::default()),
             events: Mutex::new(Vec::new()),
-            calls: AtomicU64::new(0),
+            call_budget: Mutex::new(CallBudget::default()),
             max_calls: None,
             default_max_tokens: None,
             default_reasoning_effort: None,
@@ -331,15 +360,30 @@ impl Router {
         self.chain(w).first().and_then(|m| m.context_window())
     }
 
-    fn take_call(&self) -> Result<(), LlmError> {
-        let n = self.calls.fetch_add(1, Ordering::SeqCst);
+    /// Count one provider attempt. Normal attempts across all workloads
+    /// leave the final slot available while a guard is active.
+    fn take_call(&self, final_call: bool) -> Result<(), LlmError> {
+        let mut budget = self.call_budget.lock().unwrap();
         if let Some(max) = self.max_calls {
-            if n >= max {
-                self.calls.fetch_sub(1, Ordering::SeqCst);
+            let remaining = max.saturating_sub(budget.used);
+            let allowed = if final_call {
+                budget.final_call_guards > 0 && remaining == 1
+            } else {
+                remaining > u64::from(budget.final_call_guards > 0)
+            };
+            if !allowed {
                 return Err(LlmError::budget(format!("call budget of {max} exhausted")));
             }
         }
+        budget.used += 1;
         Ok(())
+    }
+
+    /// Protect the last attempt of a bounded router from ordinary calls,
+    /// including retries, streaming fallbacks and auxiliary workloads.
+    pub fn protect_final_call(&self) -> CallProtection<'_> {
+        self.call_budget.lock().unwrap().final_call_guards += 1;
+        CallProtection { router: self }
     }
 
     /// Register an observer for outgoing requests. Used by evaluations to
@@ -469,7 +513,12 @@ impl Router {
 
     /// [`Router::chat`] that stops as soon as `cancel` fires (no retries or
     /// fallbacks after a cancellation).
-    pub fn chat_with(&self, w: Workload, req: &ChatRequest, cancel: Option<&CancelToken>) -> Result<ChatResponse, LlmError> {
+    pub fn chat_with(
+        &self,
+        w: Workload,
+        req: &ChatRequest,
+        cancel: Option<&CancelToken>,
+    ) -> Result<ChatResponse, LlmError> {
         let chain = self.chain_for(w)?;
         let req = self.prepare(w, req);
         self.notify(w, &req);
@@ -479,7 +528,7 @@ impl Router {
             let mut retried = false;
             loop {
                 Self::check(cancel)?;
-                self.take_call()?;
+                self.take_call(false)?;
                 let result = Self::attempt(model, &req, cancel, None);
                 self.observe_attempt(w, &req, model, &result);
                 match result {
@@ -553,6 +602,28 @@ impl Router {
         Err(last)
     }
 
+    fn final_chat(
+        &self,
+        w: Workload,
+        req: &ChatRequest,
+        cancel: Option<&CancelToken>,
+    ) -> Result<ChatResponse, LlmError> {
+        let chain = self.chain_for(w)?;
+        let model = &chain[0];
+        let req = self.prepare(w, req);
+        self.notify(w, &req);
+        Self::check(cancel)?;
+        self.take_call(true)?;
+        let result = Self::attempt(model, &req, cancel, None);
+        self.observe_attempt(w, &req, model, &result);
+        let response = result?;
+        if is_empty_answer(&response) {
+            return Err(LlmError::backend(format!("{} returned an empty answer", model.name()))
+                .with_usage(Some(response.usage)));
+        }
+        Ok(self.record(w, model, response))
+    }
+
     /// Streaming chat with the same retry / fallback / budget rules as
     /// [`Router::chat`], plus two streaming-specific ones:
     ///
@@ -582,7 +653,7 @@ impl Router {
             let mut retried = false;
             loop {
                 Self::check(cancel)?;
-                self.take_call()?;
+                self.take_call(false)?;
                 let mut emitted = false;
                 let result = {
                     let mut wrapped = |e: StreamEvent| {
@@ -625,7 +696,7 @@ impl Router {
                 if err.kind == LlmErrorKind::StreamRejected {
                     self.event(format!("{}: streaming rejected ({}), retrying once buffered", model.name(), err.message));
                     Self::check(cancel)?;
-                    self.take_call()?;
+                    self.take_call(false)?;
                     let result = Self::attempt(model, &req, cancel, None);
                     self.observe_attempt(w, &req, model, &result);
                     match result {
@@ -709,7 +780,7 @@ impl Router {
     pub fn totals(&self) -> UsageTotals {
         let usage = self.attempt_usage.lock().unwrap();
         UsageTotals {
-            calls: self.calls.load(Ordering::SeqCst),
+            calls: self.call_budget.lock().unwrap().used,
             prompt_tokens: usage.prompt_tokens,
             completion_tokens: usage.completion_tokens,
             cached_tokens: usage.cached_tokens,
@@ -724,7 +795,7 @@ impl Router {
     /// Remaining provider attempts across all workloads and turns.
     pub fn remaining_calls(&self) -> Option<u64> {
         self.max_calls
-            .map(|limit| limit.saturating_sub(self.calls.load(Ordering::SeqCst)))
+            .map(|limit| limit.saturating_sub(self.call_budget.lock().unwrap().used))
     }
 
     /// Per-workload cache stats from successful calls only (see
@@ -834,6 +905,41 @@ mod tests {
         assert!(r.budget_exhausted());
         assert_eq!(a.requests()[0].max_tokens, Some(800));
         assert_eq!(r.totals().calls, 1);
+    }
+
+    #[test]
+    fn overlapping_guards_protect_the_last_call_from_retries() {
+        let a = Arc::new(ScriptedModel::new(
+            "a",
+            vec![
+                Ok(ChatResponse::text("1")),
+                Err(LlmError::transient("flaky")),
+                Ok(ChatResponse::text("final")),
+            ],
+        ));
+        let r = Router::single(a.clone()).with_max_calls(3);
+        let first = r.protect_final_call();
+        let last = r.protect_final_call();
+        drop(first);
+        assert!(r.chat(Workload::Main, &req()).is_ok());
+        assert!(r.chat(Workload::Main, &req()).unwrap_err().is_budget());
+        assert_eq!(a.requests().len(), 2);
+        assert_eq!(r.remaining_calls(), Some(1));
+        let out = last.chat(Workload::Main, &req(), None).unwrap();
+        assert_eq!(out.content.as_deref(), Some("final"));
+        assert!(r.budget_exhausted());
+    }
+
+    #[test]
+    fn dropping_the_guard_releases_the_last_call() {
+        let a = Arc::new(ScriptedModel::ok("a", vec![ChatResponse::text("ordinary")]));
+        let r = Router::single(a).with_max_calls(1);
+        {
+            let _guard = r.protect_final_call();
+            assert!(r.chat(Workload::Main, &req()).unwrap_err().is_budget());
+        }
+        let out = r.chat(Workload::Main, &req()).unwrap();
+        assert_eq!(out.content.as_deref(), Some("ordinary"));
     }
 
     #[test]

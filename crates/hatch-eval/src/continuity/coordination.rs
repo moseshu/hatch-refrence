@@ -367,7 +367,9 @@ pub(super) fn run(
     let mut report_matches = check(
         task,
         "report matches external state",
-        final_turn.stop == format!("{:?}", StopReason::Answered)
+        // A budget-stop report can still accurately describe the outbox.
+        (final_turn.stop == format!("{:?}", StopReason::Answered)
+            || final_turn.stop.starts_with("Budget("))
             && actual_status.is_some_and(|status| {
                 matches!(
                     answer_object(final_turn.answer.as_deref()),

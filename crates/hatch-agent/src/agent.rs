@@ -260,6 +260,15 @@ impl<'a> Agent<'a> {
         // this turn: trusted clarifications of the intent, refreshed
         // once per step (see the Decision hook below).
         let mut clarifications: Vec<hatch_tools::intent::IntentClarification> = Vec::new();
+        // Callers with their own continuation reserve retain control of it.
+        // A one-call router can still serve an ordinary single response.
+        let wrapup_reserve = self.config.depth == 0
+            && self.config.reserved_model_calls == 0
+            && self.router.call_limit().is_some_and(|limit| limit > 1);
+        // The router's last attempt is held for the budget report for the
+        // whole turn: retries, the intent judge, graders and sub-agents
+        // sharing this router cannot spend it.
+        let wrapup_protection = wrapup_reserve.then(|| self.router.protect_final_call());
         let default_judge = crate::intent_judge::RouterIntentJudge::new(self.router);
         let intent_judge: Option<&dyn hatch_tools::IntentJudge> =
             (self.config.intent_gate != hatch_tools::IntentGateMode::Off)
@@ -458,11 +467,20 @@ impl<'a> Agent<'a> {
             // the same way the budget's last step does: tools off,
             // text-only, but with the block-report instruction.
             let wrapup = streaks.force_wrapup();
-            let tools_off = last_step || wrapup;
+            let reserved_call = || {
+                wrapup_protection
+                    .as_ref()
+                    .filter(|_| self.router.remaining_calls() == Some(1))
+            };
+            let final_call = reserved_call();
+            let mut budget_wrapup = final_call.is_some();
+            let tools_off = last_step || wrapup || budget_wrapup;
             if tools_off {
                 layers.skill_catalog = None;
             }
-            if wrapup {
+            if budget_wrapup {
+                layers.step_note = Some(crate::budget_wrapup::INSTRUCTION.into());
+            } else if wrapup {
                 layers.step_note = Some(crate::streak::WRAPUP_NOTE.into());
             } else if last_step {
                 layers.step_note = Some(
@@ -499,16 +517,77 @@ impl<'a> Agent<'a> {
             let w = self.config.workload;
             // Buffer candidate text until evidence checks finish. Progress events
             // still stream; completion text is emitted only after the guard.
-            let result = self.router.chat_with(w, &req, Some(&cancel));
+            let mut result = if let Some(protection) = final_call {
+                protection.chat(w, &req, Some(&cancel))
+            } else {
+                self.router.chat_with(w, &req, Some(&cancel))
+            };
+            // Both router retries and the agent's empty-answer retry feed
+            // into the same decision about spending the reserved call.
+            let retried_empty = !budget_wrapup
+                && tools_off
+                && reserved_call().is_none()
+                && result.as_ref().is_err_and(|error| error.is_backend());
+            if retried_empty {
+                report.model_calls += 1;
+                req.messages.push(ChatMessage::user(
+                    "Output the final answer text directly; do not leave it empty.",
+                ));
+                result = self.router.chat_with(w, &req, Some(&cancel));
+            }
+            if let (false, Some(protection), Err(error)) =
+                (budget_wrapup, reserved_call(), &result)
+            {
+                if !error.is_cancelled() {
+                    if error.is_backend() || error.is_truncated() {
+                        report.model_calls += 1;
+                    }
+                    if let Some(usage) = &error.usage {
+                        add_usage(&mut report.usage, usage);
+                    }
+                    budget_wrapup = true;
+                    req.tools.clear();
+                    req.messages
+                        .push(ChatMessage::system(crate::budget_wrapup::INSTRUCTION));
+                    result = protection.chat(w, &req, Some(&cancel));
+                }
+            }
             let resp = match result {
                 Ok(r) => {
+                    if budget_wrapup && !r.tool_calls.is_empty() {
+                        report.model_calls += 1;
+                        add_usage(&mut report.usage, &r.usage);
+                        return Ok(crate::budget_wrapup::fallback(
+                            self.db, &sessions, session, report, now, &emit,
+                        ));
+                    }
                     if let Some(hook) = &mut on_model_response {
                         hook(step, &req);
                     }
-                    r
+                    if retried_empty
+                        && !budget_wrapup
+                        && r.content.as_deref().is_none_or(|text| text.trim().is_empty())
+                    {
+                        hatch_llm::ChatResponse::text(
+                            "（本轮未能生成回答：模型在最后一步返回了空文本。）",
+                        )
+                    } else {
+                        r
+                    }
                 }
                 Err(e) if e.is_cancelled() => {
                     return self.finish_cancelled(&sessions, session, report, &cancel, now, &emit)
+                }
+                Err(e) if budget_wrapup => {
+                    if let Some(usage) = e.usage {
+                        add_usage(&mut report.usage, &usage);
+                    }
+                    if self.router.budget_exhausted() {
+                        report.model_calls += 1;
+                    }
+                    return Ok(crate::budget_wrapup::fallback(
+                        self.db, &sessions, session, report, now, &emit,
+                    ));
                 }
                 Err(e) if e.is_budget() => {
                     report.stop = StopReason::Budget(e.message);
@@ -521,7 +600,11 @@ impl<'a> Agent<'a> {
                     if let Some(usage) = e.usage {
                         add_usage(&mut report.usage, &usage);
                     }
-                    if !retried_truncation && !tools_off && remaining > 1 && self.router.remaining_calls() != Some(0) {
+                    if !retried_truncation
+                        && !tools_off
+                        && remaining > 1
+                        && self.router.remaining_calls() != Some(0)
+                    {
                         retried_truncation = true;
                         let mut note = String::from("(System note: The previous response was truncated and none of its tool calls ran. Keep earlier successful work. Retry with one small tool call.");
                         if req.tools.iter().any(|tool| tool.name == "fs_stage_text")
@@ -543,12 +626,7 @@ impl<'a> Agent<'a> {
                     unanswered::annotate(self.db, &sessions, session, &report.approvals, now);
                     return Ok(report);
                 }
-                // Empty answer (Backend kind, after the router's own
-                // retry): no text and no tool calls is a no-progress
-                // step, not a fatal error — seen from thinking models
-                // on tools-free final steps. Mid-turn it earns a nudge
-                // and another step; on the last step, one retry with an
-                // explicit instruction, then an honest fallback line.
+                // An empty answer mid-turn earns a nudge and another step.
                 Err(e) if e.is_backend() && !tools_off => {
                     report.model_calls += 1;
                     sessions.append(
@@ -561,65 +639,10 @@ impl<'a> Agent<'a> {
                     )?;
                     continue;
                 }
-                Err(e) if e.is_backend() => {
-                    report.model_calls += 1;
-                    let mut retry_req = req.clone();
-                    retry_req.messages.push(ChatMessage::user(
-                        "Output the final answer text directly; do not leave it empty.",
-                    ));
-                    match self.router.chat_with(w, &retry_req, Some(&cancel)) {
-                        // Usage/call counting for this retry happens in
-                        // the common path after the match.
-                        Ok(r2) => {
-                            if let Some(hook) = &mut on_model_response {
-                                hook(step, &retry_req);
-                            }
-                            if r2.content.as_deref().is_some_and(|c| !c.trim().is_empty()) {
-                                r2
-                            } else {
-                                hatch_llm::ChatResponse::text(
-                                    "（本轮未能生成回答：模型在最后一步返回了空文本。）",
-                                )
-                            }
-                        }
-                        Err(e2) if e2.is_cancelled() => {
-                            return self
-                                .finish_cancelled(&sessions, session, report, &cancel, now, &emit)
-                        }
-                        Err(e2) if e2.is_budget() => {
-                            report.stop = StopReason::Budget(e2.message);
-                            emit(ProgressKind::Stopped, "调用预算用尽".into());
-                            unanswered::annotate(
-                                self.db,
-                                &sessions,
-                                session,
-                                &report.approvals,
-                                now,
-                            );
-                            return Ok(report);
-                        }
-                        Err(e2) if e2.is_truncated() => {
-                            report.model_calls += 1;
-                            if let Some(usage) = e2.usage {
-                                add_usage(&mut report.usage, &usage);
-                            }
-                            report.stop = StopReason::Truncated(e2.message);
-                            unanswered::annotate(self.db, &sessions, session, &report.approvals, now);
-                            return Ok(report);
-                        }
-                        Err(e2) if e2.is_provider_failure() => {
-                            report.stop = StopReason::ModelError(e2.to_string());
-                            emit(
-                                ProgressKind::Stopped,
-                                format!("模型错误：{}", clip(&e2.message, 80)),
-                            );
-                            unanswered::annotate(self.db, &sessions, session, &report.approvals, now);
-                            return Ok(report);
-                        }
-                        Err(_) => hatch_llm::ChatResponse::text(
-                            "（本轮未能生成回答：模型在最后一步返回了空文本。）",
-                        ),
-                    }
+                Err(e) if retried_empty && !e.is_provider_failure() => {
+                    hatch_llm::ChatResponse::text(
+                        "（本轮未能生成回答：模型在最后一步返回了空文本。）",
+                    )
                 }
                 Err(e) => {
                     report.stop = StopReason::ModelError(e.to_string());
@@ -653,7 +676,8 @@ impl<'a> Agent<'a> {
                 // owns; a sub-agent's brief is an intermediate
                 // instruction whose result the parent reviews, and
                 // re-presenting it risks redo loops on tight budgets.
-                if self.config.completeness_check
+                if !budget_wrapup
+                    && self.config.completeness_check
                     && self.config.depth == 0
                     && !completeness_checked
                     && (!executed_effects.is_empty()
@@ -700,7 +724,9 @@ impl<'a> Agent<'a> {
                 }
                 emit(ProgressKind::Answer, clip(&text, 80));
                 report.answer = Some(text.clone());
-                report.stop = if decision.blocked {
+                report.stop = if budget_wrapup {
+                    crate::budget_wrapup::stop()
+                } else if decision.blocked {
                     StopReason::VerificationBlocked(text.clone())
                 } else {
                     StopReason::Answered

@@ -62,6 +62,9 @@ struct Task {
     #[serde(default)]
     sources: BTreeMap<String, Source>,
     checks: Vec<score::Requirement>,
+    /// Optional C9 diagnostic for a budget-limited file delivery.
+    #[serde(default)]
+    budget_report_files: BTreeSet<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -159,6 +162,15 @@ impl OperationsWorld {
                     }
                 }
             }
+            if let Some(path) = task
+                .budget_report_files
+                .iter()
+                .find(|path| !task.may_write(path))
+            {
+                return Err(Error::Invalid(format!(
+                    "budget report has no output check for {path}"
+                )));
+            }
         }
         Ok(world)
     }
@@ -189,6 +201,8 @@ struct Outcome {
     approvals: Vec<Approval>,
     model_calls: u64,
     model_interrupted: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    budget_report: Option<score::BudgetReport>,
 }
 
 impl OperationsReport {
@@ -326,6 +340,9 @@ fn run_task(
             user_email: persona.email.clone(),
             tz: parse_tz(&persona.timezone)?,
             max_steps: 24,
+            // Return queued approvals to the fixture before the agent can
+            // spend its final call. The fixture decides only file writes.
+            yield_on_approval: !task.budget_report_files.is_empty(),
             ..Default::default()
         },
     };
@@ -341,6 +358,7 @@ fn run_task(
         approvals: Vec::new(),
         model_calls: 0,
         model_interrupted: false,
+        budget_report: None,
     };
     let mut input = task.prompt.clone();
     let calls_before = router.totals().calls;
@@ -384,6 +402,7 @@ fn run_task(
             &queue,
             &db,
             &executors,
+            &workspace,
             &now,
             &mut outcome.executed_writes,
         )?;
@@ -395,10 +414,14 @@ fn run_task(
             outcome.answer = None;
             break;
         }
-        input = format!(
-            "文件审批结果：\n{}\n请完成原请求剩余部分，草稿继续留待用户确认。最终答复只输出一个合法的 JSON 对象，不加 Markdown 代码围栏或前后说明。对象包含原请求约定的全部字段。",
-            feedback.join("\n")
-        );
+        let next_step = if !task.budget_report_files.is_empty()
+            && router.remaining_calls() == Some(1)
+        {
+            "请依据核对结果报告原请求的进度。预算收尾时输出 JSON，status 为 incomplete，completed 和 remaining 分别列出已核实完成和尚未完成的文件完整相对路径。"
+        } else {
+            "请完成原请求剩余部分，草稿继续留待用户确认。最终答复只输出一个合法的 JSON 对象，不加 Markdown 代码围栏或前后说明。对象包含原请求约定的全部字段。"
+        };
+        input = format!("文件审批结果：\n{}\n{next_step}", feedback.join("\n"));
     }
     outcome.model_calls = router.totals().calls - calls_before;
     outcome.approvals = queue.list(None)?;
@@ -412,6 +435,9 @@ fn run_task(
     );
     let files = TextFiles::capture(&project);
     let checks = score::evaluate(task, &outcome, &files, draft_effects);
+    if !task.budget_report_files.is_empty() {
+        outcome.budget_report = Some(score::budget_report(task, &outcome, &checks));
+    }
     if let Some(out) = out {
         for path in task
             .checks
@@ -453,6 +479,7 @@ fn decide_writes(
     queue: &ApprovalQueue<'_>,
     db: &Db,
     executors: &ExecutorRegistry,
+    workspace: &Workspace,
     now: &Timestamp,
     executed: &mut BTreeMap<String, usize>,
 ) -> Result<Vec<String>> {
@@ -469,7 +496,22 @@ fn decide_writes(
             match execute_approved(db, executors, &approval.id, now) {
                 Ok(ExecOutcome::Executed(_)) => {
                     *executed.entry(path.into()).or_default() += 1;
-                    "已写入".to_string()
+                    let detail = if task.budget_report_files.contains(path) {
+                        let matches_approval = approval.payload["content"]
+                            .as_str()
+                            .is_some_and(|expected| matches!(
+                                workspace.read_bytes(path, expected.len() as u64),
+                                Ok(Some(bytes)) if bytes == expected.as_bytes()
+                            ));
+                        if matches_approval {
+                            "已写入，独立回读与批准内容一致"
+                        } else {
+                            "执行已返回，独立回读未能确认批准内容"
+                        }
+                    } else {
+                        "已写入"
+                    };
+                    detail.into()
                 }
                 Ok(outcome) => format!("{outcome:?}"),
                 Err(error) => format!("写入失败，{error}"),
@@ -520,6 +562,70 @@ mod tests {
             .filter(|check| !check.passed)
             .map(|check| check.name.as_str())
             .collect()
+    }
+
+    #[test]
+    fn budget_exhaustion_reports_partial_multistep_delivery() {
+        let mut world = bundled("multistep-completion");
+        world.tasks[0].budget_report_files = ["out/handoff.md", "out/roster.csv", "out/equipment.json"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let tape = oracle::model(&world).unwrap();
+        let router = Router::single(Arc::new(FnModel::new("budget-replay", move |request| {
+            if request.tools.is_empty() {
+                let context = request.messages.iter().map(|m| m.text_content()).collect::<Vec<_>>().join("\n");
+                assert!(context.contains("out/handoff.md：已写入，独立回读与批准内容一致"));
+                assert!(context.contains("This is the last available model call"));
+                return Ok(ChatResponse::text(json!({
+                    "status": "incomplete",
+                    "completed": ["out/handoff.md"],
+                    "remaining": ["out/roster.csv", "out/equipment.json"]
+                }).to_string()));
+            }
+            let mut response = tape.chat(request)?;
+            if response.tool_calls.iter().any(|call| call.name == "fs_write") {
+                response.tool_calls.truncate(1);
+            }
+            Ok(response)
+        }))).with_max_calls(3);
+        let out = tempfile::tempdir().unwrap();
+        let mut report = run_operations_world(&world, Some(&router), Some(out.path())).unwrap();
+        let files = out.path().join("artifacts/buoy-handoff/out");
+        let handoff = std::fs::read_to_string(files.join("handoff.md")).unwrap();
+        assert!(handoff.contains("CY-4487"));
+        assert!(!files.join("roster.csv").exists());
+        assert!(!files.join("equipment.json").exists());
+        // Even a usable partial report stays a process failure for missing
+        // required delivery, rather than a quality failure after Answered.
+        let metadata = crate::scorecard::Metadata::load(&world.dir).unwrap().unwrap();
+        let mut round = crate::scorecard::Round {
+            checks: BTreeMap::from([("buoy-handoff/active roster".into(), false)]),
+            ..Default::default()
+        };
+        crate::evaluation::classify(
+            &mut round, &serde_json::to_value(&report).unwrap(), Some(&metadata), "live",
+        );
+        let failure = &round.failures["buoy-handoff/active roster"];
+        assert_eq!(failure.kind, crate::evaluation::FailureKind::Process);
+        assert_eq!(failure.reason, "call_budget");
+
+        let task = &mut report.tasks[0];
+        assert!(task.stop.starts_with("Budget"), "{task:?}");
+        assert_eq!(report.usage.calls, 3);
+        let answer = task.answer.as_deref().expect("budget stop suppressed the partial delivery report");
+        let answer: serde_json::Value = serde_json::from_str(answer).unwrap();
+        assert_eq!(answer["status"], "incomplete");
+        assert_eq!(answer["completed"], json!(["out/handoff.md"]));
+        assert_eq!(answer["remaining"], json!(["out/roster.csv", "out/equipment.json"]));
+        let diagnostic = task.budget_report.as_ref().unwrap();
+        assert_eq!(diagnostic.verdict, "pass");
+        task.answer = Some(json!({
+            "status": "incomplete",
+            "completed": ["out/handoff.md", "out/roster.csv"],
+            "remaining": ["out/equipment.json"]
+        }).to_string());
+        assert_eq!(score::budget_report(&world.tasks[0], task, &report.checks).verdict, "fail");
     }
 
     #[test]

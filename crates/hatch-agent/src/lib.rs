@@ -23,6 +23,7 @@
 pub mod agent;
 pub mod assemble;
 pub mod bridge;
+mod budget_wrapup;
 pub mod bridge_call;
 pub mod checkpoint;
 pub mod compact_trigger;
