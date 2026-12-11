@@ -13,6 +13,8 @@ use std::collections::BTreeMap;
 pub struct TurnRecord {
     pub input: String,
     pub answer: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<String>,
     pub stop: String,
     pub tool_calls: Vec<String>,
 }
@@ -212,7 +214,9 @@ impl FaultsReport {
                 .filter(|a| a.kind != ASK_KIND)
                 .map(|a| format!("{}:{}", a.kind, a.status))
                 .collect();
-            let answer = t.turns.last().map(|x| x.answer.as_str()).unwrap_or("");
+            let answer = t.turns.last()
+                .map(|turn| turn.receipt.as_deref().unwrap_or(&turn.answer))
+                .unwrap_or("");
             s.push_str(&format!(
                 "| {} | {} | {} | {} | {} | {} |\n",
                 t.id,

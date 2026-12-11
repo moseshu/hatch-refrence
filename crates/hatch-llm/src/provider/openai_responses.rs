@@ -225,7 +225,7 @@ pub(crate) fn parse_usage(u: Option<&Value>) -> Option<Usage> {
 /// retries once without it instead of failing a call that would succeed.
 fn temperature_rejected(err: &LlmError) -> bool {
     let m = err.message.to_ascii_lowercase();
-    m.contains("http 400") && m.contains("temperature")
+    !err.is_context_overflow() && m.contains("http 400") && m.contains("temperature")
 }
 
 impl ChatModel for OpenAiResponses {

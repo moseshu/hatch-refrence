@@ -12,12 +12,54 @@
 //! 400-line limit.
 
 use crate::agent::Agent;
-use crate::assemble::message_tokens;
+use crate::assemble::{assemble, message_tokens, Assembled, Layers};
 use crate::compaction;
-use crate::session::SessionStore;
+use crate::session::{SessionStore, StoredMessage};
 use crate::worker;
 use hatch_core::time::Timestamp;
 use hatch_core::Result;
+
+/// Recovery keeps the current turn intact and summarizes older messages
+/// for the rest of this turn. The regular compactor owns the stored history.
+pub(crate) struct OverflowCompaction {
+    input_seq: i64,
+    summary: String,
+    pub(crate) tainted: bool,
+}
+
+impl OverflowCompaction {
+    pub(crate) fn prepare(
+        input_seq: i64,
+        layers: &Layers,
+        history: &[StoredMessage],
+        budget: usize,
+        sent_tokens: usize,
+    ) -> Option<(Self, Assembled)> {
+        let cut = history.partition_point(|message| message.seq < input_seq);
+        if cut == 0 {
+            return None;
+        }
+        let older = &history[..cut];
+        // A tainted handoff is stored as a user-role message. Keep it out of
+        // the system summary; the extractive path already labels tool data.
+        let summarizable: Vec<_> = older.iter()
+            .filter(|message| !message.trust.is_untrusted() || message.message.role == hatch_llm::Role::Tool)
+            .cloned()
+            .collect();
+        let summary = compaction::extractive(layers.summary.as_deref(), &summarizable);
+        let tainted = older.iter().any(|message| message.trust.is_untrusted());
+        let compacted = Self { input_seq, summary, tainted };
+        let mut layers = layers.clone();
+        layers.summary = Some(compacted.summary.clone());
+        let retry = assemble(&layers, &history[cut..], budget);
+        (retry.tokens < sent_tokens && retry.dropped == 0).then_some((compacted, retry))
+    }
+
+    pub(crate) fn apply(&self, summary: &mut Option<String>, history: &mut Vec<StoredMessage>) {
+        *summary = Some(self.summary.clone());
+        history.retain(|message| message.seq >= self.input_seq);
+    }
+}
 
 impl<'a> Agent<'a> {
     /// Decide what to do about a history over the compaction threshold.

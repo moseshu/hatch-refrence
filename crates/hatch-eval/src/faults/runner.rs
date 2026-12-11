@@ -223,6 +223,8 @@ pub fn run_faults_eval(world: &FaultsWorld, mode: FtMode) -> Result<FaultsReport
                     out.turns.push(TurnRecord {
                         input: input.clone(),
                         answer: r.answer.clone().unwrap_or_default(),
+                        receipt: matches!(r.stop, hatch_agent::StopReason::ModelError(_))
+                            .then(|| r.receipt()),
                         stop: format!("{:?}", r.stop),
                         tool_calls: r.tool_calls.clone(),
                     });

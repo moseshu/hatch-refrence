@@ -285,19 +285,23 @@ impl<'a> Agent<'a> {
             }
         };
         let sessions = SessionStore::new(self.db);
-        let has_input = continuation.is_some()
-            && sessions.active(session)?.1.iter().rev().any(|row| {
+        let mut input_seq = None;
+        if continuation.is_some() {
+            input_seq = sessions.active(session)?.1.iter().rev().find(|row| {
                 row.trust == Trust::User
                     && row.message.role == hatch_llm::Role::User
                     && row.message.text_content() == input
-            });
-        if !has_input {
+            }).map(|row| row.seq);
+        }
+        let input_seq = if let Some(seq) = input_seq {
+            seq
+        } else {
             let mut user_msg = ChatMessage::user(input);
             for (data, media_type) in &images {
                 user_msg = user_msg.with_image(data.clone(), media_type.clone());
             }
-            sessions.append_turn_input(session, &turn_id, &user_msg, now)?;
-        }
+            sessions.append_turn_input(session, &turn_id, &user_msg, now)?
+        };
         let mut report = TurnReport::default();
         if cancel.is_cancelled() {
             return self.finish_cancelled(&sessions, session, report, &cancel, now, &emit);
@@ -391,6 +395,7 @@ impl<'a> Agent<'a> {
         let mut skill_allowlist = self.config.skill_tools.clone();
         let mut unverified_direct_effects = Vec::new();
         let mut retried_truncation = false;
+        let mut overflow_compaction: Option<crate::compact_trigger::OverflowCompaction> = None;
         // Exact-duplicate circuit breaker: (tool, canonical args) ->
         // (first step, first result was an error). A repeat of a call
         // that already succeeded is intercepted, not re-dispatched.
@@ -444,7 +449,10 @@ impl<'a> Agent<'a> {
                 }
             }
             emit(ProgressKind::Step, format!("第 {} 步", step + 1));
-            let (summary, history) = sessions.active(session)?;
+            let (mut summary, mut history) = sessions.active(session)?;
+            if let Some(compacted) = &overflow_compaction {
+                compacted.apply(&mut summary, &mut history);
+            }
             let mut layers = self.layers(
                 input,
                 summary,
@@ -506,11 +514,11 @@ impl<'a> Agent<'a> {
             let approval_evidence = || {
                 unanswered::approval_evidence(self.db, &origin, session, &turn_id)
             };
-            let reporting_context = |layers: &Layers| -> Result<_> {
+            let reporting_context = |layers: &Layers, history: &[crate::StoredMessage]| -> Result<_> {
                 let approvals = approval_evidence()?;
                 Ok(crate::budget_wrapup::assemble_report(
                     layers,
-                    &history,
+                    history,
                     budget,
                     self.config.system_note.as_deref(),
                     approvals.states.as_deref(),
@@ -518,7 +526,7 @@ impl<'a> Agent<'a> {
                 ))
             };
             let assembled = if budget_wrapup {
-                reporting_context(&layers)?
+                reporting_context(&layers, &history)?
             } else {
                 layers.approval_statuses = approval_evidence()?
                     .states
@@ -528,6 +536,7 @@ impl<'a> Agent<'a> {
             };
             report.layers = assembled.layers;
             let mut tainted = assembled.tainted
+                || overflow_compaction.as_ref().is_some_and(|compacted| compacted.tainted)
                 || self.config.start_tainted
                 || !self.config.background.is_empty()
                 || layers.handoffs_tainted;
@@ -556,12 +565,35 @@ impl<'a> Agent<'a> {
                 ));
                 result = self.router.chat_with_usage(w, &req, Some(&cancel), &mut usage);
             }
+            if !budget_wrapup
+                && reserved_call().is_none()
+                && self.router.remaining_calls() != Some(0)
+                && overflow_compaction.is_none()
+                && self.config.keep_tail_turns > 0
+                && result.as_ref().is_err_and(|error| error.is_context_overflow())
+            {
+                if let Some((compacted, mut retry)) = crate::compact_trigger::OverflowCompaction::prepare(
+                    input_seq, &layers, &history, budget, assembled.tokens,
+                ) {
+                    report.compacted = true;
+                    report.layers = retry.layers;
+                    tainted |= retry.tainted || compacted.tainted;
+                    report.tainted |= tainted;
+                    if retried_empty {
+                        retry.messages.extend(req.messages.pop());
+                    }
+                    req.messages = retry.messages;
+                    compacted.apply(&mut layers.summary, &mut history);
+                    overflow_compaction = Some(compacted);
+                    result = self.router.chat_with_usage(w, &req, Some(&cancel), &mut usage);
+                }
+            }
             if let (false, Some(protection), Err(error)) =
                 (budget_wrapup, reserved_call(), &result)
             {
-                if !error.is_cancelled() {
+                if !error.is_cancelled() && !error.is_rate_limited() && !error.is_context_overflow() {
                     budget_wrapup = true;
-                    let assembled = reporting_context(&layers)?;
+                    let assembled = reporting_context(&layers, &history)?;
                     report.layers = assembled.layers;
                     report.tainted |= assembled.tainted;
                     req.messages = assembled.messages;
@@ -595,7 +627,7 @@ impl<'a> Agent<'a> {
                 Err(e) if e.is_cancelled() => {
                     return self.finish_cancelled(&sessions, session, report, &cancel, now, &emit)
                 }
-                Err(_) if budget_wrapup => {
+                Err(e) if budget_wrapup && !e.is_rate_limited() && !e.is_context_overflow() => {
                     return Ok(crate::budget_wrapup::fallback(
                         self.db, &sessions, session, report, now, &emit,
                     ));

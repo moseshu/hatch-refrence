@@ -4,7 +4,8 @@
 //! Retry policy (centralized here, so every client gets the same
 //! behaviour): 429 and 5xx and transport errors are retried with
 //! exponential backoff (`base_ms`, doubling, capped at 8 s, default
-//! 3 retries). 400 / 401 / 403 are *not* retried — they are the
+//! 3 retries). A 429 with Retry-After passes through to the client, which
+//! owns the wait and call budget. 400 / 401 / 403 are *not* retried — they are the
 //! client's problem, and the client (the provider client in
 //! `hatch-llm`) already knows what to do with them: the `temperature`
 //! 400 retry, for example, still runs there, because the proxy
@@ -89,29 +90,29 @@ fn attempt(
     for (k, v) in headers {
         req = req.set(k, v);
     }
-    match req.send_bytes(body) {
-        Ok(resp) => {
-            let status = resp.status();
-            let headers = resp
-                .headers_names()
-                .iter()
-                .filter_map(|n| resp.header(n).map(|v| (n.clone(), v.to_string())))
-                .filter(|(n, _)| !hop_by_hop(n))
-                .collect();
-            Ok(UpstreamResponse {
-                status,
-                headers,
-                body: resp.into_reader(),
-            })
-        }
+    let resp = match req.send_bytes(body) {
+        Ok(resp) => resp,
+        Err(ureq::Error::Status(429, resp)) if resp.header("Retry-After").is_some() => resp,
         Err(ureq::Error::Status(code, resp)) => {
             // The status is the answer; the body rides along as the error.
             let mut text = resp.into_string().unwrap_or_default();
             text.truncate(MAX_ERROR_BODY);
-            Err(format!("HTTP {code}: {text}"))
+            return Err(format!("HTTP {code}: {text}"));
         }
-        Err(e) => Err(format!("transport: {e}")),
-    }
+        Err(e) => return Err(format!("transport: {e}")),
+    };
+    let status = resp.status();
+    let headers = resp
+        .headers_names()
+        .iter()
+        .filter_map(|n| resp.header(n).map(|v| (n.clone(), v.to_string())))
+        .filter(|(n, _)| !hop_by_hop(n))
+        .collect();
+    Ok(UpstreamResponse {
+        status,
+        headers,
+        body: resp.into_reader(),
+    })
 }
 
 /// Parse the `HTTP <code>: ...` message `attempt` produced for a
@@ -138,23 +139,7 @@ pub fn forward_with_retry(
     let mut retries = 0;
     loop {
         match attempt(agent, url, headers, body) {
-            Ok(resp) => {
-                if is_retryable_status(resp.status) && retries < max_retries {
-                    // Drain the body before retrying so the connection
-                    // is not left half-read.
-                    let mut drained = resp.body;
-                    let mut buf = [0u8; 8192];
-                    while let Ok(n) = drained.read(&mut buf) {
-                        if n == 0 {
-                            break;
-                        }
-                    }
-                    std::thread::sleep(Duration::from_millis(backoff_ms(backoff_base_ms, retries)));
-                    retries += 1;
-                    continue;
-                }
-                return Ok((resp, retries));
-            }
+            Ok(resp) => return Ok((resp, retries)),
             Err(msg) => {
                 if let Some(code) = status_of(&msg) {
                     if is_retryable_status(code) && retries < max_retries {

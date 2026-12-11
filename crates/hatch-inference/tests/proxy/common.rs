@@ -27,6 +27,7 @@ pub struct MockResponse {
     pub status: u16,
     pub content_type: &'static str,
     pub body: Vec<u8>,
+    pub retry_after: Option<u64>,
 }
 
 impl MockResponse {
@@ -35,6 +36,7 @@ impl MockResponse {
             status,
             content_type: "application/json",
             body: body.as_bytes().to_vec(),
+            retry_after: None,
         }
     }
 }
@@ -89,8 +91,11 @@ impl MockUpstream {
                                 "{\"status\":\"completed\",\"output\":[],\"usage\":{}}",
                             )
                         });
+                        let retry_after = resp.retry_after.map_or_else(String::new, |delay| {
+                            format!("Retry-After: {delay}\r\n")
+                        });
                         let head = format!(
-                            "HTTP/1.1 {} X\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            "HTTP/1.1 {} X\r\nContent-Type: {}\r\nContent-Length: {}\r\n{retry_after}Connection: close\r\n\r\n",
                             resp.status,
                             resp.content_type,
                             resp.body.len()

@@ -282,7 +282,7 @@ hatch artifact deliver art_xxx   # 打印含文件路径的交付消息
 
 ## 推理代理
 
-`hatch inference proxy` 是回环上的 HTTP 反向代理（默认 `127.0.0.1:8199`）：agent 把模型请求发给它，它原样转发给真正的上游并把响应流回，同时做三件事——**用量记账**（每次调用按 provider 上报的 usage 记到 `$HATCH_HOME/inference/usage.jsonl`，`hatch inference usage` 与 `GET /v1/inference/usage` 可查；费用按 `[inference]` 配置的单价估算，未配置不估算）、**重试**（429 / 5xx / 传输失败指数退避、默认 3 次，只在首字节转发前重试；400 / 401 / 403 原样回传）、**限流**（每分钟上限可配，默认 60，超了返回 429 + `Retry-After`）。代理只绑回环地址；上游密钥只存在代理进程内存里。agent 在 `[inference]` 写 `proxy_url = "http://127.0.0.1:8199"`（不带 `/v1`）即可走代理，不配则直连、行为不变。
+`hatch inference proxy` 是回环上的 HTTP 反向代理（默认 `127.0.0.1:8199`）：agent 把模型请求发给它，它原样转发给真正的上游并把响应流回，同时做三件事——**用量记账**（每次调用按 provider 上报的 usage 记到 `$HATCH_HOME/inference/usage.jsonl`，`hatch inference usage` 与 `GET /v1/inference/usage` 可查；费用按 `[inference]` 配置的单价估算，未配置不估算）、**重试**（429 / 5xx / 传输失败指数退避、默认 3 次，只在首字节转发前重试；带 `Retry-After` 的 429 和 400 / 401 / 403 原样回传）、**限流**（每分钟上限可配，默认 60，超了返回 429 + `Retry-After`）。代理只绑回环地址；上游密钥只存在代理进程内存里。agent 在 `[inference]` 写 `proxy_url = "http://127.0.0.1:8199"`（不带 `/v1`）即可走代理，不配则直连、行为不变。
 
 ## 评估
 
