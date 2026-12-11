@@ -14,6 +14,7 @@ fn sse_stream_bytes_identical_and_usage_extracted() {
         status: 200,
         content_type: "text/event-stream",
         body: sse.as_bytes().to_vec(),
+        retry_after: None,
     }]);
     let proxy = Proxy::start(mock.addr, 3, 60);
     let raw = raw_request(

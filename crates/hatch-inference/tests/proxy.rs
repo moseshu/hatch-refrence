@@ -97,6 +97,30 @@ fn retry_on_429_then_success_and_400_passes_through_once() {
 }
 
 #[test]
+fn upstream_retry_after_passes_through_without_retrying() {
+    let mut limited = MockResponse::json(429, r#"{"error":"slow down"}"#);
+    limited.retry_after = Some(120);
+    let mock = MockUpstream::start(vec![limited, MockResponse::json(200, RESPONSES_OK)]);
+    let proxy = Proxy::start(mock.addr, 3, 60);
+    let raw = raw_request(
+        proxy.addr,
+        &format!(
+            "POST /responses HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nAuthorization: Bearer k\r\nContent-Length: {}\r\n\r\n{}",
+            RESPONSES_BODY.len(),
+            RESPONSES_BODY
+        ),
+    );
+    let response = String::from_utf8_lossy(&raw).to_ascii_lowercase();
+    assert!(response.starts_with("http/1.1 429"));
+    assert!(response.contains("retry-after: 120\r\n"));
+    assert_eq!(mock.requests().len(), 1);
+    let entries = wait_entries(&proxy.ledger, 1);
+    assert_eq!((entries[0].status, entries[0].retries), (429, 0));
+    mock.stop();
+    proxy.stop();
+}
+
+#[test]
 fn rate_limit_rejects_over_cap_with_retry_after() {
     let mock = MockUpstream::start(vec![
         MockResponse::json(200, RESPONSES_OK),

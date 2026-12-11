@@ -7,6 +7,7 @@
 //! attempts count too) so a misbehaving loop cannot burn through credits.
 
 use crate::stream::{emit_response, StreamEvent, StreamSink};
+use crate::error::MAX_RETRY_AFTER;
 use crate::types::{ChatModel, ChatRequest, ChatResponse, Usage};
 use crate::{LlmError, LlmErrorKind};
 pub use crate::workload::Workload;
@@ -201,8 +202,15 @@ impl FallbackTable {
 /// Heuristic classification of an error into a ladder trigger, from the
 /// error kind and message text. Timeouts and 5xx both arrive as
 /// [`LlmErrorKind::Transient`], so the message decides between them;
-/// anything transient without a marker is treated as a timeout.
+/// anything transient without a marker is treated as a timeout. A 429
+/// keeps the timeout rung it had as a transient error, and a context
+/// overflow keeps the refused-params rung it had as a rejected request.
 pub fn classify_trigger(e: &LlmError) -> LadderTrigger {
+    match e.kind {
+        LlmErrorKind::RateLimited(_) => return LadderTrigger::Timeout,
+        LlmErrorKind::ContextOverflow => return LadderTrigger::RefusedParams,
+        _ => {}
+    }
     let m = e.message.to_lowercase();
     if m.contains("timeout")
         || m.contains("timed out")
@@ -246,6 +254,17 @@ pub type ExchangeObserver =
 struct CallBudget {
     used: u64,
     final_call_guards: usize,
+}
+
+impl CallBudget {
+    fn allows(&self, max: u64, final_call: bool) -> bool {
+        let remaining = max.saturating_sub(self.used);
+        if final_call {
+            self.final_call_guards > 0 && remaining == 1
+        } else {
+            remaining > u64::from(self.final_call_guards > 0)
+        }
+    }
 }
 
 /// Holds back the last provider attempt until the final report or the end
@@ -400,13 +419,7 @@ impl Router {
     fn take_call(&self, final_call: bool) -> Result<(), LlmError> {
         let mut budget = self.call_budget.lock().unwrap();
         if let Some(max) = self.max_calls {
-            let remaining = max.saturating_sub(budget.used);
-            let allowed = if final_call {
-                budget.final_call_guards > 0 && remaining == 1
-            } else {
-                remaining > u64::from(budget.final_call_guards > 0)
-            };
-            if !allowed {
+            if !budget.allows(max, final_call) {
                 return Err(LlmError::budget(format!("call budget of {max} exhausted")));
             }
         }
@@ -529,17 +542,48 @@ impl Router {
         }
     }
 
-    fn pause(&self, cancel: Option<&CancelToken>) -> Result<(), LlmError> {
+    fn pause(delay: Duration, cancel: Option<&CancelToken>) -> Result<(), LlmError> {
         match cancel {
             Some(t) => {
-                t.sleep(self.backoff);
+                t.sleep(delay);
                 Self::check(cancel)
             }
             None => {
-                std::thread::sleep(self.backoff);
+                std::thread::sleep(delay);
                 Ok(())
             }
         }
+    }
+
+    /// Handle directives before advancing a chain whose models may share a
+    /// gateway. Context overflow goes back to the caller for compaction.
+    fn retry_provider_error(
+        &self,
+        workload: Workload,
+        error: &LlmError,
+        retried: bool,
+        cancel: Option<&CancelToken>,
+    ) -> Result<bool, LlmError> {
+        if error.is_context_overflow() {
+            return Err(error.clone());
+        }
+        let LlmErrorKind::RateLimited(delay) = error.kind else {
+            return Ok(false);
+        };
+        let budget_allows_retry = || {
+            self.max_calls.is_none_or(|max| self.call_budget.lock().unwrap().allows(max, false))
+        };
+        if delay > MAX_RETRY_AFTER
+            || retried
+            || !budget_allows_retry()
+            || self.fallback.action_for(workload, LadderTrigger::Timeout) != LadderAction::RetrySame
+        {
+            self.event(format!("{}: stopping after {}", workload.as_str(), error.message));
+            return Err(error.clone());
+        }
+        self.event(format!("{}: waiting to retry after {}", workload.as_str(), error.message));
+        Self::pause(delay.max(self.backoff), cancel)?;
+        Ok(true)
     }
 
     pub fn chat(&self, w: Workload, req: &ChatRequest) -> Result<ChatResponse, LlmError> {
@@ -605,6 +649,10 @@ impl Router {
                     Ok(r) => return Ok(self.record(w, model, r)),
                     Err(e) if e.is_cancelled() || e.is_truncated() => return Err(e),
                     Err(e) => {
+                        if self.retry_provider_error(w, &e, retried, cancel)? {
+                            retried = true;
+                            continue;
+                        }
                         let trigger = classify_trigger(&e);
                         let action = self.fallback.action_for(w, trigger);
                         match action {
@@ -628,7 +676,7 @@ impl Router {
                                     e.message
                                 ));
                                 retried = true;
-                                self.pause(cancel)?;
+                                Self::pause(self.backoff, cancel)?;
                             }
                             _ => {
                                 self.event(format!(
@@ -680,8 +728,8 @@ impl Router {
     /// * once any text or tool call has been emitted, a failure is returned as
     ///   is — switching models then would print a second, different answer;
     /// * if the endpoint rejects the streaming request before sending anything
-    ///   (`StreamRejected`), the same model is asked once more in buffered mode
-    ///   and its answer replayed as events.
+    ///   (`StreamRejected`), switch that model to buffered mode and replay its
+    ///   answer as events. An explicit Retry-After may earn one buffered retry.
     pub fn chat_stream(&self, w: Workload, req: &ChatRequest, sink: &mut StreamSink<'_>) -> Result<ChatResponse, LlmError> {
         self.chat_stream_with(w, req, sink, None)
     }
@@ -701,11 +749,14 @@ impl Router {
         for (level, model) in chain.iter().enumerate() {
             let level = level + 1;
             let mut retried = false;
+            let mut buffered = false;
             loop {
                 Self::check(cancel)?;
                 self.take_call(false)?;
                 let mut emitted = false;
-                let result = {
+                let result = if buffered {
+                    Self::attempt(model, &req, cancel, None)
+                } else {
                     let mut wrapped = |e: StreamEvent| {
                         if e != StreamEvent::Done {
                             emitted = true;
@@ -716,7 +767,7 @@ impl Router {
                 };
                 self.observe_attempt(w, &req, model, &result);
                 let err = match result {
-                    Ok(r) if is_empty_answer(&r) && !retried && !emitted && self.retry_empty_answer => {
+                    Ok(r) if is_empty_answer(&r) && !buffered && !retried && !emitted && self.retry_empty_answer => {
                         retried = true;
                         self.event(format!(
                             "ladder {} level={} empty_answer: {} returned an empty answer, retrying once",
@@ -735,7 +786,12 @@ impl Router {
                         ));
                         return Err(LlmError::backend(format!("{} returned an empty answer", model.name())));
                     }
-                    Ok(r) => return Ok(self.record(w, model, r)),
+                    Ok(r) => {
+                        if buffered {
+                            emit_response(&r, sink);
+                        }
+                        return Ok(self.record(w, model, r));
+                    }
                     Err(e) if e.is_cancelled() || e.is_truncated() => return Err(e),
                     Err(e) => e,
                 };
@@ -743,33 +799,14 @@ impl Router {
                     self.event(format!("{}: failed mid-stream, not switching models: {}", model.name(), err.message));
                     return Err(err);
                 }
-                if err.kind == LlmErrorKind::StreamRejected {
+                if self.retry_provider_error(w, &err, retried, cancel)? {
+                    retried = true;
+                    continue;
+                }
+                if !buffered && err.kind == LlmErrorKind::StreamRejected {
                     self.event(format!("{}: streaming rejected ({}), retrying once buffered", model.name(), err.message));
-                    Self::check(cancel)?;
-                    self.take_call(false)?;
-                    let result = Self::attempt(model, &req, cancel, None);
-                    self.observe_attempt(w, &req, model, &result);
-                    match result {
-                        Ok(r) if is_empty_answer(&r) => {
-                            self.event(format!(
-                                "ladder {} level={} empty_answer: {} returned an empty answer, stopping (BackendError)",
-                                w.as_str(),
-                                level,
-                                model.name()
-                            ));
-                            return Err(LlmError::backend(format!("{} returned an empty answer", model.name())));
-                        }
-                        Ok(r) => {
-                            emit_response(&r, sink);
-                            return Ok(self.record(w, model, r));
-                        }
-                        Err(e) if e.is_cancelled() || e.is_truncated() => return Err(e),
-                        Err(e) => {
-                            self.event(format!("{}: buffered retry failed: {}", model.name(), e.message));
-                            last = e;
-                            break;
-                        }
-                    }
+                    buffered = true;
+                    continue;
                 }
                 let trigger = classify_trigger(&err);
                 let action = self.fallback.action_for(w, trigger);
@@ -784,7 +821,7 @@ impl Router {
                     ));
                     return Err(err);
                 }
-                if err.kind == LlmErrorKind::Transient && !retried && action == LadderAction::RetrySame {
+                if !buffered && err.kind == LlmErrorKind::Transient && !retried && action == LadderAction::RetrySame {
                     self.event(format!(
                         "ladder {} level={} retry_same: {}: transient error, retrying once: {}",
                         w.as_str(),
@@ -793,7 +830,7 @@ impl Router {
                         err.message
                     ));
                     retried = true;
-                    self.pause(cancel)?;
+                    Self::pause(self.backoff, cancel)?;
                     continue;
                 }
                 self.event(format!(
@@ -1165,6 +1202,37 @@ mod tests {
         assert_eq!(classify_trigger(&LlmError::transient("request timeout")), LadderTrigger::Timeout);
         assert_eq!(classify_trigger(&LlmError::transient("HTTP 503")), LadderTrigger::ServerError);
         assert_eq!(classify_trigger(&LlmError::permanent("400")), LadderTrigger::RefusedParams);
+    }
+
+    #[test]
+    fn provider_directives_do_not_advance_the_model_chain() {
+        // The kind decides the rung even when the body text looks like a 5xx.
+        let limited = |seconds| LlmError::rate_limited(Duration::from_secs(seconds), "HTTP 503 upstream busy");
+        let overflow = LlmError::context_overflow("HTTP 400: maximum context length is 8192 tokens");
+        assert_eq!(classify_trigger(&limited(1)), LadderTrigger::Timeout);
+        assert_eq!(classify_trigger(&overflow), LadderTrigger::RefusedParams);
+
+        for (error, action, attempts) in [
+            (limited(0), LadderAction::RetrySame, 2),
+            (limited(120), LadderAction::RetrySame, 1),
+            (limited(1), LadderAction::NextModel, 1),
+            (limited(1), LadderAction::Stop, 1),
+            (overflow, LadderAction::NextModel, 1),
+        ] {
+            let trigger = classify_trigger(&error);
+            let table = FallbackTable::default().with_rules(
+                Workload::Main,
+                vec![FallbackRule { trigger, action }],
+            );
+            let a = Arc::new(ScriptedModel::new("a", vec![Err(error.clone()); attempts]));
+            let b = Arc::new(ScriptedModel::ok("b", vec![ChatResponse::text("from b")]));
+            let router = Router::new(vec![a.clone(), b.clone()])
+                .with_backoff(Duration::ZERO)
+                .with_fallback_table(table);
+            assert_eq!(router.chat(Workload::Main, &req()).unwrap_err(), error);
+            assert_eq!(a.requests().len(), attempts);
+            assert!(b.requests().is_empty());
+        }
     }
 
     #[test]

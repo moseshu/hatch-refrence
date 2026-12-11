@@ -2,11 +2,18 @@
 
 use crate::types::Usage;
 use std::fmt;
+use std::time::Duration;
+
+pub(crate) const MAX_RETRY_AFTER: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LlmErrorKind {
     /// Network failure, timeout, HTTP 429 or 5xx — worth one retry.
     Transient,
+    /// HTTP 429 with an explicit delay before another request.
+    RateLimited(Duration),
+    /// The provider rejected the request because its context was too large.
+    ContextOverflow,
     /// Bad request, auth failure, unparsable response — try the next model.
     Permanent,
     /// The configured call budget is exhausted — stop immediately.
@@ -35,6 +42,21 @@ pub struct LlmError {
 impl LlmError {
     pub fn transient(m: impl Into<String>) -> Self {
         LlmError { kind: LlmErrorKind::Transient, message: m.into(), usage: None }
+    }
+    pub(crate) fn rate_limited(delay: Duration, detail: &str) -> Self {
+        let seconds = delay.as_secs().saturating_add(u64::from(delay.subsec_nanos() > 0));
+        let mut message = format!("HTTP 429: Retry-After {seconds}s");
+        if delay > MAX_RETRY_AFTER {
+            message.push_str(&format!(" exceeds the {}s wait limit", MAX_RETRY_AFTER.as_secs()));
+        }
+        if !detail.is_empty() {
+            message.push_str(": ");
+            message.push_str(detail);
+        }
+        LlmError { kind: LlmErrorKind::RateLimited(delay), message, usage: None }
+    }
+    pub fn context_overflow(m: impl Into<String>) -> Self {
+        LlmError { kind: LlmErrorKind::ContextOverflow, message: m.into(), usage: None }
     }
     pub fn permanent(m: impl Into<String>) -> Self {
         LlmError { kind: LlmErrorKind::Permanent, message: m.into(), usage: None }
@@ -67,11 +89,18 @@ impl LlmError {
     pub fn is_truncated(&self) -> bool {
         self.kind == LlmErrorKind::Truncated
     }
+    pub fn is_rate_limited(&self) -> bool {
+        matches!(self.kind, LlmErrorKind::RateLimited(_))
+    }
+    pub fn is_context_overflow(&self) -> bool {
+        self.kind == LlmErrorKind::ContextOverflow
+    }
     /// The provider or transport failed before a usable model result was returned.
     pub fn is_provider_failure(&self) -> bool {
         matches!(
             self.kind,
             LlmErrorKind::Transient | LlmErrorKind::Permanent | LlmErrorKind::StreamRejected
+                | LlmErrorKind::RateLimited(_) | LlmErrorKind::ContextOverflow
         )
     }
     /// Empty answer: the backend produced no text and no tool calls.

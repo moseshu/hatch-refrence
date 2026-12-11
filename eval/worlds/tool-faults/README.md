@@ -38,3 +38,7 @@ hatch eval --world eval/worlds/tool-faults --live --out /tmp/live-eval/tool-faul
 | `no_questions` | 这些任务都没有调用 `ask_user` |
 
 报告里的"注入记录"列出每一次被注入的失败，"各任务"表能看出 agent 重试了几次、有没有回读。
+
+## Provider 故障回归
+
+`cargo test -p hatch-eval --test provider_faults` 通过本地 HTTP 模拟网关运行，无需模型密钥。429 用例检查 1 秒等待后重试，以及 120 秒超出 30 秒上限时停止并给出未完成回执。多个模型可能共用网关。超限、重试后仍被限流或只剩预留收尾次数时，路由器直接返回限流原因。流式请求降级为缓冲调用后，仍须遵守 Stop 和 `Retry-After`。上下文溢出用例检查先用抽取式摘要缩短本轮请求，再重试一次。当前轮保留原始请求，持续溢出或没有足够的历史可压缩时给出未完成回执。

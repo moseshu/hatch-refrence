@@ -114,3 +114,15 @@ fn whole_non_json_body_is_permanent() {
         "unexpected message: {err}"
     );
 }
+
+#[test]
+fn streaming_http_context_overflow_keeps_its_kind() {
+    let port = stub_gateway(concat!(
+        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n",
+        r#"{"error":{"code":"context_length_exceeded","message":"Prompt exceeds maximum context length"}}"#,
+    ));
+    let error = stub_provider(port)
+        .chat_stream(&plain_request(), &mut |_| panic!("no stream output expected"))
+        .unwrap_err();
+    assert_eq!(error.kind, LlmErrorKind::ContextOverflow);
+}
