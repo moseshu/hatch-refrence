@@ -26,6 +26,14 @@ struct Meta {
     tool_call_id: Option<String>,
     #[serde(default)]
     trust: Option<Trust>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    turn: Option<TurnOwner>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct TurnOwner {
+    session_id: String,
+    id: String,
 }
 
 pub struct SessionStore<'a> {
@@ -102,8 +110,30 @@ impl<'a> SessionStore<'a> {
     }
 
     pub fn append(&self, session: &str, m: &ChatMessage, trust: Trust, now: &Timestamp) -> Result<i64> {
-        let meta = Meta { tool_calls: m.tool_calls.clone(), tool_call_id: m.tool_call_id.clone(), trust: Some(trust) };
+        let meta = Meta {
+            tool_calls: m.tool_calls.clone(),
+            tool_call_id: m.tool_call_id.clone(),
+            trust: Some(trust),
+            ..Meta::default()
+        };
         self.insert(session, m.role.as_str(), &m.encode_content(), &meta, now)
+    }
+
+    pub(crate) fn append_turn_input(
+        &self,
+        session: &str,
+        turn_id: &str,
+        message: &ChatMessage,
+        now: &Timestamp,
+    ) -> Result<i64> {
+        let meta = Meta {
+            trust: Some(Trust::User),
+            // Forks copy transcript rows, so ownership travels with the
+            // original session ID rather than being inferred from the copy.
+            turn: Some(TurnOwner { session_id: session.into(), id: turn_id.into() }),
+            ..Meta::default()
+        };
+        self.insert(session, Role::User.as_str(), &message.encode_content(), &meta, now)
     }
 
     /// Latest summary (if any) and every non-compacted message, in order.

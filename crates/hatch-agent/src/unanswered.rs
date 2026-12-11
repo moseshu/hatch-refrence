@@ -22,38 +22,66 @@ const MAX_ACTIONS: usize = 10;
 /// Longest title kept in one entry (titles may hold user data).
 const MAX_ENTRY_CHARS: usize = 120;
 
-/// Bounded live state for this origin. Only runtime identifiers and statuses
-/// enter the system context; supplier receipts stay on the read-only tool path.
-pub(crate) fn current_statuses(db: &Db, origin: &str) -> hatch_core::Result<Option<String>> {
+pub(crate) struct ApprovalEvidence {
+    pub states: Option<String>,
+    pub targets: Option<String>,
+}
+
+/// Read statuses and titles together, limited to turns owned by this session.
+/// For older records, a per-session chat origin is itself a valid association.
+pub(crate) fn approval_evidence(
+    db: &Db,
+    origin: &str,
+    session: &str,
+    turn_id: &str,
+) -> hatch_core::Result<ApprovalEvidence> {
     let conn = db.conn();
     let mut stmt = conn
         .prepare(
-            "SELECT id, kind, status FROM approvals WHERE origin = ?1 AND kind != 'ask_user'
-         ORDER BY COALESCE(decided_at, created_at) DESC, rowid DESC LIMIT ?2",
+            "SELECT id, kind, status, title FROM approvals
+         WHERE origin = ?1 AND kind != 'ask_user' AND (
+             ?1 = 'chat:' || ?2 OR turn_id = ?3 OR turn_id IN (
+                 SELECT json_extract(CASE WHEN json_valid(meta) THEN meta END, '$.turn.id')
+                 FROM session_messages WHERE session_id = ?2 AND role = 'user' AND
+                     json_extract(CASE WHEN json_valid(meta) THEN meta END, '$.turn.session_id') = ?2
+             )
+         )
+         ORDER BY COALESCE(decided_at, created_at) DESC, rowid DESC LIMIT ?4",
         )
         .db()?;
     let rows = stmt
-        .query_map(params![origin, MAX_ACTIONS as i64], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-            ))
-        })
-        .db()?
-        .collect::<hatch_store::rusqlite::Result<Vec<_>>>()
+        .query_map(
+            params![origin, session, turn_id, MAX_ACTIONS as i64],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            },
+        )
         .db()?;
-    if rows.is_empty() {
-        return Ok(None);
+    let mut states = Vec::new();
+    let mut targets = Vec::new();
+    for row in rows {
+        let (id, kind, status, title) = row.db()?;
+        states.push(format!("- {id} ({kind}): {status}"));
+        let title: String = title.trim().chars().take(MAX_ENTRY_CHARS).collect();
+        if !title.is_empty() {
+            targets.push(format!("- {id} ({kind}): {title}"));
+        }
     }
-    let states = rows
-        .into_iter()
-        .map(|(id, kind, status)| format!("- {id} ({kind}): {status}"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    Ok(Some(format!(
+    Ok(ApprovalEvidence {
+        states: (!states.is_empty()).then(|| states.join("\n")),
+        targets: (!targets.is_empty()).then(|| targets.join("\n")),
+    })
+}
+
+pub(crate) fn status_instructions(states: &str) -> String {
+    format!(
         "{states}\nThese current ledger states supersede past tool results and notes about approvals. Pending awaits approval; approved awaits execution. Call approval_status directly with the ID for the execution receipt or decision details. Verify the outcome before claiming an external effect."
-    )))
+    )
 }
 
 /// One approval raised this turn and still unanswered at turn end.
@@ -186,7 +214,7 @@ mod tests {
     }
 
     #[test]
-    fn current_statuses_are_origin_scoped_and_follow_the_ledger() {
+    fn approval_evidence_follows_the_ledger_without_exposing_receipts() {
         let db = Db::open_in_memory().unwrap();
         let now = hatch_core::time::now();
         let q = ApprovalQueue::new(&db);
@@ -202,10 +230,12 @@ mod tests {
                 "executed" => q.mark_executed(&id, "private result", &now).unwrap(),
                 _ => {}
             }
-            let note = current_statuses(&db, "chat:s1").unwrap().unwrap();
-            assert!(
-                note.contains(&format!("{id} (send_email): {status}")),
-                "{note}"
+            let evidence = approval_evidence(&db, "chat:s1", "s1", "turn").unwrap();
+            let note = evidence.states.unwrap();
+            assert_eq!(note, format!("- {id} (send_email): {status}"));
+            assert_eq!(
+                evidence.targets.unwrap(),
+                format!("- {id} (send_email): local draft")
             );
             assert!(
                 !note.contains(&foreign_id) && !note.contains("private result"),

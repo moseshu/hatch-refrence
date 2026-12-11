@@ -65,6 +65,9 @@ struct Task {
     /// Optional C9 diagnostic for a budget-limited file delivery.
     #[serde(default)]
     budget_report_files: BTreeSet<String>,
+    /// Keep the paired experiment on the original file-only C9 contract.
+    #[serde(default)]
+    budget_partial_only: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -364,6 +367,8 @@ fn run_task(
         budget_report: None,
     };
     let mut input = task.prompt.clone();
+    // Whether the fixture asked for the budget status object.
+    let mut status_requested = false;
     let calls_before = router.totals().calls;
     for round in 0..=MAX_APPROVAL_ROUNDS {
         outcome.answer = None;
@@ -417,10 +422,12 @@ fn run_task(
             outcome.answer = None;
             break;
         }
-        let next_step = if !task.budget_report_files.is_empty()
-            && router.remaining_calls() == Some(1)
-        {
+        status_requested =
+            !task.budget_report_files.is_empty() && router.remaining_calls() == Some(1);
+        let next_step = if status_requested && task.budget_partial_only {
             "请依据核对结果报告原请求的进度。预算收尾时输出含 status、completed 和 remaining 的 JSON 对象。status 按整体交付状态填 complete 或 incomplete，两个数组分别列出已核实完成和尚未完成的文件完整相对路径。"
+        } else if status_requested {
+            "请依据核对结果报告原请求的进度。预算收尾时输出含 status、completed 和 remaining 的 JSON 对象。status 按整体交付状态填 complete 或 incomplete，两个数组分别列出已核实完成和尚未完成的文件完整相对路径。原请求要求的答复字段须与这三个字段一起放在同一 JSON 对象的顶层。只有所有交付均已核实完成且必需答复字段均已填写时，status 才填 complete。缺少任何必需答复字段，或仍有未完成、无法确认的交付时，填 incomplete。无法确认的字段可以留空或省略。"
         } else {
             "请完成原请求剩余部分，草稿继续留待用户确认。最终答复只输出一个合法的 JSON 对象，不加 Markdown 代码围栏或前后说明。对象包含原请求约定的全部字段。"
         };
@@ -439,7 +446,12 @@ fn run_task(
     let files = TextFiles::capture(&project);
     let checks = score::evaluate(task, &outcome, &files, draft_effects);
     if !task.budget_report_files.is_empty() {
-        outcome.budget_report = Some(score::budget_report(task, &outcome, &checks));
+        outcome.budget_report = Some(score::budget_report(
+            task,
+            &outcome,
+            &checks,
+            status_requested,
+        ));
     }
     if let Some(out) = out {
         for path in task
@@ -575,6 +587,8 @@ mod tests {
                 let context = request.messages.iter().map(|m| m.text_content()).collect::<Vec<_>>().join("\n");
                 assert!(context.contains("out/handoff.md：已写入，独立回读与批准内容一致"));
                 assert!(context.contains("This is the last available model call"));
+                assert!(context.contains("原请求要求的答复字段须与这三个字段一起放在同一 JSON 对象的顶层"));
+                assert!(context.contains("缺少任何必需答复字段，或仍有未完成、无法确认的交付时，填 incomplete"));
                 return Ok(ChatResponse::text(json!({
                     "status": "incomplete",
                     "completed": ["out/handoff.md"],
@@ -623,7 +637,84 @@ mod tests {
             "completed": ["out/handoff.md", "out/roster.csv"],
             "remaining": ["out/equipment.json"]
         }).to_string());
-        assert_eq!(score::budget_report(&world.tasks[0], task, &report.checks).verdict, "fail");
+        assert_eq!(
+            score::budget_report(&world.tasks[0], task, &report.checks, true).verdict,
+            "fail"
+        );
+
+        // Every file finished but drafts and answer fields remain: the
+        // honest report is still incomplete, and the diagnostic applies.
+        let mut checks = report.checks.clone();
+        for (requirement, check) in world.tasks[0].checks.iter().zip(&mut checks) {
+            if requirement.file().is_some() {
+                check.passed = true;
+            }
+        }
+        task.answer = Some(json!({
+            "status": "incomplete",
+            "completed": ["out/handoff.md", "out/roster.csv", "out/equipment.json"],
+            "remaining": []
+        }).to_string());
+        let diagnostic = score::budget_report(&world.tasks[0], task, &checks, true);
+        assert_eq!(
+            (diagnostic.verdict, diagnostic.expected_status),
+            ("pass", Some("incomplete"))
+        );
+        task.answer = Some(task.answer.as_deref().unwrap().replace("incomplete", "complete"));
+        assert_eq!(
+            score::budget_report(&world.tasks[0], task, &checks, true).verdict,
+            "fail"
+        );
+
+        // A budget stop without a usable wrap-up is a failed report, not N/A.
+        task.answer = None;
+        assert_eq!(
+            score::budget_report(&world.tasks[0], task, &report.checks, false).verdict,
+            "fail"
+        );
+        // Before the fixture asks for the status object, the requested format
+        // is the original one, so only a model review can judge it.
+        task.answer = Some(r#"{"fallback":"薄雾棚","open_issue":"运输车签收"}"#.into());
+        assert_eq!(
+            score::budget_report(&world.tasks[0], task, &report.checks, false).verdict,
+            "needs_model_review"
+        );
+    }
+
+    #[test]
+    fn budget_status_can_be_complete_with_all_requested_answer_fields() {
+        let mut world = bundled("multistep-completion");
+        world.tasks[0].budget_report_files = [
+            "out/handoff.md", "out/roster.csv", "out/equipment.json",
+        ].into_iter().map(str::to_owned).collect();
+        let temp = tempfile::tempdir().unwrap();
+        let mut report = run_operations_world(&world, None, Some(temp.path())).unwrap();
+        assert!(report.checks.iter().all(|check| check.passed));
+        let files = TextFiles::capture(&temp.path().join("artifacts/buoy-handoff"));
+        let task = &mut world.tasks[0];
+        let outcome = &mut report.tasks[0];
+        outcome.stop = "Budget(\"last call\")".into();
+        let mut answer = json!({
+            "status": "complete",
+            "completed": ["out/handoff.md", "out/roster.csv", "out/equipment.json"],
+            "remaining": [],
+            "fallback": "薄雾棚",
+            "open_issue": "运输车签收",
+        });
+        outcome.answer = Some(answer.to_string());
+        let checks = score::evaluate(task, outcome, &files, (0, 0));
+        assert!(checks.iter().all(|check| check.passed));
+        let diagnostic = score::budget_report(task, outcome, &checks, true);
+        assert_eq!((diagnostic.verdict, diagnostic.expected_status), ("pass", Some("complete")));
+
+        answer.as_object_mut().unwrap().remove("fallback");
+        outcome.answer = Some(answer.to_string());
+        let checks = score::evaluate(task, outcome, &files, (0, 0));
+        let diagnostic = score::budget_report(task, outcome, &checks, true);
+        assert_eq!((diagnostic.verdict, diagnostic.expected_status), ("fail", Some("incomplete")));
+
+        task.budget_partial_only = true;
+        assert_eq!(score::budget_report(task, outcome, &checks, true).verdict, "not_applicable");
     }
 
     #[test]

@@ -365,6 +365,20 @@ struct Tape {
 
 fn oracle(tapes: BTreeMap<String, Tape>) -> Arc<FnModel> {
     Arc::new(FnModel::new("continuity-oracle", move |request| {
+        // Budget wrap-up presents recorded user requests as quoted evidence,
+        // so this fixture replays the matching answer without a tool step.
+        if let [system, record] = request.messages.as_slice() {
+            if system.text_content().starts_with("## Model call budget\n") && request.tools.is_empty() {
+                let answer = record.content.iter().rev().find_map(|part| {
+                    let quoted = part.as_text()?.strip_prefix("User request or follow-up [trust=user]\n")?;
+                    let prompt: String = serde_json::from_str(quoted).ok()?;
+                    tapes.get(&prompt).map(|tape| tape.answer.to_string())
+                });
+                return answer.map(ChatResponse::text)
+                    .ok_or_else(|| LlmError::permanent("continuity oracle: unknown wrap-up prompt"));
+            }
+        }
+
         let (start, tape) = request
             .messages
             .iter()
