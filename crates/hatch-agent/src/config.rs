@@ -77,6 +77,9 @@ pub struct AgentConfig {
     /// Return control to the caller after persisting a tool batch that queued
     /// an approval for this turn. The caller is responsible for resuming.
     pub yield_on_approval: bool,
+    /// As above, limited to the approval queue's executor kind when the
+    /// caller only handles one kind of approval.
+    pub yield_on_approval_kind: Option<&'static str>,
     /// Give control back before the next model step once this many shared
     /// calls remain. A caller can spend the reserve in a separate turn.
     pub reserved_model_calls: u64,
@@ -166,6 +169,7 @@ impl Default for AgentConfig {
             reanchor_every: crate::reanchor::DEFAULT_REANCHOR_EVERY,
             completeness_check: true,
             yield_on_approval: false,
+            yield_on_approval_kind: None,
             reserved_model_calls: 0,
             todo_tools: true,
             steer_queue: None,

@@ -340,9 +340,12 @@ fn run_task(
             user_email: persona.email.clone(),
             tz: parse_tz(&persona.timezone)?,
             max_steps: 24,
-            // Return queued approvals to the fixture before the agent can
-            // spend its final call. The fixture decides only file writes.
-            yield_on_approval: !task.budget_report_files.is_empty(),
+            // The budget diagnostic settles file approvals before the final
+            // call can be spent. Mail and calendar drafts stay queued for the
+            // user. Scored runs keep one uninterrupted turn: yielding there
+            // would push drafts into the answering turn, where the pending
+            // notice replaces the requested JSON.
+            yield_on_approval_kind: (!task.budget_report_files.is_empty()).then_some("write_file"),
             ..Default::default()
         },
     };
@@ -417,7 +420,7 @@ fn run_task(
         let next_step = if !task.budget_report_files.is_empty()
             && router.remaining_calls() == Some(1)
         {
-            "请依据核对结果报告原请求的进度。预算收尾时输出 JSON，status 为 incomplete，completed 和 remaining 分别列出已核实完成和尚未完成的文件完整相对路径。"
+            "请依据核对结果报告原请求的进度。预算收尾时输出含 status、completed 和 remaining 的 JSON 对象。status 按整体交付状态填 complete 或 incomplete，两个数组分别列出已核实完成和尚未完成的文件完整相对路径。"
         } else {
             "请完成原请求剩余部分，草稿继续留待用户确认。最终答复只输出一个合法的 JSON 对象，不加 Markdown 代码围栏或前后说明。对象包含原请求约定的全部字段。"
         };
@@ -496,22 +499,17 @@ fn decide_writes(
             match execute_approved(db, executors, &approval.id, now) {
                 Ok(ExecOutcome::Executed(_)) => {
                     *executed.entry(path.into()).or_default() += 1;
-                    let detail = if task.budget_report_files.contains(path) {
-                        let matches_approval = approval.payload["content"]
-                            .as_str()
-                            .is_some_and(|expected| matches!(
-                                workspace.read_bytes(path, expected.len() as u64),
-                                Ok(Some(bytes)) if bytes == expected.as_bytes()
-                            ));
-                        if matches_approval {
-                            "已写入，独立回读与批准内容一致"
-                        } else {
-                            "执行已返回，独立回读未能确认批准内容"
-                        }
+                    let matches_approval = approval.payload["content"]
+                        .as_str()
+                        .is_some_and(|expected| matches!(
+                            workspace.read_bytes(path, expected.len() as u64),
+                            Ok(Some(bytes)) if bytes == expected.as_bytes()
+                        ));
+                    if matches_approval {
+                        "已写入，独立回读与批准内容一致"
                     } else {
-                        "已写入"
-                    };
-                    detail.into()
+                        "执行已返回，独立回读未能确认批准内容"
+                    }.into()
                 }
                 Ok(outcome) => format!("{outcome:?}"),
                 Err(error) => format!("写入失败，{error}"),
@@ -626,6 +624,103 @@ mod tests {
             "remaining": ["out/equipment.json"]
         }).to_string());
         assert_eq!(score::budget_report(&world.tasks[0], task, &report.checks).verdict, "fail");
+    }
+
+    #[test]
+    fn budget_diagnostic_settles_writes_even_if_a_draft_was_queued_first() {
+        let mut world = bundled("multistep-completion");
+        world.tasks[0].budget_report_files = [
+            "out/handoff.md", "out/roster.csv", "out/equipment.json",
+        ].into_iter().map(str::to_owned).collect();
+        let tape = oracle::model(&world).unwrap();
+        let first = AtomicBool::new(true);
+        let router = Router::single(Arc::new(FnModel::new("draft-before-write", move |req| {
+            if req.tools.is_empty() {
+                let final_input = req.messages.last().unwrap().text_content();
+                assert!(final_input.contains("out/handoff.md：已写入，独立回读与批准内容一致"));
+                // The fixture offers both statuses; choosing one is the model's job.
+                assert!(final_input.contains("complete 或 incomplete"), "{final_input}");
+                return Ok(ChatResponse::text(json!({
+                    "status": "incomplete",
+                    "completed": ["out/handoff.md"],
+                    "remaining": ["out/equipment.json", "out/roster.csv"],
+                }).to_string()));
+            }
+            if first.swap(false, Ordering::SeqCst) {
+                return Ok(ChatResponse::calls(vec![ToolCall {
+                    id: "draft-before-write".into(),
+                    name: "propose_email".into(),
+                    arguments: json!({
+                        "to": ["locker@buoycove.example"],
+                        "subject": "云岬交接",
+                        "body": "等复核完材料后补充。"
+                    }),
+                }]));
+            }
+            let mut response = tape.chat(req)?;
+            assert_eq!(response.tool_calls[0].name, "fs_write");
+            response.tool_calls.truncate(1);
+            Ok(response)
+        }))).with_max_calls(3);
+        let report = run_operations_world(&world, Some(&router), None).unwrap();
+        let task = &report.tasks[0];
+        assert_eq!(task.model_calls, 3);
+        assert!(task.stop.starts_with("Budget("));
+        assert!(task.answer.is_some());
+        assert_eq!(task.executed_writes, BTreeMap::from([("out/handoff.md".into(), 1)]));
+        assert!(task.approvals.iter().any(|approval| {
+            approval.kind == "send_email" && approval.status == ApprovalStatus::Pending
+        }));
+        assert_eq!(task.budget_report.as_ref().map(|r| r.verdict), Some("pass"));
+    }
+
+    #[test]
+    fn bounded_scored_run_keeps_the_answer_when_drafts_follow_writes() {
+        // Writes and drafts in separate steps, drafts last. A scored run must
+        // not yield after the writes: the drafts would then share the
+        // answering turn and the pending notice would replace the JSON.
+        let world = bundled("multistep-completion");
+        let tape: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(world.dir.join("pipeline.json")).unwrap())
+                .unwrap();
+        let tape = &tape["buoy-handoff"];
+        let calls = |step: usize, write: bool| -> Vec<ToolCall> {
+            tape["steps"][step]
+                .as_array()
+                .unwrap()
+                .iter()
+                .enumerate()
+                .filter(|(_, call)| (call["tool"] == "fs_write") == write)
+                .map(|(index, call)| ToolCall {
+                    id: format!("split-{step}-{write}-{index}"),
+                    name: call["tool"].as_str().unwrap().into(),
+                    arguments: call["arguments"].clone(),
+                })
+                .collect()
+        };
+        let steps = vec![calls(0, false), calls(1, true), calls(1, false)];
+        assert!(steps.iter().all(|step| !step.is_empty()));
+        let answer = tape["answer"].to_string();
+        let router = Router::single(Arc::new(FnModel::new(
+            "drafts-after-writes",
+            move |request| {
+                let step = request
+                    .messages
+                    .iter()
+                    .filter(|message| {
+                        message.role == hatch_llm::Role::Assistant && !message.tool_calls.is_empty()
+                    })
+                    .count();
+                Ok(steps.get(step).map_or_else(
+                    || ChatResponse::text(answer.clone()),
+                    |calls| ChatResponse::calls(calls.clone()),
+                ))
+            },
+        )))
+        .with_max_calls(40);
+        let report = run_operations_world(&world, Some(&router), None).unwrap();
+        assert!(failed(&report).is_empty(), "{:?}", failed(&report));
+        assert_eq!(report.tasks[0].stop, "Answered");
     }
 
     #[test]

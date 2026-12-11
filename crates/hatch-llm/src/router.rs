@@ -32,6 +32,31 @@ pub struct UsageTotals {
     pub reasoning_tokens: u64,
 }
 
+impl UsageTotals {
+    pub fn usage(&self) -> Usage {
+        Usage {
+            prompt_tokens: self.prompt_tokens,
+            completion_tokens: self.completion_tokens,
+            cached_tokens: self.cached_tokens,
+            reasoning_tokens: self.reasoning_tokens,
+        }
+    }
+
+    fn record_attempt(&mut self, result: &Result<ChatResponse, LlmError>) {
+        self.calls += 1;
+        let usage = match result {
+            Ok(response) => Some(response.usage),
+            Err(error) => error.usage,
+        };
+        if let Some(usage) = usage {
+            self.prompt_tokens += usage.prompt_tokens;
+            self.completion_tokens += usage.completion_tokens;
+            self.cached_tokens += usage.cached_tokens;
+            self.reasoning_tokens += usage.reasoning_tokens;
+        }
+    }
+}
+
 /// Per-workload prompt-cache behaviour, aggregated from successful calls
 /// only. `hit_ratio` is `cached_tokens / prompt_tokens` — a ratio of what
 /// the provider *reported* as served from cache, never a claim about
@@ -237,7 +262,17 @@ impl CallProtection<'_> {
         req: &ChatRequest,
         cancel: Option<&CancelToken>,
     ) -> Result<ChatResponse, LlmError> {
-        self.router.final_chat(w, req, cancel)
+        self.chat_with_usage(w, req, cancel, &mut UsageTotals::default())
+    }
+
+    pub fn chat_with_usage(
+        &self,
+        w: Workload,
+        req: &ChatRequest,
+        cancel: Option<&CancelToken>,
+        usage: &mut UsageTotals,
+    ) -> Result<ChatResponse, LlmError> {
+        self.router.final_chat(w, req, cancel, usage)
     }
 }
 
@@ -519,6 +554,18 @@ impl Router {
         req: &ChatRequest,
         cancel: Option<&CancelToken>,
     ) -> Result<ChatResponse, LlmError> {
+        self.chat_with_usage(w, req, cancel, &mut UsageTotals::default())
+    }
+
+    /// Accumulate usage for this request, including failed attempts, without
+    /// attributing concurrent requests on the same router to this caller.
+    pub fn chat_with_usage(
+        &self,
+        w: Workload,
+        req: &ChatRequest,
+        cancel: Option<&CancelToken>,
+        usage: &mut UsageTotals,
+    ) -> Result<ChatResponse, LlmError> {
         let chain = self.chain_for(w)?;
         let req = self.prepare(w, req);
         self.notify(w, &req);
@@ -530,6 +577,7 @@ impl Router {
                 Self::check(cancel)?;
                 self.take_call(false)?;
                 let result = Self::attempt(model, &req, cancel, None);
+                usage.record_attempt(&result);
                 self.observe_attempt(w, &req, model, &result);
                 match result {
                     Ok(r) if is_empty_answer(&r) && !retried && self.retry_empty_answer => {
@@ -607,6 +655,7 @@ impl Router {
         w: Workload,
         req: &ChatRequest,
         cancel: Option<&CancelToken>,
+        usage: &mut UsageTotals,
     ) -> Result<ChatResponse, LlmError> {
         let chain = self.chain_for(w)?;
         let model = &chain[0];
@@ -615,6 +664,7 @@ impl Router {
         Self::check(cancel)?;
         self.take_call(true)?;
         let result = Self::attempt(model, &req, cancel, None);
+        usage.record_attempt(&result);
         self.observe_attempt(w, &req, model, &result);
         let response = result?;
         if is_empty_answer(&response) {

@@ -31,7 +31,7 @@ use crate::{bridge, bridge_call};
 use hatch_core::time::{fmt_local, to_rfc3339, Timestamp};
 use hatch_core::tokens::estimate_tokens;
 use hatch_core::{CancelToken, Result, Trust};
-use hatch_llm::{ChatMessage, ChatRequest, Router, StreamSink, ToolSpec};
+use hatch_llm::{ChatMessage, ChatRequest, Router, StreamSink, ToolSpec, UsageTotals};
 use hatch_memory::{MemoryStore, SynthesisDoc};
 use hatch_policy::{ActionClass, ApprovalQueue, ApprovalStatus, Gatekeeper};
 use hatch_store::Db;
@@ -517,10 +517,11 @@ impl<'a> Agent<'a> {
             let w = self.config.workload;
             // Buffer candidate text until evidence checks finish. Progress events
             // still stream; completion text is emitted only after the guard.
+            let mut usage = UsageTotals::default();
             let mut result = if let Some(protection) = final_call {
-                protection.chat(w, &req, Some(&cancel))
+                protection.chat_with_usage(w, &req, Some(&cancel), &mut usage)
             } else {
-                self.router.chat_with(w, &req, Some(&cancel))
+                self.router.chat_with_usage(w, &req, Some(&cancel), &mut usage)
             };
             // Both router retries and the agent's empty-answer retry feed
             // into the same decision about spending the reserved call.
@@ -529,34 +530,25 @@ impl<'a> Agent<'a> {
                 && reserved_call().is_none()
                 && result.as_ref().is_err_and(|error| error.is_backend());
             if retried_empty {
-                report.model_calls += 1;
                 req.messages.push(ChatMessage::user(
                     "Output the final answer text directly; do not leave it empty.",
                 ));
-                result = self.router.chat_with(w, &req, Some(&cancel));
+                result = self.router.chat_with_usage(w, &req, Some(&cancel), &mut usage);
             }
             if let (false, Some(protection), Err(error)) =
                 (budget_wrapup, reserved_call(), &result)
             {
                 if !error.is_cancelled() {
-                    if error.is_backend() || error.is_truncated() {
-                        report.model_calls += 1;
-                    }
-                    if let Some(usage) = &error.usage {
-                        add_usage(&mut report.usage, usage);
-                    }
                     budget_wrapup = true;
-                    req.tools.clear();
-                    req.messages
-                        .push(ChatMessage::system(crate::budget_wrapup::INSTRUCTION));
-                    result = protection.chat(w, &req, Some(&cancel));
+                    crate::budget_wrapup::prepare_request(&mut req);
+                    result = protection.chat_with_usage(w, &req, Some(&cancel), &mut usage);
                 }
             }
+            report.model_calls += usage.calls;
+            add_usage(&mut report.usage, &usage.usage());
             let resp = match result {
                 Ok(r) => {
                     if budget_wrapup && !r.tool_calls.is_empty() {
-                        report.model_calls += 1;
-                        add_usage(&mut report.usage, &r.usage);
                         return Ok(crate::budget_wrapup::fallback(
                             self.db, &sessions, session, report, now, &emit,
                         ));
@@ -578,13 +570,7 @@ impl<'a> Agent<'a> {
                 Err(e) if e.is_cancelled() => {
                     return self.finish_cancelled(&sessions, session, report, &cancel, now, &emit)
                 }
-                Err(e) if budget_wrapup => {
-                    if let Some(usage) = e.usage {
-                        add_usage(&mut report.usage, &usage);
-                    }
-                    if self.router.budget_exhausted() {
-                        report.model_calls += 1;
-                    }
+                Err(_) if budget_wrapup => {
                     return Ok(crate::budget_wrapup::fallback(
                         self.db, &sessions, session, report, now, &emit,
                     ));
@@ -596,10 +582,6 @@ impl<'a> Agent<'a> {
                     return Ok(report);
                 }
                 Err(e) if e.is_truncated() => {
-                    report.model_calls += 1;
-                    if let Some(usage) = e.usage {
-                        add_usage(&mut report.usage, &usage);
-                    }
                     if !retried_truncation
                         && !tools_off
                         && remaining > 1
@@ -628,7 +610,6 @@ impl<'a> Agent<'a> {
                 }
                 // An empty answer mid-turn earns a nudge and another step.
                 Err(e) if e.is_backend() && !tools_off => {
-                    report.model_calls += 1;
                     sessions.append(
                         session,
                         &ChatMessage::user(
@@ -654,8 +635,6 @@ impl<'a> Agent<'a> {
                     return Ok(report);
                 }
             };
-            report.model_calls += 1;
-            add_usage(&mut report.usage, &resp.usage);
             if let Some(sink) = on_delta.as_mut() {
                 for call in &resp.tool_calls {
                     sink(hatch_llm::StreamEvent::ToolCallStarted {
@@ -1087,13 +1066,15 @@ impl<'a> Agent<'a> {
                     return Ok(report);
                 }
             }
-            if self.config.yield_on_approval {
+            if self.config.yield_on_approval || self.config.yield_on_approval_kind.is_some() {
                 let queue = ApprovalQueue::new(self.db);
                 for id in &report.approvals {
                     let approval = queue.get(id)?;
                     if approval.status == ApprovalStatus::Pending
                         && approval.origin == origin
                         && approval.turn_id == turn_id
+                        && (self.config.yield_on_approval
+                            || self.config.yield_on_approval_kind == Some(approval.kind.as_str()))
                     {
                         report.stop = StopReason::AwaitingApproval;
                         return Ok(report);
