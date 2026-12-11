@@ -4,7 +4,7 @@ mod common;
 use common::{call, Harness};
 use hatch_agent::{AgentConfig, StopReason};
 use hatch_llm::scripted::ScriptedModel;
-use hatch_llm::{ChatResponse, LlmError, Router};
+use hatch_llm::{ChatResponse, LlmError, Role, Router, Usage};
 use hatch_policy::{ApprovalQueue, ApprovalStatus};
 use serde_json::json;
 use std::sync::Arc;
@@ -36,6 +36,10 @@ fn provider_retry_cannot_spend_the_reserved_attempt() {
     assert_eq!(requests.len(), 3);
     assert!(!requests[1].tools.is_empty());
     assert!(requests[2].tools.is_empty());
+    assert_eq!(requests[2].messages[0].role, Role::System);
+    assert!(requests[2].messages[0].text_content().contains("This is the last available model call"));
+    assert!(requests[2].messages[1..].iter().all(|message| message.role != Role::System));
+    assert_eq!(report.model_calls, 3);
     assert!(matches!(report.stop, StopReason::Budget(_)));
     assert_eq!(report.tool_calls, ["memory_search"]);
     assert_eq!(
@@ -48,15 +52,11 @@ fn provider_retry_cannot_spend_the_reserved_attempt() {
 #[test]
 fn empty_final_step_retry_uses_the_same_reserved_attempt() {
     let answer = "已查找交接记录，尚未完成后续交付。";
+    let mut empty = ChatResponse::text("");
+    empty.usage = Usage { completion_tokens: 7, reasoning_tokens: 5, ..Usage::default() };
     let model = Arc::new(ScriptedModel::ok(
         "empty-final-step",
-        vec![
-            lookup(),
-            ChatResponse::text(""),
-            ChatResponse::text(""),
-            ChatResponse::text(""),
-            ChatResponse::text(answer),
-        ],
+        vec![lookup(), empty.clone(), empty.clone(), empty, ChatResponse::text(answer)],
     ));
     let (report, _) = Harness::new().run(
         Router::single(model.clone()).with_max_calls(5),
@@ -65,6 +65,9 @@ fn empty_final_step_retry_uses_the_same_reserved_attempt() {
     );
     let requests = model.requests();
     assert_eq!(requests.len(), 5);
+    assert_eq!(report.model_calls, 5);
+    assert_eq!(report.usage.completion_tokens, 21);
+    assert_eq!(report.usage.reasoning_tokens, 15);
     assert!(requests[4].tools.is_empty());
     assert!(requests[4].messages.iter().any(|message| {
         message.text_content().contains("This is the last available model call")

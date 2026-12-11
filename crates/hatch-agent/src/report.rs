@@ -37,7 +37,7 @@ pub struct TurnReport {
     /// A background compaction job was requested for this session. The
     /// turn itself ran with the full history; the summary lands next turn.
     pub compaction_requested: bool,
-    /// Model calls that returned an answer in this turn.
+    /// Provider attempts in the main loop, plus turn-end grader requests.
     pub model_calls: u64,
     pub usage: Usage,
     /// Per-layer estimated token counts of the last assembled context
