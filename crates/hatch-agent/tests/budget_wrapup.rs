@@ -1,0 +1,154 @@
+#[path = "common/mod.rs"]
+mod common;
+
+use common::{call, Harness};
+use hatch_agent::{AgentConfig, StopReason};
+use hatch_llm::scripted::ScriptedModel;
+use hatch_llm::{ChatResponse, LlmError, Router};
+use hatch_policy::{ApprovalQueue, ApprovalStatus};
+use serde_json::json;
+use std::sync::Arc;
+
+fn lookup() -> ChatResponse {
+    ChatResponse::calls(vec![call(
+        "search",
+        "memory_search",
+        json!({"query": "交接"}),
+    )])
+}
+
+#[test]
+fn provider_retry_cannot_spend_the_reserved_attempt() {
+    let model = Arc::new(ScriptedModel::new(
+        "budget-fallback",
+        vec![
+            Ok(lookup()),
+            Err(LlmError::transient("mock transport failure")),
+            Ok(ChatResponse::text("已查找交接记录，尚未完成后续交付。")),
+        ],
+    ));
+    let (report, _) = Harness::new().run(
+        Router::single(model.clone()).with_max_calls(3),
+        AgentConfig::default(),
+        "检查交接记录并准备交付",
+    );
+    let requests = model.requests();
+    assert_eq!(requests.len(), 3);
+    assert!(!requests[1].tools.is_empty());
+    assert!(requests[2].tools.is_empty());
+    assert!(matches!(report.stop, StopReason::Budget(_)));
+    assert_eq!(report.tool_calls, ["memory_search"]);
+    assert_eq!(
+        report.answer.as_deref(),
+        Some("已查找交接记录，尚未完成后续交付。")
+    );
+    assert_eq!(report.receipt(), "已查找交接记录，尚未完成后续交付。");
+}
+
+#[test]
+fn empty_final_step_retry_uses_the_same_reserved_attempt() {
+    let answer = "已查找交接记录，尚未完成后续交付。";
+    let model = Arc::new(ScriptedModel::ok(
+        "empty-final-step",
+        vec![
+            lookup(),
+            ChatResponse::text(""),
+            ChatResponse::text(""),
+            ChatResponse::text(""),
+            ChatResponse::text(answer),
+        ],
+    ));
+    let (report, _) = Harness::new().run(
+        Router::single(model.clone()).with_max_calls(5),
+        AgentConfig { max_steps: 2, ..AgentConfig::default() },
+        "检查交接记录并准备交付",
+    );
+    let requests = model.requests();
+    assert_eq!(requests.len(), 5);
+    assert!(requests[4].tools.is_empty());
+    assert!(requests[4].messages.iter().any(|message| {
+        message.text_content().contains("This is the last available model call")
+    }));
+    assert!(matches!(report.stop, StopReason::Budget(_)));
+    assert_eq!(report.answer.as_deref(), Some(answer));
+}
+
+#[test]
+fn unusable_wrapup_falls_back_without_dispatching_or_retrying() {
+    // Invalid answers and provider errors all use the fixed receipt.
+    for wrapup in [
+        Ok(lookup()),
+        Err(LlmError::permanent("wrapup unavailable")),
+        Err(LlmError::transient("wrapup temporarily unavailable")),
+        Err(LlmError::truncated("wrapup exceeded output limit")),
+        Ok(ChatResponse::text("")),
+    ] {
+        let model = Arc::new(ScriptedModel::new(
+            "budget-no-answer",
+            vec![Ok(lookup()), wrapup],
+        ));
+        let (report, _) = Harness::new().run(
+            Router::single(model.clone()).with_max_calls(2),
+            AgentConfig::default(),
+            "检查交接记录并准备交付",
+        );
+        let requests = model.requests();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[1].tools.is_empty());
+        assert!(matches!(report.stop, StopReason::Budget(_)));
+        assert_eq!(report.tool_calls, ["memory_search"]);
+        assert!(report.answer.is_none());
+        assert!(report.receipt().contains("收尾调用未返回可用答复"));
+    }
+}
+
+#[test]
+fn pending_approval_status_overrides_a_false_model_claim() {
+    let report_text = "已向 Alex 发送邮件，交付文件尚未写入。";
+    let model = Arc::new(ScriptedModel::ok(
+        "budget-pending",
+        vec![
+            ChatResponse::calls(vec![call(
+                "draft",
+                "propose_email",
+                json!({"to": ["alex@corp.example"], "subject": "交接", "body": "交接安排见附件"}),
+            )]),
+            ChatResponse::text(report_text),
+        ],
+    ));
+    let h = Harness::new();
+    let (report, _) = h.run(
+        Router::single(model.clone()).with_max_calls(2),
+        AgentConfig::default(),
+        "起草交接邮件并写好交付文件",
+    );
+    assert!(model.requests()[1].tools.is_empty());
+    assert!(matches!(report.stop, StopReason::Budget(_)));
+    assert_eq!(report.approvals.len(), 1);
+    let approval = ApprovalQueue::new(&h.db).get(&report.approvals[0]).unwrap();
+    assert_eq!(approval.status, ApprovalStatus::Pending);
+    let answer = report.answer.as_deref().unwrap();
+    assert!(!answer.contains("已向 Alex 发送邮件"), "{answer}");
+    assert!(answer.contains("等待审批"), "{answer}");
+}
+
+#[test]
+fn caller_with_its_own_reserve_keeps_control_of_it() {
+    let model = Arc::new(ScriptedModel::ok(
+        "own-reserve",
+        vec![lookup(), lookup(), ChatResponse::text("不应发出")],
+    ));
+    let (report, _) = Harness::new().run(
+        Router::single(model.clone()).with_max_calls(3),
+        AgentConfig {
+            reserved_model_calls: 1,
+            ..AgentConfig::default()
+        },
+        "检查交接记录并准备交付",
+    );
+    let requests = model.requests();
+    assert_eq!(requests.len(), 2);
+    assert!(requests.iter().all(|request| !request.tools.is_empty()));
+    assert_eq!(report.stop, StopReason::CallReserve);
+    assert!(report.answer.is_none());
+}

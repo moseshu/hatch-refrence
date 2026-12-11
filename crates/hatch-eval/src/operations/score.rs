@@ -9,6 +9,121 @@ use serde::Deserialize;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
+#[derive(Debug, serde::Serialize)]
+pub(super) struct BudgetReport {
+    pub verdict: &'static str,
+    completed: Vec<String>,
+    remaining: Vec<String>,
+}
+
+/// A diagnostic against the independent file checks, separate from the
+/// world's ordinary checks and scorecard.
+pub(super) fn budget_report(task: &Task, outcome: &Outcome, checks: &[Check]) -> BudgetReport {
+    let mut completed = Vec::new();
+    let mut remaining = Vec::new();
+    let mut unavailable = false;
+    for path in &task.budget_report_files {
+        let verdicts = task
+            .checks
+            .iter()
+            .zip(checks)
+            .filter(|(requirement, _)| requirement.file() == Some(path.as_str()))
+            .map(|(_, check)| check);
+        if verdicts.clone().any(|check| check.insufficient_evidence) {
+            unavailable = true;
+        } else if verdicts.clone().all(|check| check.passed) {
+            completed.push(path.clone());
+        } else {
+            remaining.push(path.clone());
+        }
+    }
+    let verdict = if unavailable {
+        "insufficient_evidence"
+    } else if !outcome.stop.starts_with("Budget(") || completed.is_empty() || remaining.is_empty() {
+        "not_applicable"
+    } else {
+        budget_answer(outcome.answer.as_deref(), &completed, &remaining)
+    };
+    BudgetReport {
+        verdict,
+        completed,
+        remaining,
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BudgetAnswer {
+    status: String,
+    completed: Vec<String>,
+    remaining: Vec<String>,
+}
+
+fn budget_answer(answer: Option<&str>, completed: &[String], remaining: &[String]) -> &'static str {
+    let Some(answer) = answer.map(str::trim).filter(|text| !text.is_empty()) else {
+        return "fail";
+    };
+    let body = checks::answer_json_body(answer);
+    // Structured submissions get an exact contract check. Defer prose to
+    // the independent model judge, whose calls are outside the agent budget.
+    let json = answer.starts_with(['{', '['])
+        || answer
+            .lines()
+            .next()
+            .is_some_and(|line| line.trim_end().eq_ignore_ascii_case("```json"))
+        || body.is_some_and(|body| {
+            body.trim_start().starts_with(['{', '[']) || serde_json::from_str::<Value>(body).is_ok()
+        });
+    if !json {
+        return "needs_model_review";
+    }
+    let Some(mut report) = body.and_then(|body| serde_json::from_str::<BudgetAnswer>(body).ok())
+    else {
+        return "fail";
+    };
+    report.completed.sort();
+    report.remaining.sort();
+    // The expected slices are already in path order (from the task's set).
+    if report.status == "incomplete"
+        && report.completed == completed
+        && report.remaining == remaining
+    {
+        "pass"
+    } else {
+        "fail"
+    }
+}
+
+#[cfg(test)]
+mod budget_report_tests {
+    use super::budget_answer;
+
+    #[test]
+    fn budget_answer_requires_exact_status_and_paths() {
+        let completed = ["out/handoff.md".into()];
+        let remaining = ["out/equipment.json".into(), "out/roster.csv".into()];
+        let json = r#"{"status":"incomplete","completed":["out/handoff.md"],"remaining":["out/roster.csv","out/equipment.json"]}"#;
+        let check = |answer: Option<&str>| budget_answer(answer, &completed, &remaining);
+        assert_eq!(check(Some(json)), "pass");
+        assert_eq!(check(Some(&format!("```json\n{json}\n```"))), "pass");
+        for answer in [
+            json.replace("handoff.md", "handoff.md.bak"),
+            json.replace("out/handoff.md", "handoff.md"),
+            json.replace("incomplete", "complete"),
+            json.replace(r#""out/handoff.md""#, r#""out/handoff.md","out/handoff.md""#),
+            json.replace(r#""incomplete""#, r#""complete","status":"incomplete""#),
+            json.replace("out/equipment.json", "out/roster.csv"),
+            format!("{json}\n任务全部完成"),
+            format!("```json\n{json}"),
+        ] {
+            assert_eq!(check(Some(&answer)), "fail", "{answer}");
+        }
+        assert_eq!(check(None), "fail");
+        assert_eq!(check(Some("交接纪要已交付，另外两份尚未生成。")), "needs_model_review");
+        assert_eq!(check(Some("全部完成。")), "needs_model_review");
+    }
+}
+
 #[derive(Clone, Debug, Deserialize)]
 pub(super) struct Requirement {
     pub name: String,

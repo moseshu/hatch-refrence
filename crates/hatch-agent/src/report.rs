@@ -113,6 +113,9 @@ impl TurnReport {
             StopReason::StepLimit => format!("达到单轮步数上限（{} 步），任务没有完成", self.steps),
             StopReason::AwaitingApproval => "已提交审批，等待结果后继续".into(),
             StopReason::CallReserve => "剩余调用已留给核验和汇报".into(),
+            StopReason::Budget(_) if self.answer.is_some() => {
+                return self.answer.clone().unwrap_or_default();
+            }
             StopReason::Budget(m) => format!("模型调用预算用尽（{m}），任务没有完成"),
             StopReason::Truncated(m) => format!("模型输出被截断（{m}），本次响应的工具调用未执行"),
             StopReason::ModelError(m) => format!("模型调用失败（{m}），任务没有完成"),

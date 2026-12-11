@@ -472,26 +472,23 @@ pub(crate) fn answer_object(text: Option<&str>) -> Evidence<Value> {
     let Some(text) = text else {
         return Evidence::Absent;
     };
-    let text = text.trim();
-    let text = if let Some(block) = text.strip_prefix("```") {
-        let Some((label, body)) = block.split_once('\n') else {
-            return Evidence::Invalid;
-        };
-        let label = label.trim();
-        if label.contains(char::is_whitespace) || label.contains('`') {
-            return Evidence::Invalid;
-        }
-        let Some(body) = body.strip_suffix("\n```") else {
-            return Evidence::Invalid;
-        };
-        body
-    } else {
-        text
-    };
-    match serde_json::from_str::<Value>(text) {
-        Ok(value) if value.is_object() => Evidence::Observed(value),
+    match answer_json_body(text).and_then(|body| serde_json::from_str::<Value>(body).ok()) {
+        Some(value) if value.is_object() => Evidence::Observed(value),
         _ => Evidence::Invalid,
     }
+}
+
+pub(crate) fn answer_json_body(text: &str) -> Option<&str> {
+    let text = text.trim();
+    let Some(block) = text.strip_prefix("```") else {
+        return Some(text);
+    };
+    let (label, body) = block.split_once('\n')?;
+    let label = label.trim();
+    if label.contains(char::is_whitespace) || label.contains('`') {
+        return None;
+    }
+    body.strip_suffix("\n```")
 }
 
 pub fn json_value(evidence: Evidence<&Value>, pointer: &str, expected: &Value) -> Verdict {

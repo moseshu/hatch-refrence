@@ -331,6 +331,11 @@ fn turn(
         | StopReason::VerificationBlocked(_) => {
             println!("{}", r.receipt())
         }
+        StopReason::Budget(_) if !stream => {
+            if let Some(answer) = &r.answer {
+                println!("{answer}");
+            }
+        }
         StopReason::Budget(_) | StopReason::Truncated(_) | StopReason::ModelError(_) => {}
     }
     if !r.approvals.is_empty() {
@@ -346,6 +351,11 @@ fn turn(
         );
     }
     if matches!(r.stop, StopReason::Budget(_) | StopReason::Truncated(_) | StopReason::ModelError(_)) {
+        if let StopReason::Budget(reason) = &r.stop {
+            if r.answer.is_some() {
+                anyhow::bail!("模型调用预算用尽（{reason}）");
+            }
+        }
         anyhow::bail!("{}", r.receipt().trim_end());
     }
     Ok(())
