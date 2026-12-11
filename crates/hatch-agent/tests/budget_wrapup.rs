@@ -2,7 +2,7 @@
 mod common;
 
 use common::{call, Harness};
-use hatch_agent::{AgentConfig, StopReason};
+use hatch_agent::{Agent, AgentConfig, SessionStore, StopReason};
 use hatch_llm::scripted::ScriptedModel;
 use hatch_llm::{ChatResponse, LlmError, Role, Router, Usage};
 use hatch_policy::{ApprovalQueue, ApprovalStatus};
@@ -38,7 +38,12 @@ fn provider_retry_cannot_spend_the_reserved_attempt() {
     assert!(requests[2].tools.is_empty());
     assert_eq!(requests[2].messages[0].role, Role::System);
     assert!(requests[2].messages[0].text_content().contains("This is the last available model call"));
-    assert!(requests[2].messages[1..].iter().all(|message| message.role != Role::System));
+    assert_eq!(requests[2].messages.len(), 2);
+    assert_eq!(requests[2].messages[1].role, Role::User);
+    assert!(requests[2].messages.iter().all(|message| {
+        message.tool_calls.is_empty() && message.tool_call_id.is_none()
+    }));
+    assert!(requests[2].messages[1].text_content().contains("Tool result (memory_search)"));
     assert_eq!(report.model_calls, 3);
     assert!(matches!(report.stop, StopReason::Budget(_)));
     assert_eq!(report.tool_calls, ["memory_search"]);
@@ -126,6 +131,10 @@ fn pending_approval_status_overrides_a_false_model_claim() {
         "起草交接邮件并写好交付文件",
     );
     assert!(model.requests()[1].tools.is_empty());
+    // The tool result names only the approval ID; the record says what it is.
+    let record = model.requests()[1].messages[1].text_content();
+    assert!(record.contains("Approval targets [trust=system]"), "{record}");
+    assert!(record.contains("(send_email): 发送邮件：交接"), "{record}");
     assert!(matches!(report.stop, StopReason::Budget(_)));
     assert_eq!(report.approvals.len(), 1);
     let approval = ApprovalQueue::new(&h.db).get(&report.approvals[0]).unwrap();
@@ -154,4 +163,66 @@ fn caller_with_its_own_reserve_keeps_control_of_it() {
     assert!(requests.iter().all(|request| !request.tools.is_empty()));
     assert_eq!(report.stop, StopReason::CallReserve);
     assert!(report.answer.is_none());
+}
+
+#[test]
+fn approval_ledger_belongs_to_the_current_transport_chat() {
+    let harness = Harness::new();
+    let subject = "confidential other-session email subject";
+    let config = || AgentConfig {
+        origin: Some("transport:pipe".into()),
+        ..AgentConfig::default()
+    };
+    let create_draft = Arc::new(ScriptedModel::ok(
+        "create-draft",
+        vec![
+            ChatResponse::calls(vec![call(
+                "draft",
+                "propose_email",
+                json!({"to": ["alex@corp.example"], "subject": subject, "body": "draft"}),
+            )]),
+            ChatResponse::text("Draft queued."),
+        ],
+    ));
+    let (draft, original) =
+        harness.run(Router::single(create_draft), config(), "起草一封私有邮件");
+    assert_eq!(draft.approvals.len(), 1);
+
+    let check = |session: &str, expect_ledger: bool, expect_subject: bool| {
+        let model = Arc::new(ScriptedModel::ok(
+            "report",
+            vec![lookup(), ChatResponse::text("搜索已完成。")],
+        ));
+        let router = Router::single(model.clone()).with_max_calls(2);
+        let agent = Agent {
+            db: &harness.db,
+            router: &router,
+            tools: &harness.tools,
+            executors: &harness.exec,
+            gate: &harness.gate,
+            config: config(),
+        };
+        let report = agent.run_turn(session, "查交接", &hatch_core::time::now()).unwrap();
+        assert!(matches!(report.stop, StopReason::Budget(_)));
+        let requests = model.requests();
+        let ledger_entry = format!("{} (send_email): pending", draft.approvals[0]);
+        assert!(!requests[0].tools.is_empty());
+        assert_eq!(requests[0].messages[0].text_content().contains(&ledger_entry), expect_ledger);
+        assert!(!requests[0].messages[0].text_content().contains(subject));
+
+        assert!(requests[1].tools.is_empty());
+        let messages = &requests[1].messages;
+        assert_eq!(messages.iter().any(|m| m.text_content().contains(subject)), expect_subject);
+        assert_eq!(messages[0].text_content().contains(&ledger_entry), expect_ledger);
+        assert_eq!(
+            messages.iter().any(|m| m.text_content().contains("Approval targets [trust=system]")),
+            expect_ledger
+        );
+    };
+    let sessions = SessionStore::new(&harness.db);
+    let now = hatch_core::time::now();
+    check(&sessions.create("different chat", &now).unwrap(), false, false);
+    // Forking copies the old conversation but never imports its live approvals.
+    check(&sessions.fork(&original, &now).unwrap(), false, true);
+    check(&original, true, true);
 }

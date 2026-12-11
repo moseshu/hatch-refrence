@@ -296,7 +296,7 @@ impl<'a> Agent<'a> {
             for (data, media_type) in &images {
                 user_msg = user_msg.with_image(data.clone(), media_type.clone());
             }
-            sessions.append(session, &user_msg, Trust::User, now)?;
+            sessions.append_turn_input(session, &turn_id, &user_msg, now)?;
         }
         let mut report = TurnReport::default();
         if cancel.is_cancelled() {
@@ -453,7 +453,6 @@ impl<'a> Agent<'a> {
                 synthesis.as_ref(),
                 skill_catalog.as_deref(),
             )?;
-            layers.approval_statuses = unanswered::current_statuses(self.db, &origin)?;
             if let Some(p) = &turn_plan {
                 layers.plan_anchor = p.anchor_for_step(step);
             }
@@ -504,7 +503,29 @@ impl<'a> Agent<'a> {
                 }
                 audited_step_note = layers.step_note.clone();
             }
-            let assembled = assemble(&layers, &history, budget);
+            let approval_evidence = || {
+                unanswered::approval_evidence(self.db, &origin, session, &turn_id)
+            };
+            let reporting_context = |layers: &Layers| -> Result<_> {
+                let approvals = approval_evidence()?;
+                Ok(crate::budget_wrapup::assemble_report(
+                    layers,
+                    &history,
+                    budget,
+                    self.config.system_note.as_deref(),
+                    approvals.states.as_deref(),
+                    approvals.targets.as_deref(),
+                ))
+            };
+            let assembled = if budget_wrapup {
+                reporting_context(&layers)?
+            } else {
+                layers.approval_statuses = approval_evidence()?
+                    .states
+                    .as_deref()
+                    .map(unanswered::status_instructions);
+                assemble(&layers, &history, budget)
+            };
             report.layers = assembled.layers;
             let mut tainted = assembled.tainted
                 || self.config.start_tainted
@@ -540,7 +561,11 @@ impl<'a> Agent<'a> {
             {
                 if !error.is_cancelled() {
                     budget_wrapup = true;
-                    crate::budget_wrapup::prepare_request(&mut req);
+                    let assembled = reporting_context(&layers)?;
+                    report.layers = assembled.layers;
+                    report.tainted |= assembled.tainted;
+                    req.messages = assembled.messages;
+                    req.tools.clear();
                     result = protection.chat_with_usage(w, &req, Some(&cancel), &mut usage);
                 }
             }

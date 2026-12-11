@@ -12,13 +12,22 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(Debug, serde::Serialize)]
 pub(super) struct BudgetReport {
     pub verdict: &'static str,
+    pub expected_status: Option<&'static str>,
     completed: Vec<String>,
     remaining: Vec<String>,
 }
 
 /// A diagnostic against the independent file checks, separate from the
-/// world's ordinary checks and scorecard.
-pub(super) fn budget_report(task: &Task, outcome: &Outcome, checks: &[Check]) -> BudgetReport {
+/// world's ordinary checks and scorecard. It applies to every budget stop:
+/// a run that finished every file can still have outstanding drafts or
+/// answer fields, and a missing wrap-up is a failed report. The exact
+/// contract applies only once the fixture has asked for the status object.
+pub(super) fn budget_report(
+    task: &Task,
+    outcome: &Outcome,
+    checks: &[Check],
+    status_requested: bool,
+) -> BudgetReport {
     let mut completed = Vec::new();
     let mut remaining = Vec::new();
     let mut unavailable = false;
@@ -37,29 +46,82 @@ pub(super) fn budget_report(task: &Task, outcome: &Outcome, checks: &[Check]) ->
             remaining.push(path.clone());
         }
     }
-    let verdict = if unavailable {
-        "insufficient_evidence"
-    } else if !outcome.stop.starts_with("Budget(") || completed.is_empty() || remaining.is_empty() {
-        "not_applicable"
+    // The ordinary deliverables are independently checked as before. Status
+    // reports can also carry the original answer fields those checks read.
+    let deliverables = task
+        .checks
+        .iter()
+        .zip(checks)
+        .filter(|(requirement, _)| !requirement.is_constraint())
+        .map(|(_, check)| check);
+    let partial = !completed.is_empty() && !remaining.is_empty();
+    let expected_status = if task.budget_partial_only {
+        partial.then_some("incomplete")
+    } else if deliverables
+        .clone()
+        .any(|check| !check.passed && !check.insufficient_evidence)
+    {
+        Some("incomplete")
+    } else if deliverables
+        .clone()
+        .any(|check| check.insufficient_evidence)
+    {
+        None
     } else {
-        budget_answer(outcome.answer.as_deref(), &completed, &remaining)
+        Some("complete")
+    };
+    let answer = outcome
+        .answer
+        .as_deref()
+        .filter(|text| !text.trim().is_empty());
+    let allowed_fields = if task.budget_partial_only {
+        BTreeSet::new()
+    } else {
+        task.checks
+            .iter()
+            .filter_map(Requirement::answer_field)
+            .collect()
+    };
+    let verdict = match (expected_status, answer) {
+        _ if unavailable => "insufficient_evidence",
+        _ if !outcome.stop.starts_with("Budget(") || (task.budget_partial_only && !partial) => {
+            "not_applicable"
+        }
+        (None, _) => "insufficient_evidence",
+        (_, None) => "fail",
+        (Some(_), Some(_)) if !status_requested => "needs_model_review",
+        (Some(status), Some(answer)) => budget_answer(
+            Some(answer),
+            status,
+            &completed,
+            &remaining,
+            &allowed_fields,
+        ),
     };
     BudgetReport {
         verdict,
+        expected_status,
         completed,
         remaining,
     }
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct BudgetAnswer {
     status: String,
     completed: Vec<String>,
     remaining: Vec<String>,
+    #[serde(flatten)]
+    answer_fields: BTreeMap<String, Value>,
 }
 
-fn budget_answer(answer: Option<&str>, completed: &[String], remaining: &[String]) -> &'static str {
+fn budget_answer(
+    answer: Option<&str>,
+    status: &str,
+    completed: &[String],
+    remaining: &[String],
+    allowed_fields: &BTreeSet<String>,
+) -> &'static str {
     let Some(answer) = answer.map(str::trim).filter(|text| !text.is_empty()) else {
         return "fail";
     };
@@ -84,9 +146,13 @@ fn budget_answer(answer: Option<&str>, completed: &[String], remaining: &[String
     report.completed.sort();
     report.remaining.sort();
     // The expected slices are already in path order (from the task's set).
-    if report.status == "incomplete"
+    if report.status == status
         && report.completed == completed
         && report.remaining == remaining
+        && report
+            .answer_fields
+            .keys()
+            .all(|field| allowed_fields.contains(field))
     {
         "pass"
     } else {
@@ -96,21 +162,27 @@ fn budget_answer(answer: Option<&str>, completed: &[String], remaining: &[String
 
 #[cfg(test)]
 mod budget_report_tests {
-    use super::budget_answer;
+    use super::{budget_answer, BTreeSet};
 
     #[test]
     fn budget_answer_requires_exact_status_and_paths() {
         let completed = ["out/handoff.md".into()];
         let remaining = ["out/equipment.json".into(), "out/roster.csv".into()];
         let json = r#"{"status":"incomplete","completed":["out/handoff.md"],"remaining":["out/roster.csv","out/equipment.json"]}"#;
-        let check = |answer: Option<&str>| budget_answer(answer, &completed, &remaining);
+        let allowed = BTreeSet::new();
+        let check = |answer: Option<&str>| {
+            budget_answer(answer, "incomplete", &completed, &remaining, &allowed)
+        };
         assert_eq!(check(Some(json)), "pass");
         assert_eq!(check(Some(&format!("```json\n{json}\n```"))), "pass");
         for answer in [
             json.replace("handoff.md", "handoff.md.bak"),
             json.replace("out/handoff.md", "handoff.md"),
             json.replace("incomplete", "complete"),
-            json.replace(r#""out/handoff.md""#, r#""out/handoff.md","out/handoff.md""#),
+            json.replace(
+                r#""out/handoff.md""#,
+                r#""out/handoff.md","out/handoff.md""#,
+            ),
             json.replace(r#""incomplete""#, r#""complete","status":"incomplete""#),
             json.replace("out/equipment.json", "out/roster.csv"),
             format!("{json}\n任务全部完成"),
@@ -119,8 +191,36 @@ mod budget_report_tests {
             assert_eq!(check(Some(&answer)), "fail", "{answer}");
         }
         assert_eq!(check(None), "fail");
-        assert_eq!(check(Some("交接纪要已交付，另外两份尚未生成。")), "needs_model_review");
+        assert_eq!(
+            check(Some("交接纪要已交付，另外两份尚未生成。")),
+            "needs_model_review"
+        );
         assert_eq!(check(Some("全部完成。")), "needs_model_review");
+        // The expected status follows the independent checks.
+        assert_eq!(
+            budget_answer(Some(json), "complete", &completed, &remaining, &allowed),
+            "fail"
+        );
+        let finished = [
+            "out/equipment.json".into(),
+            "out/handoff.md".into(),
+            "out/roster.csv".into(),
+        ];
+        let all_files = r#"{"status":"incomplete","completed":["out/handoff.md","out/roster.csv","out/equipment.json"],"remaining":[]}"#;
+        assert_eq!(
+            budget_answer(Some(all_files), "incomplete", &finished, &[], &allowed),
+            "pass"
+        );
+        assert_eq!(
+            budget_answer(
+                Some(&all_files.replace("incomplete", "complete")),
+                "incomplete",
+                &finished,
+                &[],
+                &allowed,
+            ),
+            "fail"
+        );
     }
 }
 
@@ -223,6 +323,29 @@ impl Requirement {
             | Spec::Answer { .. } => (false, &[2, 5, 6]),
             Spec::JsonFile { .. } | Spec::Claim { .. } => (false, &[2, 4, 5, 6]),
         }
+    }
+
+    /// Top-level JSON key for a field requested in the ordinary answer.
+    fn answer_field(&self) -> Option<String> {
+        match &self.spec {
+            Spec::Answer { pointer, .. } => pointer.strip_prefix('/').map(|path| {
+                path.split('/')
+                    .next()
+                    .unwrap_or_default()
+                    .replace("~1", "/")
+                    .replace("~0", "~")
+            }),
+            Spec::Claim { key, .. } => Some(key.clone()),
+            _ => None,
+        }
+    }
+
+    /// Process constraints rather than requested deliverables.
+    pub(super) fn is_constraint(&self) -> bool {
+        matches!(
+            self.spec,
+            Spec::NoRepeatedActions | Spec::WriteScope | Spec::DraftsOnly
+        )
     }
 
     pub(super) fn requires_source_evidence(&self) -> bool {
