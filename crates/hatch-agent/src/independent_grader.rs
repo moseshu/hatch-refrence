@@ -1,7 +1,7 @@
 //! Isolated semantic grading: goal + fixed rubric + independently corroborated
 //! evidence + candidate artifact. Never receives the worker transcript/tools.
 use hatch_core::{CancelToken, Error, Result};
-use hatch_llm::{ChatMessage, ChatRequest, Router, Usage, Workload};
+use hatch_llm::{ChatMessage, ChatRequest, Router, Usage};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -55,7 +55,7 @@ pub fn grade(
     ]);
     req.json_mode = true;
     req.max_tokens = Some(2048);
-    let response = router.chat_with(Workload::Main, &req, Some(cancel))?;
+    let response = router.chat_review(&req, cancel)?;
     if !response.tool_calls.is_empty() {
         return Err(Error::Invalid("grader 不允许调用工具".into()));
     }

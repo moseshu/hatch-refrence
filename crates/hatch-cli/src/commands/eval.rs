@@ -229,6 +229,7 @@ fn live_configuration(home: Option<&Path>) -> Result<serde_json::Value> {
         "verification_mode": hatch_plan::verification::VerificationMode::configured()?.as_str(),
         "configured_limits": {
             "max_calls": config.limits.max_calls_per_run,
+            "max_output_tokens_per_run": config.limits.max_output_tokens_per_run,
             "max_tokens": config.limits.max_tokens,
             "scheduler_max_calls_per_job": config.scheduler.max_calls_per_job,
             "reasoning_effort": config.limits.effective_reasoning_effort(),

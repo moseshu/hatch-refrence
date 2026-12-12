@@ -274,6 +274,9 @@ pub fn build_router(config: &AppConfig, home: &Path, limits: Limits) -> Result<R
     if let Some(n) = limits.max_calls {
         router = router.with_max_calls(n);
     }
+    if let Some(limit) = config.limits.max_output_tokens_per_run {
+        router = router.with_max_output_tokens(limit);
+    }
     if let Some(t) = limits.max_tokens {
         router = router.with_default_max_tokens(t);
     }

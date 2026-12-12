@@ -118,6 +118,8 @@ impl Default for FeedSection {
 #[serde(default)]
 pub struct LimitsConfig {
     pub max_calls_per_run: Option<u64>,
+    /// Cumulative task output across attempts, including the final report.
+    pub max_output_tokens_per_run: Option<u64>,
     /// Output cap per call. Reasoning models count hidden reasoning against it,
     /// so this must leave room for thinking *and* the answer.
     pub max_tokens: Option<u32>,
@@ -131,6 +133,7 @@ impl Default for LimitsConfig {
     fn default() -> Self {
         LimitsConfig {
             max_calls_per_run: Some(100),
+            max_output_tokens_per_run: None,
             max_tokens: Some(4_096),
             reasoning_effort: None,
             stream: false,
@@ -868,6 +871,9 @@ mod tests {
         assert_eq!(c.models[0].provider, "openai_compatible");
         assert_eq!(c.mail.imap_host, "imap.126.com");
         assert_eq!(c.limits.max_calls_per_run, Some(100));
+        assert_eq!(c.limits.max_output_tokens_per_run, None);
+        let custom = AppConfig::parse("[limits]\nmax_output_tokens_per_run = 1200\n").unwrap();
+        assert_eq!(custom.limits.max_output_tokens_per_run, Some(1200));
         assert_eq!(c.limits.max_tokens, Some(4_096));
         assert_eq!(c.browser.launch_timeout_secs, 30);
         assert!(!EXAMPLE.contains("sk-"), "example must not contain keys");

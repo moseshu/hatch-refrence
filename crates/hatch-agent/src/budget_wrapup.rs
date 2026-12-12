@@ -122,8 +122,13 @@ pub(crate) fn assemble_report(
     assembled
 }
 
-pub(crate) fn stop() -> StopReason {
-    StopReason::Budget("最后一次模型调用用于汇报进度".into())
+pub(crate) fn stop(output_limited: bool) -> StopReason {
+    let reason = if output_limited {
+        "已用累计输出 token 预算的预留额度汇报进度"
+    } else {
+        "最后一次模型调用用于汇报进度"
+    };
+    StopReason::Budget(reason.into())
 }
 
 pub(crate) fn fallback(
@@ -133,8 +138,14 @@ pub(crate) fn fallback(
     mut report: TurnReport,
     now: &Timestamp,
     emit: &impl Fn(ProgressKind, String),
+    output_limited: bool,
 ) -> TurnReport {
-    report.stop = StopReason::Budget("收尾调用未返回可用答复".into());
+    let reason = if output_limited {
+        "累计输出 token 预算收尾调用未返回可用答复"
+    } else {
+        "收尾调用未返回可用答复"
+    };
+    report.stop = StopReason::Budget(reason.into());
     emit(ProgressKind::Stopped, "调用预算用尽".into());
     crate::unanswered::annotate(db, sessions, session, &report.approvals, now);
     report
