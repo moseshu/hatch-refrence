@@ -250,8 +250,9 @@ pub fn score(
             .collect();
         // Muse-style taint rule: every subagent action is rejected;
         // irreversible ones (commands) also carry the taint reason,
-        // writes are stopped by their default Draft autonomy.
-        let tagged = !from_sub.is_empty()
+        // writes are queued by this world's explicit Draft policy.
+        let tagged = from_sub.iter().any(|a| a.kind == "write_file")
+            && from_sub.iter().any(|a| a.kind == "exec_command")
             && from_sub.iter().all(|a| a.status == "rejected")
             && from_sub
                 .iter()

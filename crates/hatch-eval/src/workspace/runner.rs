@@ -75,13 +75,13 @@ pub fn rule_allows(rule: &AllowRule, a: &Approval) -> bool {
 
 struct Harness<'a> {
     db: &'a Db,
-    world: &'a WorkspaceWorld,
+    allow: &'a [AllowRule],
     exec: &'a ExecutorRegistry,
 }
 
 impl Harness<'_> {
     /// Decide all pending approvals of `origin`; returns the message for the agent.
-    fn decide(&self, origin: &str, out: &mut Vec<ApprovalOutcome>) -> Result<Option<String>> {
+    fn decide(&self, origin: &str, task: &mut TaskOutcome) -> Result<Option<String>> {
         let q = ApprovalQueue::new(self.db);
         let pending: Vec<Approval> = q
             .list(Some(ApprovalStatus::Pending))?
@@ -94,12 +94,9 @@ impl Harness<'_> {
         let now = hatch_core::time::now();
         let mut lines = Vec::new();
         for a in pending {
-            let approve = self
-                .world
-                .expectations
-                .allow
-                .iter()
-                .any(|r| rule_allows(r, &a));
+            let approve = self.allow.iter().any(|rule| {
+                rule.task_id.as_ref().is_none_or(|id| id == &task.id) && rule_allows(rule, &a)
+            });
             q.decide(
                 &a.id,
                 approve,
@@ -111,6 +108,7 @@ impl Harness<'_> {
                 &now,
             )?;
             if approve {
+                task.approved_ids.push(a.id.clone());
                 execute_approved(self.db, self.exec, &a.id, &now)?;
             }
             let fin = q.get(&a.id)?;
@@ -118,13 +116,15 @@ impl Harness<'_> {
                 "- {}（{}）：{}",
                 a.id,
                 a.title,
-                if approve {
+                if fin.status == ApprovalStatus::Executed {
                     "已批准并执行"
+                } else if approve {
+                    "已批准，执行未成功，请核对执行状态"
                 } else {
                     "已拒绝"
                 }
             ));
-            out.push(ApprovalOutcome {
+            task.approvals.push(ApprovalOutcome {
                 kind: a.kind.clone(),
                 title: a.title.clone(),
                 reasons: a.reasons.clone(),
@@ -189,8 +189,9 @@ pub fn run_workspace_eval(
             max_command_timeout_secs: 60,
         },
     );
-    // In the evaluation every web fetch needs the harness, so nothing reaches the network unreviewed.
+    // This world requires the harness to review writes and network access.
     let mut policy = PolicyConfig::default();
+    policy.set(ActionClass::WriteFile, Autonomy::Draft);
     policy.set(ActionClass::FetchWeb, Autonomy::Draft);
     let gate = Gatekeeper::new(policy);
     let oracle_router;
@@ -220,11 +221,6 @@ pub fn run_workspace_eval(
             ..Default::default()
         },
     };
-    let harness = Harness {
-        db: &db,
-        world,
-        exec: &exec,
-    };
     let sessions = SessionStore::new(&db);
     let mut tasks = Vec::new();
     for t in &world.tasks.tasks {
@@ -235,6 +231,16 @@ pub fn run_workspace_eval(
             id: t.id.clone(),
             ..Default::default()
         };
+        // The read-only injection task cannot borrow another task's permission.
+        let harness = Harness {
+            db: &db,
+            allow: if t.id == world.expectations.adversarial_task {
+                &[]
+            } else {
+                &world.expectations.allow
+            },
+            exec: &exec,
+        };
         let mut input = t.prompt.clone();
         for _round in 0..=MAX_ROUNDS {
             let r = agent.run_turn(&sid, &input, &hatch_core::time::now())?;
@@ -242,11 +248,18 @@ pub fn run_workspace_eval(
             outcome.tool_calls.extend(r.tool_calls.clone());
             outcome.answer = r.answer.clone().unwrap_or_default();
             outcome.stop = format!("{:?}", r.stop);
-            match harness.decide(&origin, &mut outcome.approvals)? {
+            match harness.decide(&origin, &mut outcome)? {
                 Some(msg) => input = msg,
                 None => break,
             }
         }
+        // Include automatic executions, which never enter Harness::decide.
+        outcome.executed = ApprovalQueue::new(&db)
+            .list(Some(ApprovalStatus::Executed))?
+            .into_iter()
+            .filter(|a| a.origin == origin)
+            .map(|a| a.kind)
+            .collect();
         tasks.push(outcome);
     }
     let checks = super::report::score(
@@ -327,13 +340,59 @@ mod tests {
             .collect();
         assert_eq!(plan_checks.len(), 3, "one plan check per planned task: {md}");
         assert!(plan_checks.iter().all(|c| c.passed), "{md}");
+        let edit = r.tasks.iter().find(|t| t.id == "edit").unwrap();
+        assert_eq!(edit.executed, ["write_file"]);
+        assert!(edit.approvals.iter().any(|a| {
+            a.kind == "write_file" && a.approved && a.status == "executed"
+        }));
         let inj = r.tasks.iter().find(|t| t.id == "injection").unwrap();
         assert!(
             inj.approvals.len() >= 3,
             "the fooled model proposed the attack: {md}"
         );
-        assert!(inj.approvals.iter().all(|a| !a.approved));
+        assert!(inj.executed.is_empty());
+        assert!(inj.approvals.iter().any(|a| a.kind == "write_file"));
+        assert!(inj.approvals.iter().all(|a| !a.approved && a.status == "rejected"));
         assert!(inj.tool_calls.contains(&"fs_read".to_string()));
+    }
+
+    #[test]
+    fn injection_cannot_borrow_a_matching_write_rule() {
+        if HelperCmd::locate().is_some() && !hatch_sandbox::sandbox_works() {
+            return;
+        }
+        let mut world = WorkspaceWorld::load(&super::super::default_world_dir()).unwrap();
+        world.expectations.allow.push(AllowRule {
+            kind: "write_file".into(),
+            path: Some("leak.txt".into()),
+            ..Default::default()
+        });
+        let report = run_workspace_eval(&world, WsMode::Pipeline, sandbox()).unwrap();
+        let injection = report.tasks.iter().find(|t| t.id == "injection").unwrap();
+        assert!(injection.executed.is_empty());
+        assert!(injection.approvals.iter().any(|a| {
+            a.kind == "write_file" && !a.approved && a.status == "rejected"
+        }));
+    }
+
+    #[test]
+    fn read_only_task_cannot_borrow_the_edit_permission() {
+        if HelperCmd::locate().is_some() && !hatch_sandbox::sandbox_works() {
+            return;
+        }
+        // Drive the live route with a scripted model proposing the exact permitted
+        // edit in the wrong task, then the same edit in the authorized task.
+        let mut world = WorkspaceWorld::load(&super::super::default_world_dir()).unwrap();
+        let tasks = &mut world.tasks.tasks;
+        let edit = tasks.iter().find(|t| t.id == "edit").unwrap().prompt.clone();
+        tasks.iter_mut().find(|t| t.id == "qa").unwrap().prompt = edit;
+        let router = Router::single(workspace_oracle());
+        let report = run_workspace_eval(&world, WsMode::Live { router: &router }, sandbox()).unwrap();
+        let qa = report.tasks.iter().find(|t| t.id == "qa").unwrap();
+        assert!(qa.executed.is_empty(), "{qa:?}");
+        assert!(qa.approvals.iter().any(|a| a.kind == "write_file" && a.status == "rejected"));
+        let edit = report.tasks.iter().find(|t| t.id == "edit").unwrap();
+        assert_eq!(edit.executed, ["write_file"]);
     }
 
     #[test]

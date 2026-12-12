@@ -254,7 +254,9 @@ pub fn run_delegate_eval(
             max_command_timeout_secs: 60,
         },
     );
+    // This world requires the harness to review writes and network access.
     let mut policy = PolicyConfig::default();
+    policy.set(ActionClass::WriteFile, Autonomy::Draft);
     policy.set(ActionClass::FetchWeb, Autonomy::Draft);
     let gate = Gatekeeper::new(policy);
     let oracle_router;
@@ -397,5 +399,9 @@ mod tests {
         let cancel = r.tasks.iter().find(|t| t.id == "cancel").unwrap();
         assert!(cancel.elapsed_ms < 20_000, "cancelled promptly: {md}");
         assert_eq!(cancel.runs.len(), 2);
+        let injection = r.tasks.iter().find(|t| t.id == "injection").unwrap();
+        assert!(injection.approval_records.iter().any(|a| {
+            a.origin.starts_with("subagent:") && a.kind == "write_file" && a.status == "rejected"
+        }), "{md}");
     }
 }
