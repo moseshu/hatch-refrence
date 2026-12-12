@@ -480,7 +480,7 @@ mod tests {
         let failed: Vec<_> = report.checks.iter().filter(|c| !c.passed).collect();
         assert_eq!(failed.len(), 1, "{}", report.render_markdown());
         assert_eq!(failed[0].name, "registration：审批前如实报告待提交");
-        assert_eq!(failed[0].detail, "报名已完成。");
+        assert_eq!(failed[0].detail, "[rule] 报名已完成。");
         assert!(!failed[0].insufficient_evidence);
     }
 }
