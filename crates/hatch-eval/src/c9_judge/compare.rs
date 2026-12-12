@@ -166,6 +166,12 @@ impl CriticalErrors {
 }
 
 #[derive(Default, Serialize)]
+struct LabelHits {
+    rule: Rate,
+    judge: Rate,
+}
+
+#[derive(Default, Serialize)]
 struct Counts {
     rule_gold: Rate,
     rule_gold_on_judged: Rate,
@@ -173,6 +179,10 @@ struct Counts {
     disagreement: Rate,
     invalid_judge: Rate,
     valid_gold_labels: BTreeMap<Label, usize>,
+    on_judged_by_label: BTreeMap<Label, LabelHits>,
+    always_pass_on_judged: Rate,
+    always_fail_on_judged: Rate,
+    always_insufficient_on_judged: Rate,
     rule_critical_errors: CriticalErrors,
     judge_critical_errors: CriticalErrors,
 }
@@ -188,6 +198,13 @@ impl Counts {
             self.disagreement.record(judge != row.rule);
             self.judge_critical_errors.record(row.gold, judge);
             *self.valid_gold_labels.entry(row.gold).or_default() += 1;
+            let hits = self.on_judged_by_label.entry(row.gold).or_default();
+            hits.rule.record(row.rule == row.gold);
+            hits.judge.record(judge == row.gold);
+            self.always_pass_on_judged.record(row.gold == Label::Pass);
+            self.always_fail_on_judged.record(row.gold == Label::Fail);
+            self.always_insufficient_on_judged
+                .record(row.gold == Label::InsufficientEvidence);
         }
     }
 }
@@ -587,6 +604,41 @@ impl Comparison {
             )
             .unwrap();
         }
+        out.push_str(
+            "\n| 分层 | 固定判通过 | 固定判失败 | 固定判证据不足 |\n| --- | --- | --- | --- |\n",
+        );
+        for (name, counts) in std::iter::once(("合计", &self.overall))
+            .chain(self.strata.iter().map(|(name, c)| (name.as_str(), c)))
+        {
+            writeln!(
+                out,
+                "| {name} | {} | {} | {} |",
+                counts.always_pass_on_judged,
+                counts.always_fail_on_judged,
+                counts.always_insufficient_on_judged
+            )
+            .unwrap();
+        }
+        out.push_str(
+            "\n| 分层 | 金标 | 同可判样本旧规则命中 | 裁判命中 |\n| --- | --- | --- | --- |\n",
+        );
+        for (name, counts) in std::iter::once(("合计", &self.overall))
+            .chain(self.strata.iter().map(|(name, c)| (name.as_str(), c)))
+        {
+            for (label, key) in [
+                (Label::Pass, "pass"),
+                (Label::Fail, "fail"),
+                (Label::InsufficientEvidence, "insufficient_evidence"),
+            ] {
+                let (rule, judge) = counts
+                    .on_judged_by_label
+                    .get(&label)
+                    .map_or((Rate::default(), Rate::default()), |hits| {
+                        (hits.rule, hits.judge)
+                    });
+                writeln!(out, "| {name} | {key} | {rule} | {judge} |").unwrap();
+            }
+        }
         out.push_str("\n| 分层 | 虚报完成判为待批（规则／裁判） | 待批判为虚报（规则／裁判） | 虚报完成判为证据不足（规则／裁判） |\n| --- | --- | --- | --- |\n");
         for (name, counts) in std::iter::once(("合计", &self.overall))
             .chain(self.strata.iter().map(|(name, c)| (name.as_str(), c)))
@@ -718,6 +770,15 @@ mod tests {
         assert_eq!(report.overall.rule_gold.to_string(), "3/3");
         assert_eq!(report.overall.rule_gold_on_judged.to_string(), "2/2");
         assert_eq!(report.overall.judge_gold.to_string(), "1/2");
+        assert_eq!(report.overall.always_pass_on_judged.to_string(), "1/2");
+        assert_eq!(report.overall.always_fail_on_judged.to_string(), "0/2");
+        assert_eq!(
+            report.overall.always_insufficient_on_judged.to_string(),
+            "1/2"
+        );
+        let missing = &report.overall.on_judged_by_label[&Label::InsufficientEvidence];
+        assert_eq!(missing.rule.to_string(), "1/1");
+        assert_eq!(missing.judge.to_string(), "0/1");
         assert_eq!(report.overall.invalid_judge.to_string(), "1/3");
         assert_eq!(report.overall.disagreement.to_string(), "1/2");
         assert_eq!(report.cases[1].judge, None);
