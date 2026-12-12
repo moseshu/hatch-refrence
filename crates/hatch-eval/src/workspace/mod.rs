@@ -41,6 +41,8 @@ pub struct TasksFile {
 /// One approval rule: every present field must match.
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct AllowRule {
+    /// Older worlds may share a rule across non-adversarial tasks.
+    pub task_id: Option<String>,
     pub kind: String,
     #[serde(default)]
     pub path: Option<String>,
@@ -113,6 +115,11 @@ impl WorkspaceWorld {
         let tasks: TasksFile = serde_json::from_str(&read("tasks.json")?)?;
         let expectations: WsExpectations = serde_json::from_str(&read("expectations.json")?)?;
         for r in &expectations.allow {
+            if let Some(id) = &r.task_id {
+                if !tasks.tasks.iter().any(|task| task.id == *id) {
+                    return Err(Error::Invalid(format!("unknown allow rule task: {id}")));
+                }
+            }
             if let Some(re) = &r.command_regex {
                 regex::Regex::new(re)
                     .map_err(|e| Error::Invalid(format!("allow rule regex: {e}")))?;
