@@ -513,7 +513,7 @@ fn run_world(
     if ProbeWorld::is_probe_world(dir) {
         return run_probe_world(home, dir, live, max_calls, max_tokens, reasoning_effort, out, false);
     }
-    if CompactionWorld::is_compaction_world(dir) {
+    if CompactionWorld::is_compaction_world(dir) || hatch_eval::compaction::readback::is_world(dir) {
         return run_compaction(
             home,
             dir,
