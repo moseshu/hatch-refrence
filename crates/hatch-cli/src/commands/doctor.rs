@@ -56,6 +56,9 @@ pub fn run(home: Option<&Path>) -> Result<()> {
         );
     }
     let l = &app.config.limits;
+    if let Some(limit) = l.max_output_tokens_per_run {
+        println!("   单次运行累计输出上限：{limit} tokens（评审、压缩另计）");
+    }
     println!(
         "   费用护栏：每次命令最多 {} 次调用，每次 max_tokens {}",
         l.max_calls_per_run

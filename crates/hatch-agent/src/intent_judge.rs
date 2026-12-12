@@ -26,7 +26,7 @@
 //!   allow.
 
 use hatch_core::{CancelToken, Error, Result};
-use hatch_llm::{ChatMessage, ChatRequest, Router, Workload};
+use hatch_llm::{ChatMessage, ChatRequest, Router};
 use hatch_tools::intent::{
     IntentFailure, IntentJudge, IntentJudgeInput, IntentJudgement, IntentVerdict,
 };
@@ -107,7 +107,7 @@ impl IntentJudge for RouterIntentJudge<'_> {
         ]);
         req.json_mode = true;
         req.max_tokens = Some(1024);
-        let resp = self.router.chat_with(Workload::Main, &req, Some(cancel))?;
+        let resp = self.router.chat_review(&req, cancel)?;
         let text = resp.content.unwrap_or_default();
         parse_judgement(&text, &input.intent)
     }

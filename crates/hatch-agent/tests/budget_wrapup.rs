@@ -226,3 +226,135 @@ fn approval_ledger_belongs_to_the_current_transport_chat() {
     check(&sessions.fork(&original, &now).unwrap(), false, true);
     check(&original, true, true);
 }
+
+#[test]
+fn output_budget_reserves_a_tools_free_report_even_without_a_call_limit() {
+    for failure in [false, true] {
+        let mut step = lookup();
+        step.usage.completion_tokens = 800;
+        step.usage.reasoning_tokens = 500;
+        let mut answer = ChatResponse::text("交接记录已查找，仍待交付。");
+        answer.usage.completion_tokens = 400;
+        let final_result = if failure {
+            Err(LlmError::transient("report unavailable"))
+        } else {
+            Ok(answer)
+        };
+        let model = Arc::new(ScriptedModel::new("output", vec![Ok(step), final_result]));
+        let (report, _) = Harness::new().run(
+            Router::single(model.clone())
+                .with_default_max_tokens(800)
+                .with_max_output_tokens(1200),
+            AgentConfig::default(),
+            "检查交接",
+        );
+        let requests = model.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].max_tokens, Some(800));
+        assert_eq!(requests[1].max_tokens, Some(400));
+        assert!(requests[1].tools.is_empty());
+        assert!(matches!(&report.stop, StopReason::Budget(reason) if reason.contains("累计输出")));
+        assert_eq!(
+            report.usage.completion_tokens,
+            if failure { 800 } else { 1200 }
+        );
+        assert_eq!(report.answer.is_none(), failure);
+        if failure {
+            assert!(report.receipt().contains("收尾调用未返回可用答复"));
+        }
+    }
+}
+
+#[test]
+fn recovered_turn_keeps_the_output_reserve_on_a_new_router() {
+    use hatch_agent::{config::TurnContinuation, RunOptions, StepEvent};
+    use hatch_core::CancelToken;
+
+    let h = Harness::new();
+    let now = hatch_core::time::now();
+    let session = SessionStore::new(&h.db)
+        .create("output recovery", &now)
+        .unwrap();
+    let mut step = lookup();
+    step.usage.completion_tokens = 800;
+    let first = Router::single(Arc::new(ScriptedModel::ok("first", vec![step])))
+        .with_max_output_tokens(1200);
+    let agent = Agent {
+        db: &h.db,
+        router: &first,
+        tools: &h.tools,
+        executors: &h.exec,
+        gate: &h.gate,
+        config: AgentConfig::default(),
+    };
+    let cancel = CancelToken::new();
+    let mut saved = None;
+    let mut hook = |event| match event {
+        StepEvent::Decision { turn_id, step, .. } => {
+            saved = Some(TurnContinuation {
+                turn_id,
+                next_step: step + 1,
+                started_at: now,
+            });
+        }
+        StepEvent::Result { .. } => cancel.cancel("interrupt after durable batch"),
+        _ => {}
+    };
+    agent
+        .run(
+            &session,
+            "检查交接",
+            &now,
+            RunOptions {
+                cancel: cancel.clone(),
+                on_step_event: Some(&mut hook),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let model = Arc::new(ScriptedModel::ok(
+        "resume",
+        vec![ChatResponse::text("已查找。")],
+    ));
+    let resumed = Router::single(model.clone()).with_max_output_tokens(1200);
+    let agent = Agent {
+        router: &resumed,
+        ..agent
+    };
+    let report = agent
+        .run_with_continuation(
+            &session,
+            "检查交接",
+            &now,
+            RunOptions::default(),
+            Some(&saved.unwrap()),
+        )
+        .unwrap();
+    assert!(matches!(report.stop, StopReason::Budget(_)));
+    let requests = model.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].max_tokens, Some(400));
+    assert!(requests[0].tools.is_empty());
+}
+
+#[test]
+fn call_limit_can_trigger_wrapup_before_output_limit() {
+    let mut step = lookup();
+    step.usage.completion_tokens = 10;
+    let model = Arc::new(ScriptedModel::ok(
+        "calls",
+        vec![step, ChatResponse::text("已查找。")],
+    ));
+    let (report, _) = Harness::new().run(
+        Router::single(model.clone())
+            .with_max_calls(2)
+            .with_max_output_tokens(1200),
+        AgentConfig::default(),
+        "检查交接",
+    );
+    assert!(matches!(report.stop, StopReason::Budget(_)));
+    let requests = model.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[1].max_tokens, Some(1190));
+    assert!(requests[1].tools.is_empty());
+}

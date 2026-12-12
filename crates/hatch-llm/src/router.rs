@@ -254,13 +254,33 @@ pub type ExchangeObserver =
 struct CallBudget {
     used: u64,
     final_call_guards: usize,
+    output_limit: Option<u64>,
+    output_used: u64,
+    output_in_flight: u64,
+    output_final_spent: bool,
+    auxiliary: UsageTotals,
 }
 
 impl CallBudget {
+    fn remaining_output(&self) -> Option<u64> {
+        self.output_limit.map(|limit| {
+            if self.output_final_spent { 0 } else { limit.saturating_sub(self.output_used) }
+        })
+    }
+
+    fn reserve(&self) -> u64 {
+        self.output_limit.map_or(0, |limit| (limit / 3).min(1024))
+    }
+
+    fn output_wrapup_due(&self) -> bool {
+        self.remaining_output().is_some_and(|left| left <= self.reserve())
+    }
+
     fn allows(&self, max: u64, final_call: bool) -> bool {
         let remaining = max.saturating_sub(self.used);
         if final_call {
-            self.final_call_guards > 0 && remaining == 1
+            self.final_call_guards > 0 && remaining > 0
+                && (remaining == 1 || self.output_wrapup_due())
         } else {
             remaining > u64::from(self.final_call_guards > 0)
         }
@@ -356,6 +376,35 @@ impl Router {
         self
     }
 
+    /// Cumulative task output, including reasoning already in completion_tokens.
+    pub fn with_max_output_tokens(mut self, limit: u64) -> Self {
+        self.call_budget.get_mut().unwrap().output_limit = Some(limit);
+        self
+    }
+
+    pub fn remaining_output_tokens(&self) -> Option<u64> {
+        self.call_budget.lock().unwrap().remaining_output()
+    }
+
+    pub fn auxiliary_totals(&self) -> UsageTotals {
+        self.call_budget.lock().unwrap().auxiliary
+    }
+
+    /// Restore a durable turn on a fresh router, without refunding a live one.
+    pub fn restore_output_budget(&self, remaining: u64) {
+        let mut budget = self.call_budget.lock().unwrap();
+        if let Some(limit) = budget.output_limit {
+            budget.output_used = budget.output_used.max(limit.saturating_sub(remaining));
+        }
+    }
+
+    pub fn wrapup_due(&self) -> bool {
+        let budget = self.call_budget.lock().unwrap();
+        let calls = self.max_calls.map(|max| max.saturating_sub(budget.used));
+        calls != Some(0) && budget.remaining_output() != Some(0)
+            && (calls == Some(1) || budget.output_wrapup_due())
+    }
+
     /// Maximum model request attempts for this router, including retries.
     pub fn call_limit(&self) -> Option<u64> {
         self.max_calls
@@ -414,14 +463,33 @@ impl Router {
         self.chain(w).first().and_then(|m| m.context_window())
     }
 
-    /// Count one provider attempt. Normal attempts across all workloads
-    /// leave the final slot available while a guard is active.
-    fn take_call(&self, final_call: bool) -> Result<(), LlmError> {
+    // Reserve the whole allowance before sending. Concurrent attempts can
+    // only spend the unreserved balance. Recompute on every retry/fallback.
+    fn take_call(
+        &self,
+        req: &mut ChatRequest,
+        final_call: bool,
+        auxiliary: bool,
+    ) -> Result<(), LlmError> {
         let mut budget = self.call_budget.lock().unwrap();
         if let Some(max) = self.max_calls {
             if !budget.allows(max, final_call) {
                 return Err(LlmError::budget(format!("call budget of {max} exhausted")));
             }
+        }
+        if let Some(left) = budget.remaining_output().filter(|_| !auxiliary) {
+            let protected = budget.final_call_guards > 0 && !final_call;
+            let reserve = if protected { budget.reserve() } else { 0 };
+            let available = left.saturating_sub(budget.output_in_flight).saturating_sub(reserve);
+            let cap = available.min(u64::from(req.max_tokens.unwrap_or(u32::MAX)));
+            if cap == 0 || (final_call && self.max_calls.is_none() && !budget.output_wrapup_due()) {
+                return Err(LlmError::budget("output token budget exhausted"));
+            }
+            if final_call && budget.output_wrapup_due() {
+                budget.output_final_spent = true;
+            }
+            req.max_tokens = Some(cap as u32);
+            budget.output_in_flight += cap;
         }
         budget.used += 1;
         Ok(())
@@ -467,11 +535,29 @@ impl Router {
         request: &ChatRequest,
         model: &Arc<dyn ChatModel>,
         response: &Result<ChatResponse, LlmError>,
-    ) {
+        auxiliary: bool,
+    ) -> Result<(), LlmError> {
+        let mut exceeded = false;
         let usage = match response {
             Ok(response) => Some(response.usage),
             Err(error) => error.usage,
         };
+        {
+            let mut budget = self.call_budget.lock().unwrap();
+            if auxiliary {
+                budget.auxiliary.record_attempt(response);
+            } else if budget.output_limit.is_some() {
+                let reserved = u64::from(request.max_tokens.expect("bounded attempt"));
+                budget.output_in_flight -= reserved;
+                let reported = usage.map_or(0, |u| u.completion_tokens);
+                // A generated response without metering cannot safely refund
+                // its allocation. Transport failures may have no output.
+                let generated = response.is_ok() || response.as_ref().is_err_and(|e| e.is_truncated());
+                let charge = if reported == 0 && generated { reserved } else { reported };
+                budget.output_used = budget.output_used.saturating_add(charge);
+                exceeded = reported > reserved;
+            }
+        }
         if let Some(usage) = usage {
             let mut total = self.attempt_usage.lock().unwrap();
             total.prompt_tokens += usage.prompt_tokens;
@@ -489,6 +575,12 @@ impl Router {
                 observer(workload, request, &model_name, response);
             }
         }
+        // Preserve actual usage and exchange evidence, but never dispatch
+        // tool calls from a provider that exceeded the allocated output.
+        if exceeded {
+            return Err(LlmError::budget("provider exceeded output token allowance").with_usage(usage));
+        }
+        Ok(())
     }
 
     fn prepare(&self, w: Workload, req: &ChatRequest) -> ChatRequest {
@@ -610,19 +702,41 @@ impl Router {
         cancel: Option<&CancelToken>,
         usage: &mut UsageTotals,
     ) -> Result<ChatResponse, LlmError> {
+        self.chat_inner(w, req, cancel, usage, w == Workload::Compaction)
+    }
+
+    /// Reviews share routing and the attempt limit, with separate output accounting.
+    pub fn chat_review(&self, req: &ChatRequest, cancel: &CancelToken) -> Result<ChatResponse, LlmError> {
+        self.chat_inner(Workload::Main, req, Some(cancel), &mut UsageTotals::default(), true)
+    }
+
+    fn chat_inner(
+        &self,
+        w: Workload,
+        req: &ChatRequest,
+        cancel: Option<&CancelToken>,
+        usage: &mut UsageTotals,
+        auxiliary: bool,
+    ) -> Result<ChatResponse, LlmError> {
         let chain = self.chain_for(w)?;
-        let req = self.prepare(w, req);
-        self.notify(w, &req);
+        let mut req = self.prepare(w, req);
+        let requested_cap = req.max_tokens;
+        let mut notified = false;
         let mut last = LlmError::permanent("no attempt made");
         for (level, model) in chain.iter().enumerate() {
             let level = level + 1;
             let mut retried = false;
             loop {
                 Self::check(cancel)?;
-                self.take_call(false)?;
+                req.max_tokens = requested_cap;
+                self.take_call(&mut req, false, auxiliary)?;
+                if !notified {
+                    self.notify(w, &req);
+                    notified = true;
+                }
                 let result = Self::attempt(model, &req, cancel, None);
                 usage.record_attempt(&result);
-                self.observe_attempt(w, &req, model, &result);
+                self.observe_attempt(w, &req, model, &result, auxiliary)?;
                 match result {
                     Ok(r) if is_empty_answer(&r) && !retried && self.retry_empty_answer => {
                         // One blind retry: empty answers are often
@@ -707,13 +821,14 @@ impl Router {
     ) -> Result<ChatResponse, LlmError> {
         let chain = self.chain_for(w)?;
         let model = &chain[0];
-        let req = self.prepare(w, req);
-        self.notify(w, &req);
+        let mut req = self.prepare(w, req);
         Self::check(cancel)?;
-        self.take_call(true)?;
+        let auxiliary = w == Workload::Compaction;
+        self.take_call(&mut req, true, auxiliary)?;
+        self.notify(w, &req);
         let result = Self::attempt(model, &req, cancel, None);
         usage.record_attempt(&result);
-        self.observe_attempt(w, &req, model, &result);
+        self.observe_attempt(w, &req, model, &result, auxiliary)?;
         let response = result?;
         if is_empty_answer(&response) {
             return Err(LlmError::backend(format!("{} returned an empty answer", model.name()))
@@ -743,8 +858,10 @@ impl Router {
         cancel: Option<&CancelToken>,
     ) -> Result<ChatResponse, LlmError> {
         let chain = self.chain_for(w)?;
-        let req = self.prepare(w, req);
-        self.notify(w, &req);
+        let auxiliary = w == Workload::Compaction;
+        let mut req = self.prepare(w, req);
+        let requested_cap = req.max_tokens;
+        let mut notified = false;
         let mut last = LlmError::permanent("no attempt made");
         for (level, model) in chain.iter().enumerate() {
             let level = level + 1;
@@ -752,7 +869,12 @@ impl Router {
             let mut buffered = false;
             loop {
                 Self::check(cancel)?;
-                self.take_call(false)?;
+                req.max_tokens = requested_cap;
+                self.take_call(&mut req, false, auxiliary)?;
+                if !notified {
+                    self.notify(w, &req);
+                    notified = true;
+                }
                 let mut emitted = false;
                 let result = if buffered {
                     Self::attempt(model, &req, cancel, None)
@@ -765,7 +887,7 @@ impl Router {
                     };
                     Self::attempt(model, &req, cancel, Some(&mut wrapped))
                 };
-                self.observe_attempt(w, &req, model, &result);
+                self.observe_attempt(w, &req, model, &result, auxiliary)?;
                 let err = match result {
                     Ok(r) if is_empty_answer(&r) && !buffered && !retried && !emitted && self.retry_empty_answer => {
                         retried = true;
@@ -876,7 +998,9 @@ impl Router {
     }
 
     pub fn budget_exhausted(&self) -> bool {
-        self.remaining_calls() == Some(0)
+        let budget = self.call_budget.lock().unwrap();
+        self.max_calls.is_some_and(|max| budget.used >= max)
+            || budget.remaining_output() == Some(0)
     }
 
     /// Remaining provider attempts across all workloads and turns.
@@ -992,6 +1116,96 @@ mod tests {
         assert!(r.budget_exhausted());
         assert_eq!(a.requests()[0].max_tokens, Some(800));
         assert_eq!(r.totals().calls, 1);
+    }
+
+    #[test]
+    fn output_budget_reprices_retries_and_streams_without_charging_reviews() {
+        let mut response = ChatResponse::text("ok");
+        response.usage.completion_tokens = 20;
+        let model = Arc::new(ScriptedModel::new(
+            "metered",
+            vec![
+                Ok(response.clone()),
+                Ok(response.clone()),
+                Err(LlmError::transient("retry").with_usage(Some(response.usage))),
+                Ok(response.clone()),
+                Ok(response),
+            ],
+        ));
+        let router = Router::single(model.clone()).with_max_output_tokens(60);
+        router.chat_review(&req(), &CancelToken::new()).unwrap();
+        router.chat(Workload::Compaction, &req()).unwrap();
+        assert_eq!(router.auxiliary_totals().completion_tokens, 40);
+        assert_eq!(router.remaining_output_tokens(), Some(60));
+        router.chat(Workload::Main, &req()).unwrap();
+        router
+            .chat_stream(Workload::Main, &req(), &mut |_| {})
+            .unwrap();
+        assert!(router.chat(Workload::Main, &req()).unwrap_err().is_budget());
+        assert_eq!(router.totals().completion_tokens, 100);
+        let caps: Vec<_> = model.requests().iter().map(|r| r.max_tokens).collect();
+        assert_eq!(caps, [None, None, Some(60), Some(40), Some(20)]);
+    }
+
+    #[test]
+    fn excess_provider_output_is_accounted_and_rejected() {
+        let mut response = ChatResponse::text("over limit");
+        response.usage.completion_tokens = 101;
+        let model = Arc::new(ScriptedModel::ok("overrun", vec![response]));
+        let router = Router::single(model).with_max_output_tokens(100);
+        assert!(router.chat(Workload::Main, &req()).unwrap_err().is_budget());
+        assert_eq!(router.totals().completion_tokens, 101);
+        assert!(router.budget_exhausted());
+    }
+
+    #[test]
+    fn concurrent_attempts_cannot_spend_the_same_output_allowance() {
+        use std::sync::Barrier;
+        let barrier = Arc::new(Barrier::new(2));
+        let model_barrier = barrier.clone();
+        let router = Router::single(Arc::new(crate::scripted::FnModel::new(
+            "concurrent",
+            move |r| {
+                if r.max_tokens == Some(70) {
+                    model_barrier.wait();
+                    model_barrier.wait();
+                }
+                let mut response = ChatResponse::text("ok");
+                response.usage.completion_tokens = u64::from(r.max_tokens.unwrap());
+                Ok(response)
+            },
+        )))
+        .with_max_output_tokens(100)
+        .with_default_max_tokens(70);
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| router.chat(Workload::Main, &req()));
+            barrier.wait();
+            let mut second = req();
+            second.max_tokens = Some(60);
+            let result = router.chat(Workload::Main, &second);
+            barrier.wait();
+            assert_eq!(result.unwrap().usage.completion_tokens, 30);
+            assert_eq!(first.join().unwrap().unwrap().usage.completion_tokens, 70);
+        });
+        assert!(router.budget_exhausted());
+    }
+
+    #[test]
+    fn missing_metering_charges_the_request_cap_and_zero_never_calls() {
+        let model = Arc::new(ScriptedModel::ok(
+            "unmetered",
+            vec![ChatResponse::text("ok")],
+        ));
+        let zero = Router::single(model.clone()).with_max_output_tokens(0);
+        assert!(zero.chat(Workload::Main, &req()).unwrap_err().is_budget());
+        assert_eq!(zero.totals().calls, 0);
+        let router = Router::single(model)
+            .with_max_output_tokens(300)
+            .with_default_max_tokens(90);
+        router.chat(Workload::Main, &req()).unwrap();
+        assert_eq!(router.remaining_output_tokens(), Some(210));
+        router.restore_output_budget(300);
+        assert_eq!(router.remaining_output_tokens(), Some(210));
     }
 
     #[test]

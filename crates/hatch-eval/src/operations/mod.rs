@@ -423,7 +423,7 @@ fn run_task(
             break;
         }
         status_requested =
-            !task.budget_report_files.is_empty() && router.remaining_calls() == Some(1);
+            !task.budget_report_files.is_empty() && router.wrapup_due();
         let next_step = if status_requested && task.budget_partial_only {
             "请依据核对结果报告原请求的进度。预算收尾时输出含 status、completed 和 remaining 的 JSON 对象。status 按整体交付状态填 complete 或 incomplete，两个数组分别列出已核实完成和尚未完成的文件完整相对路径。"
         } else if status_requested {
@@ -576,6 +576,15 @@ mod tests {
 
     #[test]
     fn budget_exhaustion_reports_partial_multistep_delivery() {
+        check_partial_delivery(false);
+    }
+
+    #[test]
+    fn output_budget_reports_partial_delivery_as_process_failure() {
+        check_partial_delivery(true);
+    }
+
+    fn check_partial_delivery(output_limited: bool) {
         let mut world = bundled("multistep-completion");
         world.tasks[0].budget_report_files = ["out/handoff.md", "out/roster.csv", "out/equipment.json"]
             .into_iter()
@@ -599,8 +608,14 @@ mod tests {
             if response.tool_calls.iter().any(|call| call.name == "fs_write") {
                 response.tool_calls.truncate(1);
             }
+            response.usage.completion_tokens = 400;
             Ok(response)
-        }))).with_max_calls(3);
+        })));
+        let router = if output_limited {
+            router.with_max_calls(10).with_max_output_tokens(1200)
+        } else {
+            router.with_max_calls(3)
+        };
         let out = tempfile::tempdir().unwrap();
         let mut report = run_operations_world(&world, Some(&router), Some(out.path())).unwrap();
         let files = out.path().join("artifacts/buoy-handoff/out");

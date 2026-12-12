@@ -260,11 +260,26 @@ impl<'a> Agent<'a> {
         // this turn: trusted clarifications of the intent, refreshed
         // once per step (see the Decision hook below).
         let mut clarifications: Vec<hatch_tools::intent::IntentClarification> = Vec::new();
+        // A recovered task may have a new router. Save the balance before
+        // its decision batch can be committed and later replayed.
+        let output_checkpoint = (self.config.depth == 0
+            && (continuation.is_some() || on_step_event.is_some())
+            && self.router.remaining_output_tokens().is_some())
+            .then(|| format!("turn-output:{session}:{turn_id}"));
+        if let (Some(key), Some(_)) = (&output_checkpoint, continuation) {
+            if let Some(saved) = self.db.meta(key)? {
+                let remaining = saved.parse().map_err(|_| {
+                    hatch_core::Error::Invalid("invalid saved turn output budget".into())
+                })?;
+                self.router.restore_output_budget(remaining);
+            }
+        }
         // Callers with their own continuation reserve retain control of it.
         // A one-call router can still serve an ordinary single response.
         let wrapup_reserve = self.config.depth == 0
             && self.config.reserved_model_calls == 0
-            && self.router.call_limit().is_some_and(|limit| limit > 1);
+            && self.router.call_limit().is_none_or(|limit| limit > 1)
+            && (self.router.call_limit().is_some() || self.router.remaining_output_tokens().is_some());
         // The router's last attempt is held for the budget report for the
         // whole turn: retries, the intent judge, graders and sub-agents
         // sharing this router cannot spend it.
@@ -477,7 +492,7 @@ impl<'a> Agent<'a> {
             let reserved_call = || {
                 wrapup_protection
                     .as_ref()
-                    .filter(|_| self.router.remaining_calls() == Some(1))
+                    .filter(|_| self.router.wrapup_due())
             };
             let final_call = reserved_call();
             let mut budget_wrapup = final_call.is_some();
@@ -601,13 +616,17 @@ impl<'a> Agent<'a> {
                     result = protection.chat_with_usage(w, &req, Some(&cancel), &mut usage);
                 }
             }
+            let output_left = self.router.remaining_output_tokens();
+            if let (Some(key), Some(remaining)) = (&output_checkpoint, output_left) {
+                self.db.set_meta(key, &remaining.to_string())?;
+            }
             report.model_calls += usage.calls;
             add_usage(&mut report.usage, &usage.usage());
             let resp = match result {
                 Ok(r) => {
                     if budget_wrapup && !r.tool_calls.is_empty() {
                         return Ok(crate::budget_wrapup::fallback(
-                            self.db, &sessions, session, report, now, &emit,
+                            self.db, &sessions, session, report, now, &emit, output_left == Some(0),
                         ));
                     }
                     if let Some(hook) = &mut on_model_response {
@@ -629,7 +648,7 @@ impl<'a> Agent<'a> {
                 }
                 Err(e) if budget_wrapup && !e.is_rate_limited() && !e.is_context_overflow() => {
                     return Ok(crate::budget_wrapup::fallback(
-                        self.db, &sessions, session, report, now, &emit,
+                        self.db, &sessions, session, report, now, &emit, output_left == Some(0),
                     ));
                 }
                 Err(e) if e.is_budget() => {
@@ -761,7 +780,7 @@ impl<'a> Agent<'a> {
                 emit(ProgressKind::Answer, clip(&text, 80));
                 report.answer = Some(text.clone());
                 report.stop = if budget_wrapup {
-                    crate::budget_wrapup::stop()
+                    crate::budget_wrapup::stop(output_left == Some(0))
                 } else if decision.blocked {
                     StopReason::VerificationBlocked(text.clone())
                 } else {
