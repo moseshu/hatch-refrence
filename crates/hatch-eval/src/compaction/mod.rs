@@ -14,6 +14,7 @@
 //! runs the same paths against the configured real model.
 
 pub mod oracle;
+pub mod readback;
 pub mod report;
 pub mod runner;
 

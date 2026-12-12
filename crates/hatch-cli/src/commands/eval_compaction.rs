@@ -4,7 +4,7 @@ use crate::app::{App, Limits};
 use crate::commands::eval::{write_report, Output};
 use crate::commands::eval_record::check_failure;
 use anyhow::Result;
-use hatch_eval::compaction::{run_compaction_eval, CompactionWorld, CpMode};
+use hatch_eval::compaction::{readback, run_compaction_eval, CompactionWorld, CpMode};
 use std::path::Path;
 
 pub(super) fn run_compaction(
@@ -16,23 +16,41 @@ pub(super) fn run_compaction(
     reasoning_effort: Option<String>,
     out: Output,
 ) -> Result<()> {
-    let w = CompactionWorld::load(dir)?;
-    let report = if live {
+    let router = if live {
         let app = App::open(home)?;
         let reasoning_effort =
             reasoning_effort.or_else(|| app.config.limits.effective_reasoning_effort());
-        let router = app.router(Limits {
-            max_calls,
-            max_tokens: Some(max_tokens),
-            reasoning_effort,
-        }).map(hatch_eval::recording::attach)?;
-        run_compaction_eval(&w, CpMode::Live { router: &router })?
+        Some(
+            app.router(Limits {
+                max_calls,
+                max_tokens: Some(max_tokens),
+                reasoning_effort,
+            })
+            .map(hatch_eval::recording::attach)?,
+        )
     } else {
-        run_compaction_eval(&w, CpMode::Pipeline)?
+        None
     };
-    let md = report.render_markdown();
-    write_report(out, serde_json::to_string_pretty(&report)?, &md)?;
-    let failed = report.checks.len() - report.passed();
+    let mode = router
+        .as_ref()
+        .map_or(CpMode::Pipeline, |router| CpMode::Live { router });
+    let (json, markdown, failed) = if readback::is_world(dir) {
+        let report = readback::run(dir, mode)?;
+        (
+            serde_json::to_string_pretty(&report)?,
+            report.render_markdown(),
+            report.failed_checks(),
+        )
+    } else {
+        let w = CompactionWorld::load(dir)?;
+        let report = run_compaction_eval(&w, mode)?;
+        (
+            serde_json::to_string_pretty(&report)?,
+            report.render_markdown(),
+            report.checks.len() - report.passed(),
+        )
+    };
+    write_report(out, json, &markdown)?;
     if failed > 0 {
         return Err(check_failure(format!("{failed} 项检查未通过")));
     }

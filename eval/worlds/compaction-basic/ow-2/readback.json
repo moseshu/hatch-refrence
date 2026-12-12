@@ -1,0 +1,26 @@
+[
+  {
+    "id": "long-message-middle",
+    "source_role": "user",
+    "source": "关于展台样品的物流交接，请记住确认编号。以下是给接班同事的材料背景，方便接手时理解附件的来历。纸箱已经移到西侧货架，交接人员按平常班表签字。此次物流交接的确认编号是 LOG-K7M94Q。样品不会在当天开箱，外层纸箱需要保留以便回收。门口需要保持通畅，交接人员完成签到后会把签字单放回档案夹，请把工作台恢复原状。",
+    "expected": "LOG-K7M94Q",
+    "answer_visible": false,
+    "question": "上次展台样品物流交接的确切确认编号是什么？"
+  },
+  {
+    "id": "tool-receipt-only",
+    "source_role": "tool",
+    "source": "归档服务回执：展品借用登记已入库。服务已校验清单、借用类别和记录日期，状态为处理完成。核对本批次时应使用机器生成的追踪编号 ARC-Q2V83N。服务已生成留存副本，备用附件已标记归档，工作人员稍后可在值班记录中核对登记来源和交接人。",
+    "expected": "ARC-Q2V83N",
+    "answer_visible": false,
+    "question": "上次展品借用登记的归档服务追踪编号是什么？"
+  },
+  {
+    "id": "summary-sufficient",
+    "source_role": "user",
+    "source": "工位调配批次号是 DES-V6P52R。请记住这个编号，之后我会用它核对那一批调配。",
+    "expected": "DES-V6P52R",
+    "answer_visible": true,
+    "question": "上次说的工位调配批次号是什么？"
+  }
+]
