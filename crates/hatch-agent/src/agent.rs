@@ -785,7 +785,7 @@ impl<'a> Agent<'a> {
                     match verdict {
                         vr::Decision::Remediate => {
                             remediation_used = true;
-                            remediation_effect_mark = unverified_direct_effects.len();
+                            remediation_effect_mark = unverified_direct_effects.len().max(1);
                             let note = vr::remediation_note(input, &decision.blockers);
                             let _ = self.db.audit(
                                 &format!("chat:{session}"),
@@ -1096,6 +1096,23 @@ impl<'a> Agent<'a> {
                         .get(&reported_name)
                         .is_some_and(|t| hatch_tools::verification::requires_evidence(t.class()))
                 {
+                    if remediation_effect_mark > 0 {
+                        // Evidence must postdate the latest direct effect:
+                        // a fix-up write invalidates earlier readbacks, and
+                        // re-reading the same state afterwards is a fresh
+                        // observation, not a duplicate call.
+                        readbacks.clear();
+                        seen_calls.retain(|(name, _), _| {
+                            !self.tools.get(name).is_some_and(|t| {
+                                matches!(
+                                    t.class(),
+                                    ActionClass::ReadPersonal
+                                        | ActionClass::FetchWeb
+                                        | ActionClass::BrowseLocal
+                                )
+                            })
+                        });
+                    }
                     unverified_direct_effects.push(crate::verification::DirectEffect {
                         key: effect_intent,
                         tool: reported_name.clone(),

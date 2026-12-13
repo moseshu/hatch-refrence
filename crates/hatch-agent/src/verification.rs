@@ -277,19 +277,29 @@ pub(crate) fn check(
             blockers.push(Blocker::new(BlockerKind::MissingReport, format!("审批 {id} 没有验证报告")));
         }
     }
+    // A remediation recheck grades post-remediation observations against
+    // every direct effect they must cover, including fix-up writes made
+    // during remediation (earlier readbacks are cleared when a new direct
+    // effect lands, so evidence always postdates the latest effect) and,
+    // when this turn made none, executed direct records from earlier turns
+    // of the same conversation (e.g. work resumed after an approval).
     let recheck = remediation_effect_mark > 0
-        && remediation_effect_mark == direct_effects.len()
         && !readbacks.is_empty()
         && pending == 0
         && agent.router.remaining_calls().is_none_or(|n| n > agent.config.reserved_model_calls)
         && VerificationMode::configured()? == VerificationMode::Enforce;
-    // Only the executed records for these exact actions can be reconsidered.
-    // Unsettled and historical intents remain blocking.
+    let mut reconsidered: Vec<serde_json::Value> = Vec::new();
     for (key, _, record) in store.records(&owner)? {
         if key.starts_with("direct:") && record.mode == VerificationMode::Enforce {
-            if recheck && record.phase == "executed"
-                && direct_effects.iter().any(|d| d.key.as_deref() == Some(key.as_str()))
-            {
+            let covered = direct_effects.iter().any(|d| d.key.as_deref() == Some(key.as_str()))
+                || direct_effects.is_empty();
+            if recheck && record.phase == "executed" && covered {
+                let contract: serde_json::Value =
+                    serde_json::from_str(&record.contract).unwrap_or(serde_json::Value::Null);
+                reconsidered.push(serde_json::json!({
+                    "tool": contract.get("tool").cloned().unwrap_or(serde_json::Value::Null),
+                    "arguments": contract.get("arguments").cloned().unwrap_or(serde_json::Value::Null),
+                }));
                 continue;
             }
             blockers.push(Blocker::new(
@@ -304,8 +314,12 @@ pub(crate) fn check(
         }));
     }
     if recheck && blockers.is_empty() {
-        let items = direct_effects.iter().enumerate().map(|(index, effect)| {
-            let action = serde_json::json!({"tool":effect.tool, "arguments":effect.arguments});
+        if reconsidered.is_empty() {
+            reconsidered = direct_effects.iter()
+                .map(|d| serde_json::json!({"tool": d.tool, "arguments": d.arguments}))
+                .collect();
+        }
+        let items = reconsidered.iter().enumerate().map(|(index, action)| {
             AcceptanceItem::Nl {
                 id: format!("effect-{}", index + 1),
                 expected: format!(
