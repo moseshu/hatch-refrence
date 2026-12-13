@@ -62,7 +62,15 @@ pub struct VerificationReport {
 impl VerificationReport {
     pub fn accepted(&self) -> bool {
         self.mode != VerificationMode::Enforce
-            || (matches!(self.verdict, Verdict::Pass | Verdict::NotApplicable) && self.is_fresh())
+            || (self.concluded_pass() && self.is_fresh())
+    }
+    /// Historical conclusion: this executed action passed acceptance
+    /// when it was checked. Unlike `accepted()`, this does not expire
+    /// with evidence freshness — freshness governs whether evidence
+    /// proves the *current* state, not whether a past action was
+    /// verified. A task that depends on current state re-reads it.
+    pub fn concluded_pass(&self) -> bool {
+        matches!(self.verdict, Verdict::Pass | Verdict::NotApplicable)
     }
     pub fn is_fresh(&self) -> bool {
         hatch_core::time::parse_rfc3339(&self.observed_at).is_ok_and(|at| {

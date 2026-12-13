@@ -300,11 +300,11 @@ pub(crate) fn check(
             // earlier turn stays accepted; it must not block later,
             // unrelated tasks in the same conversation.
             if record.phase == "verified"
-                && store.latest(&owner, 0, &key)?.is_some_and(|r| r.accepted())
+                && store.latest(&owner, 0, &key)?.is_some_and(|r| r.concluded_pass())
             {
                 continue;
             }
-            if recheck && record.phase == "executed" && covered {
+            if recheck && matches!(record.phase.as_str(), "executed" | "verified") && covered {
                 let contract: serde_json::Value =
                     serde_json::from_str(&record.contract).unwrap_or(serde_json::Value::Null);
                 reconsidered.push(serde_json::json!({
@@ -362,7 +362,7 @@ pub(crate) fn check(
                     .map(|r| r.step_id.clone()).unwrap_or_default();
                 for key in reconsidered_keys.iter().flatten() {
                     if let Some(record) = store.get(&owner, 0, key)? {
-                        if record.phase == "executed" {
+                        if matches!(record.phase.as_str(), "executed" | "verified") {
                             let check = EvidenceCheck {
                                 verdict: Verdict::Pass,
                                 ..EvidenceCheck::unknown(
