@@ -427,6 +427,14 @@ impl<'a> Agent<'a> {
         let mut executed_effects: Vec<String> = Vec::new();
         let mut lookup_steps = 0;
         let mut completeness_checked = false;
+        // Bounded verification remediation (opt-in): one attempt per
+        // turn; `remediation_tool_mark` records the tool-call count
+        // when the note was injected so direct-effect blockers are
+        // discharged only if the model actually gathered new
+        // evidence afterwards, never for a bare re-answer.
+        let mut remediation_used = false;
+        let mut remediation_tool_mark: Option<usize> = None;
+        let mut remediation_effect_mark = 0usize;
         for attempt_step in 0..self.config.max_steps {
             let step = start_step + attempt_step;
             if cancel.is_cancelled() {
@@ -749,6 +757,8 @@ impl<'a> Agent<'a> {
                     continue;
                 }
                 let candidate = resp.content.unwrap_or_default();
+                let direct_discharged = remediation_tool_mark
+                    .is_some_and(|mark| report.tool_calls.len() > mark);
                 let decision = crate::verification::check(
                     self,
                     &crate::verification::CheckInput {
@@ -756,12 +766,60 @@ impl<'a> Agent<'a> {
                         turn_id: &turn_id,
                         goal: input,
                         candidate: &candidate,
-                        direct_effects: &unverified_direct_effects,
+                        direct_effects: if direct_discharged {
+                            &unverified_direct_effects[remediation_effect_mark..]
+                        } else {
+                            &unverified_direct_effects
+                        },
+                        direct_discharged,
                         now,
                         cancel: &cancel,
                     },
                     &mut report,
                 )?;
+                if decision.blocked && self.config.verification_remediation {
+                    use crate::verification_remediation as vr;
+                    let verdict = vr::evaluate(
+                        &decision.blockers,
+                        &vr::Trigger {
+                            remaining_steps: remaining,
+                            tools_off,
+                            budget_wrapup,
+                            depth: self.config.depth,
+                            pending_approvals: decision.pending,
+                            already_remediated: remediation_used,
+                            remaining_calls: self.router.remaining_calls(),
+                            reserved_calls: self.config.reserved_model_calls,
+                        },
+                    );
+                    match verdict {
+                        vr::Decision::Remediate => {
+                            remediation_used = true;
+                            remediation_tool_mark = Some(report.tool_calls.len());
+                            remediation_effect_mark = unverified_direct_effects.len();
+                            let note = vr::remediation_note(input, &decision.blockers);
+                            let _ = self.db.audit(
+                                &format!("chat:{session}"),
+                                "verification_remediation",
+                                &note,
+                            );
+                            sessions.append(
+                                session,
+                                &ChatMessage::user(&note),
+                                Trust::System,
+                                now,
+                            )?;
+                            continue;
+                        }
+                        vr::Decision::Skip(reason) => {
+                            let _ = self.db.audit(
+                                &format!("chat:{session}"),
+                                "verification_remediation_skipped",
+                                &format!("{reason:?}"),
+                            );
+                        }
+                    }
+                }
                 let text = decision.text.unwrap_or_else(|| candidate.clone());
                 if let Some(sink) = on_delta.as_mut() {
                     sink(hatch_llm::StreamEvent::TextDelta(text.clone()));

@@ -45,6 +45,7 @@ pub mod system_prompt;
 pub mod todo;
 pub mod turn_plan;
 pub mod unanswered;
+pub mod verification_remediation;
 pub mod worker;
 
 pub use agent::{Agent, AgentConfig, RecallMode, RunOptions, StepEvent};
