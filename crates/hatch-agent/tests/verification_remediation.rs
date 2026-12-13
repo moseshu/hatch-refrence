@@ -28,7 +28,10 @@ static ENV_LOCK: Mutex<()> = Mutex::new(());
 
 /// A direct (non-approval) state-changing tool, like a browser
 /// submit click that executed without queueing an approval.
-struct DirectEvent;
+#[derive(Default)]
+struct DirectEvent {
+    fail_once: Option<Arc<std::sync::atomic::AtomicUsize>>,
+}
 
 impl Tool for DirectEvent {
     fn spec(&self) -> hatch_llm::ToolSpec {
@@ -46,6 +49,11 @@ impl Tool for DirectEvent {
         _args: &serde_json::Value,
         _ctx: &ToolContext,
     ) -> hatch_core::Result<ToolOutput> {
+        if let Some(attempts) = &self.fail_once {
+            if attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                return Err(hatch_core::Error::Invalid("transient failure".into()));
+            }
+        }
         Ok(ToolOutput::system("created"))
     }
 }
@@ -81,7 +89,7 @@ fn harness() -> Harness {
     let mut policy = PolicyConfig::default();
     policy.set(ActionClass::WriteCalendar, Autonomy::ActNotify);
     let mut h = Harness::with_policy(policy);
-    h.tools = default_registry().with(Arc::new(DirectEvent)).with(Arc::new(CalendarRead));
+    h.tools = default_registry().with(Arc::new(DirectEvent::default())).with(Arc::new(CalendarRead));
     h
 }
 
@@ -532,7 +540,7 @@ fn accepted_history_does_not_block_later_turn() {
 fn refused_bridged_write_leaves_no_executed_record() {
     let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut h = Harness::new();
-    h.tools = default_registry().with(Arc::new(DirectEvent)).with(Arc::new(CalendarRead));
+    h.tools = default_registry().with(Arc::new(DirectEvent::default())).with(Arc::new(CalendarRead));
     let args = json!({"title": "周会", "start": "2026-12-18 10:00"});
     let model = Arc::new(ScriptedModel::ok("m", vec![
         ChatResponse::calls(vec![call("1", "use_tool", json!({
@@ -620,4 +628,37 @@ fn unaccepted_history_is_not_exempted() {
     assert!(matches!(r1.stop, StopReason::VerificationBlocked(_)));
     let r2 = agent.run_turn(&sid, "2+2 等于多少", &now).unwrap();
     assert!(matches!(r2.stop, StopReason::VerificationBlocked(_)), "{:?}", r2.answer);
+}
+
+#[test]
+fn successful_write_retry_blocks_duplicates_across_call_paths() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    for paths in [[false; 3], [true; 3], [false, true, false], [true, false, true]] {
+        let mut h = harness();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        h.tools = default_registry().with(Arc::new(DirectEvent {
+            fail_once: Some(attempts.clone()),
+        }));
+        let mut script = Vec::new();
+        for (id, bridged) in ["1", "2", "3"].into_iter().zip(paths) {
+            script.push(if bridged {
+                ChatResponse::calls(vec![call(id, "use_tool", json!({
+                    "name":"direct_event", "arguments":{"title":"周会"}
+                }))])
+            } else {
+                direct(id)
+            });
+        }
+        script.push(ChatResponse::text("已尝试创建。"));
+        let model = Arc::new(ScriptedModel::ok("m", script));
+        run(&h, model.clone(), config(false));
+        assert_eq!(attempts.load(Ordering::SeqCst), 2, "{paths:?}");
+        let requests = model.requests();
+        let reply = |i: usize| requests[i].messages.last().unwrap().text_content();
+        assert!(reply(1).contains("transient failure"));
+        assert!(reply(2).contains("created"));
+        assert!(reply(3).contains("duplicates step 2"), "{}", reply(3));
+    }
 }

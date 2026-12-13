@@ -411,10 +411,9 @@ impl<'a> Agent<'a> {
         let mut unverified_direct_effects = Vec::new();
         let mut retried_truncation = false;
         let mut overflow_compaction: Option<crate::compact_trigger::OverflowCompaction> = None;
-        // Exact-duplicate circuit breaker: (tool, canonical args) ->
-        // (first step, first result was an error). A repeat of a call
-        // that already succeeded is intercepted, not re-dispatched.
-        let mut seen_calls: std::collections::HashMap<(String, String), (usize, bool)> =
+        // Record only successful executions. A failed attempt leaves the
+        // identity available until a retry succeeds, including via use_tool.
+        let mut successful_calls: std::collections::HashMap<(String, String), usize> =
             std::collections::HashMap::new();
         // Streak detection: consecutive read-only steps and
         // same-source error repeats become step notes (and, at the
@@ -928,10 +927,7 @@ impl<'a> Agent<'a> {
                 let dup_of = if repeat_question {
                     None
                 } else {
-                    seen_calls
-                        .get(&dup_key)
-                        .filter(|(_, was_error)| !was_error)
-                        .map(|(first_step, _)| *first_step)
+                    successful_calls.get(&dup_key).copied()
                 };
                 let ctx = ToolContext {
                     db: self.db,
@@ -1076,11 +1072,12 @@ impl<'a> Agent<'a> {
                     !executed,
                     now,
                 )?;
-                if dup_of.is_none() && !repeat_question && executed {
-                    seen_calls.entry(dup_key).or_insert((
-                        step,
-                        hatch_tools::verification::result_reports_error(&content),
-                    ));
+                if dup_of.is_none()
+                    && !repeat_question
+                    && executed
+                    && !hatch_tools::verification::result_reports_error(&content)
+                {
+                    successful_calls.insert(dup_key, step);
                 }
                 // A `load_skill` result starts with a machine-readable marker
                 // line (`SKILL_LOADED\t<name>\t<tool,tool>`); adopt its
@@ -1123,7 +1120,7 @@ impl<'a> Agent<'a> {
                     // State changed: re-reading afterwards is a fresh
                     // observation, not a duplicate call. Write calls keep
                     // their duplicate protection.
-                    seen_calls.retain(|(name, _), _| {
+                    successful_calls.retain(|(name, _), _| {
                         !self.tools.get(name).is_some_and(|t| {
                             matches!(
                                 t.class(),
