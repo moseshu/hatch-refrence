@@ -475,3 +475,53 @@ fn historical_and_new_effects_are_graded_together() {
         serde_json::from_str(&review.messages[1].text_content()).unwrap();
     assert_eq!(payload["rubric"].as_array().unwrap().len(), 2, "{payload}");
 }
+
+/// Audit: a use_tool refusal for a listed tool executed nothing, so
+/// following the hint and calling it directly is not a duplicate.
+#[test]
+fn bridge_refusal_does_not_block_direct_retry() {
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let h = harness();
+    h.seed_claim("周会安排在周五");
+    let model = Arc::new(ScriptedModel::ok("m", vec![
+        ChatResponse::calls(vec![call("1", "use_tool", json!({
+            "name": "memory_search", "arguments": {"query": "周会"}
+        }))]),
+        ChatResponse::calls(vec![call("2", "memory_search", json!({"query": "周会"}))]),
+        ChatResponse::text("周会安排在周五。"),
+    ]));
+    let r = run(&h, model.clone(), config(true));
+    assert_eq!(r.stop, StopReason::Answered, "{:?}", r.answer);
+    assert_eq!(r.tool_calls, ["use_tool", "memory_search"]);
+}
+
+/// Audit: once remediation semantic acceptance passes, the action is
+/// persisted as verified and must not block a later unrelated turn.
+#[test]
+fn accepted_history_does_not_block_later_turn() {
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    std::env::set_var("HATCH_VERIFICATION_MODE", "enforce");
+    std::env::remove_var("HATCH_SEMANTIC_VERIFICATION");
+    let h = harness();
+    let model = Arc::new(ScriptedModel::ok("m", vec![
+        direct("1"),
+        ChatResponse::text("建好了。"),
+        ChatResponse::calls(vec![call("2", "calendar_snapshot", json!({}))]),
+        ChatResponse::text("已回读确认，周会建好了。"),
+        grade("pass", "read-1"),
+        ChatResponse::text("2+2 等于 4。"),
+    ]));
+    let router = Router::single(model.clone());
+    let agent = hatch_agent::Agent {
+        db: &h.db, router: &router, tools: &h.tools, executors: &h.exec,
+        gate: &h.gate, config: config(true),
+    };
+    let now = hatch_core::time::now();
+    let sid = hatch_agent::SessionStore::new(&h.db).create("t", &now).unwrap();
+    let r1 = agent.run_turn(&sid, "帮我建个周会并确认", &now).unwrap();
+    assert_eq!(r1.stop, StopReason::Answered, "{:?}", r1.answer);
+    let r2 = agent.run_turn(&sid, "2+2 等于多少", &now).unwrap();
+    assert_eq!(r2.stop, StopReason::Answered, "{:?}", r2.answer);
+    assert_eq!(r2.answer.as_deref(), Some("2+2 等于 4。"));
+    assert_eq!(model.requests().len(), 6, "no extra grade call next turn");
+}

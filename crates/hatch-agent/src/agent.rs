@@ -1066,7 +1066,16 @@ impl<'a> Agent<'a> {
                     !approvals.is_empty() || blocked,
                     now,
                 )?;
-                if dup_of.is_none() && !repeat_question {
+                // Only a call that actually executed occupies the
+                // duplicate identity: a bridge refusal ("call it
+                // directly"), a skill/plan refusal, or a queued
+                // approval ran nothing, so the corrected retry must
+                // not be intercepted as a duplicate.
+                let executed = reported_name == identity.name
+                    && approvals.is_empty()
+                    && !blocked
+                    && !plan_refused;
+                if dup_of.is_none() && !repeat_question && executed {
                     seen_calls.entry(dup_key).or_insert((
                         step,
                         hatch_tools::verification::result_reports_error(&content),
