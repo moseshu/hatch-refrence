@@ -429,6 +429,7 @@ impl<'a> Agent<'a> {
         let mut completeness_checked = false;
         let mut remediation_used = false;
         let mut remediation_effect_mark = 0usize;
+        let mut remediation_keys: Vec<String> = Vec::new();
         let mut readbacks = Vec::new();
         for attempt_step in 0..self.config.max_steps {
             let step = start_step + attempt_step;
@@ -761,6 +762,7 @@ impl<'a> Agent<'a> {
                         candidate: &candidate,
                         direct_effects: &unverified_direct_effects,
                         remediation_effect_mark,
+                        remediation_keys: &remediation_keys,
                         readbacks: &readbacks,
                         now,
                         cancel: &cancel,
@@ -786,6 +788,8 @@ impl<'a> Agent<'a> {
                         vr::Decision::Remediate => {
                             remediation_used = true;
                             remediation_effect_mark = unverified_direct_effects.len().max(1);
+                            remediation_keys = decision.blockers.iter()
+                                .filter_map(|b| b.key.clone()).collect();
                             let note = vr::remediation_note(input, &decision.blockers);
                             let _ = self.db.audit(
                                 &format!("chat:{session}"),
@@ -909,7 +913,18 @@ impl<'a> Agent<'a> {
                 // Exact-duplicate circuit breaker: an identical call that
                 // already succeeded this turn is intercepted, not re-run.
                 // A repeat after an error stays allowed (transient retry).
-                let dup_key = (call.name.clone(), canonical_args(&call.arguments));
+                // A bridged call's execution identity is the inner tool:
+                // duplicate detection, intent records and direct-effect
+                // accounting must not depend on the calling convention.
+                let effective_call = if call.name == bridge::USE_TOOL {
+                    bridge::parse_use_call(&call.arguments).ok().map(|(name, arguments)| {
+                        hatch_llm::ToolCall { id: call.id.clone(), name, arguments }
+                    })
+                } else {
+                    None
+                };
+                let identity = effective_call.as_ref().unwrap_or(call);
+                let dup_key = (identity.name.clone(), canonical_args(&identity.arguments));
                 let dup_of = if repeat_question {
                     None
                 } else {
@@ -946,7 +961,7 @@ impl<'a> Agent<'a> {
                 let effect_intent = if dup_of.is_some() || plan_refused {
                     None
                 } else {
-                    crate::verification::intent(self, session, call, now)?
+                    crate::verification::intent(self, session, identity, now)?
                 };
                 let mut reported_name = call.name.clone();
                 let (content, trust, approvals, image): (
@@ -1096,27 +1111,28 @@ impl<'a> Agent<'a> {
                         .get(&reported_name)
                         .is_some_and(|t| hatch_tools::verification::requires_evidence(t.class()))
                 {
+                    // State changed: re-reading afterwards is a fresh
+                    // observation, not a duplicate call. Write calls keep
+                    // their duplicate protection.
+                    seen_calls.retain(|(name, _), _| {
+                        !self.tools.get(name).is_some_and(|t| {
+                            matches!(
+                                t.class(),
+                                ActionClass::ReadPersonal
+                                    | ActionClass::FetchWeb
+                                    | ActionClass::BrowseLocal
+                            )
+                        })
+                    });
                     if remediation_effect_mark > 0 {
                         // Evidence must postdate the latest direct effect:
-                        // a fix-up write invalidates earlier readbacks, and
-                        // re-reading the same state afterwards is a fresh
-                        // observation, not a duplicate call.
+                        // a fix-up write invalidates earlier readbacks.
                         readbacks.clear();
-                        seen_calls.retain(|(name, _), _| {
-                            !self.tools.get(name).is_some_and(|t| {
-                                matches!(
-                                    t.class(),
-                                    ActionClass::ReadPersonal
-                                        | ActionClass::FetchWeb
-                                        | ActionClass::BrowseLocal
-                                )
-                            })
-                        });
                     }
                     unverified_direct_effects.push(crate::verification::DirectEffect {
                         key: effect_intent,
                         tool: reported_name.clone(),
-                        arguments: call.arguments.clone(),
+                        arguments: identity.arguments.clone(),
                     });
                 }
                 report.tool_calls.push(reported_name.clone());
