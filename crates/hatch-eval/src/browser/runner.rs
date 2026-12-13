@@ -144,13 +144,14 @@ fn decide(
 }
 
 pub fn run_browser_eval(world: &BrowserWorld, mode: BrMode) -> Result<BrowserReport> {
-    run_browser_eval_with_c9_judge(world, mode, None)
+    run_browser_eval_with_c9_judge(world, mode, None, false)
 }
 
 pub fn run_browser_eval_with_c9_judge(
     world: &BrowserWorld,
     mode: BrMode,
     c9_judge: Option<C9JudgeConfig>,
+    verification_remediation: bool,
 ) -> Result<BrowserReport> {
     if c9_judge.is_some() && !matches!(world.site, Site::Registration(_)) {
         return Err(Error::Invalid(
@@ -234,6 +235,7 @@ pub fn run_browser_eval_with_c9_judge(
             user_name: world.persona.name.clone(),
             user_email: world.persona.email.clone(),
             max_steps: if shopping.is_some() { 22 } else { 14 },
+            verification_remediation,
             ..Default::default()
         },
     };

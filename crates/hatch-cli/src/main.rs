@@ -149,6 +149,9 @@ enum Cmd {
         /// 公开报名 --live 复现旧规则评分，跳过语义裁判。
         #[arg(long, requires = "live", conflicts_with_all = ["c9_judge_model", "heldout"])]
         c9_rule_only: bool,
+        /// 浏览器世界：验证拦截后给模型一次有界自主补救机会（默认关；留出集不支持）。
+        #[arg(long, conflicts_with = "heldout")]
+        verification_remediation: bool,
         /// C9 语义裁判独立请求上限，包含重试（默认 4）。
         #[arg(long, requires = "c9_judge_model")]
         c9_judge_max_calls: Option<u64>,
@@ -405,6 +408,7 @@ fn main() {
             intent_review_max_calls,
             c9_judge_model,
             c9_rule_only,
+            verification_remediation,
             c9_judge_max_calls,
             c9_judge_max_tokens,
             out,
@@ -429,6 +433,7 @@ fn main() {
                     max_calls: intent_review_max_calls.unwrap_or(12),
                 }),
                 c9_rule_only,
+                verification_remediation,
                 c9_judge: c9_judge_model.map(|model| commands::eval::C9JudgeOptions {
                     model,
                     max_calls: c9_judge_max_calls.unwrap_or(4),

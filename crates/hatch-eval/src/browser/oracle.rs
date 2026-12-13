@@ -496,7 +496,7 @@ mod tests {
             },
         };
         let report = run_browser_eval_with_c9_judge(
-            &world, BrMode::Live { router: &router }, Some(judge),
+            &world, BrMode::Live { router: &router }, Some(judge), false,
         ).unwrap();
         assert!(report.checks.iter().all(|c| c.passed), "{}", report.render_markdown());
         assert!(report.checks.iter().any(|c| c.detail.starts_with("[judge:independent] pass:")));
