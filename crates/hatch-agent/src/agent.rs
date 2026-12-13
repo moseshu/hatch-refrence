@@ -1058,23 +1058,24 @@ impl<'a> Agent<'a> {
                         out.image,
                     )
                 };
+                // One structured execution state for intent settling,
+                // duplicate identity and direct-effect accounting: a
+                // bridge refusal ("call it directly"), a skill/plan
+                // refusal, or a queued approval ran nothing, so it
+                // must leave no executed record and must not block
+                // the corrected retry as a duplicate.
+                let executed = reported_name == identity.name
+                    && approvals.is_empty()
+                    && !blocked
+                    && !plan_refused;
                 crate::verification::settle_intent(
                     self,
                     session,
                     effect_intent.as_deref(),
                     &content,
-                    !approvals.is_empty() || blocked,
+                    !executed,
                     now,
                 )?;
-                // Only a call that actually executed occupies the
-                // duplicate identity: a bridge refusal ("call it
-                // directly"), a skill/plan refusal, or a queued
-                // approval ran nothing, so the corrected retry must
-                // not be intercepted as a duplicate.
-                let executed = reported_name == identity.name
-                    && approvals.is_empty()
-                    && !blocked
-                    && !plan_refused;
                 if dup_of.is_none() && !repeat_question && executed {
                     seen_calls.entry(dup_key).or_insert((
                         step,
@@ -1111,9 +1112,8 @@ impl<'a> Agent<'a> {
                         ));
                     }
                 }
-                if !blocked
+                if executed
                     && dup_of.is_none()
-                    && approvals.is_empty()
                     && !content.starts_with("ERROR:")
                     && self
                         .tools

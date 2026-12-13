@@ -525,3 +525,99 @@ fn accepted_history_does_not_block_later_turn() {
     assert_eq!(r2.answer.as_deref(), Some("2+2 等于 4。"));
     assert_eq!(model.requests().len(), 6, "no extra grade call next turn");
 }
+
+/// Audit: a bridged write refused by the bridge executed nothing and
+/// must leave no executed record; the direct retry then succeeds.
+#[test]
+fn refused_bridged_write_leaves_no_executed_record() {
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut h = Harness::new();
+    h.tools = default_registry().with(Arc::new(DirectEvent)).with(Arc::new(CalendarRead));
+    let args = json!({"title": "周会", "start": "2026-12-18 10:00"});
+    let model = Arc::new(ScriptedModel::ok("m", vec![
+        ChatResponse::calls(vec![call("1", "use_tool", json!({
+            "name": "propose_event", "arguments": args
+        }))]),
+        ChatResponse::calls(vec![call("2", "propose_event", args)]),
+        ChatResponse::text("已提交审批，等待确认。"),
+    ]));
+    let r = run(&h, model.clone(), config(true));
+    assert!(!matches!(r.stop, StopReason::VerificationBlocked(_)), "{:?}", r.answer);
+    assert_eq!(r.approvals.len(), 1, "direct retry queued exactly one approval");
+    let n: i64 = h.db.conn().query_row(
+        "SELECT COUNT(*) FROM verification_runs WHERE phase='executed'",
+        [], |row| row.get(0)).unwrap();
+    assert_eq!(n, 0, "nothing executed, nothing recorded as executed");
+}
+
+/// Audit: a historical acceptance conclusion does not expire with
+/// evidence freshness; an unrelated later task is not blocked.
+#[test]
+fn expired_acceptance_still_does_not_block_later_turn() {
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    std::env::set_var("HATCH_VERIFICATION_MODE", "enforce");
+    std::env::remove_var("HATCH_SEMANTIC_VERIFICATION");
+    let h = harness();
+    let model = Arc::new(ScriptedModel::ok("m", vec![
+        direct("1"),
+        ChatResponse::text("建好了。"),
+        ChatResponse::calls(vec![call("2", "calendar_snapshot", json!({}))]),
+        ChatResponse::text("已回读确认。"),
+        grade("pass", "read-1"),
+        ChatResponse::text("2+2 等于 4。"),
+    ]));
+    let router = Router::single(model.clone());
+    let agent = hatch_agent::Agent {
+        db: &h.db, router: &router, tools: &h.tools, executors: &h.exec,
+        gate: &h.gate, config: config(true),
+    };
+    let now = hatch_core::time::now();
+    let sid = hatch_agent::SessionStore::new(&h.db).create("t", &now).unwrap();
+    let r1 = agent.run_turn(&sid, "帮我建个周会并确认", &now).unwrap();
+    assert_eq!(r1.stop, StopReason::Answered, "{:?}", r1.answer);
+    // Age every persisted report far beyond the freshness window.
+    {
+        let conn = h.db.conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, report_json FROM verification_reports").unwrap();
+        let rows: Vec<(i64, String)> = stmt.query_map([], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        }).unwrap().collect::<Result<_, _>>().unwrap();
+        drop(stmt);
+        for (id, text) in rows {
+            let mut v: serde_json::Value = serde_json::from_str(&text).unwrap();
+            v["observed_at"] = json!("2020-01-01T00:00:00Z");
+            conn.execute("UPDATE verification_reports SET report_json=?1 WHERE id=?2",
+                hatch_store::params![v.to_string(), id]).unwrap();
+        }
+    }
+    let r2 = agent.run_turn(&sid, "2+2 等于多少", &now).unwrap();
+    assert_eq!(r2.stop, StopReason::Answered, "{:?}", r2.answer);
+    assert_eq!(model.requests().len(), 6, "no re-grade for a concluded action");
+}
+
+/// A historical action that never passed acceptance is not exempted:
+/// it still blocks until evidence is graded.
+#[test]
+fn unaccepted_history_is_not_exempted() {
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    std::env::set_var("HATCH_VERIFICATION_MODE", "enforce");
+    std::env::remove_var("HATCH_SEMANTIC_VERIFICATION");
+    let h = harness();
+    let model = Arc::new(ScriptedModel::ok("m", vec![
+        direct("1"),
+        ChatResponse::text("建好了。"),
+        ChatResponse::text("2+2 等于 4。"),
+    ]));
+    let router = Router::single(model.clone());
+    let agent = hatch_agent::Agent {
+        db: &h.db, router: &router, tools: &h.tools, executors: &h.exec,
+        gate: &h.gate, config: config(false),
+    };
+    let now = hatch_core::time::now();
+    let sid = hatch_agent::SessionStore::new(&h.db).create("t", &now).unwrap();
+    let r1 = agent.run_turn(&sid, "帮我建个周会并确认", &now).unwrap();
+    assert!(matches!(r1.stop, StopReason::VerificationBlocked(_)));
+    let r2 = agent.run_turn(&sid, "2+2 等于多少", &now).unwrap();
+    assert!(matches!(r2.stop, StopReason::VerificationBlocked(_)), "{:?}", r2.answer);
+}
