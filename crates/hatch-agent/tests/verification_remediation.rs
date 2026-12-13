@@ -50,11 +50,38 @@ impl Tool for DirectEvent {
     }
 }
 
+struct CalendarRead;
+
+impl Tool for CalendarRead {
+    fn spec(&self) -> hatch_llm::ToolSpec {
+        hatch_llm::ToolSpec {
+            name: "calendar_snapshot".into(),
+            description: "Read current calendar".into(),
+            parameters: json!({"type":"object","properties":{}}),
+        }
+    }
+    fn class(&self) -> ActionClass {
+        ActionClass::ReadPersonal
+    }
+    fn call(&self, args: &serde_json::Value, _: &ToolContext) -> hatch_core::Result<ToolOutput> {
+        if args["offline"] == true {
+            return Ok(ToolOutput::system(r#"{"error":"calendar unavailable"}"#));
+        }
+        Ok(ToolOutput::system("周会：已创建，编号 42"))
+    }
+}
+
+fn grade(verdict: &str, citation: &str) -> ChatResponse {
+    ChatResponse::text(json!({"items":[{
+        "id":"effect-1","verdict":verdict,"evidence":[citation],"reason":"calendar snapshot"
+    }]}).to_string())
+}
+
 fn harness() -> Harness {
     let mut policy = PolicyConfig::default();
     policy.set(ActionClass::WriteCalendar, Autonomy::ActNotify);
     let mut h = Harness::with_policy(policy);
-    h.tools = default_registry().with(Arc::new(DirectEvent));
+    h.tools = default_registry().with(Arc::new(DirectEvent)).with(Arc::new(CalendarRead));
     h
 }
 
@@ -83,7 +110,7 @@ fn run(h: &Harness, model: Arc<ScriptedModel>, cfg: AgentConfig) -> hatch_agent:
 
 fn remediation_notes(model: &ScriptedModel) -> usize {
     let reqs = model.requests();
-    let Some(last) = reqs.last() else { return 0 };
+    let Some(last) = reqs.iter().rev().find(|r| !r.json_mode) else { return 0 };
     last.messages
         .iter()
         .filter(|m| m.role == Role::User && m.text_content().contains("System verification check"))
@@ -128,15 +155,27 @@ fn remediation_feeds_missing_evidence_and_rechecks() {
         vec![
             direct("1"),
             ChatResponse::text("建好了。"),
-            readback("2"),
+            ChatResponse::calls(vec![call("2", "calendar_snapshot", json!({}))]),
             ChatResponse::text("已回读确认，周会建好了。"),
+            grade("pass", "read-1"),
         ],
     ));
     let r = run(&h, model.clone(), config(true));
     assert_eq!(r.stop, StopReason::Answered, "{:?}", r.answer);
     assert_eq!(r.answer.as_deref(), Some("已回读确认，周会建好了。"));
     assert_eq!(remediation_notes(&model), 1, "note injected exactly once");
-    assert_eq!(model.requests().len(), 4);
+    let requests = model.requests();
+    assert_eq!(requests.len(), 5);
+    let review = &requests[4];
+    assert!(review.tools.is_empty());
+    assert_eq!(review.messages.len(), 2);
+    let payload: serde_json::Value = serde_json::from_str(&review.messages[1].text_content()).unwrap();
+    assert_eq!(payload["goal"], "帮我建个周会并确认");
+    assert_eq!(payload["candidate"], "已回读确认，周会建好了。");
+    assert_eq!(payload["evidence"][0]["source"], "calendar_snapshot");
+    assert_eq!(payload["evidence"][0]["value"], "周会：已创建，编号 42");
+    assert!(payload["rubric"][0]["expected"].as_str().unwrap().contains("direct_event"));
+    assert!(r.verification.last().unwrap().accepted());
     // The note carries the goal and the missing evidence, as facts.
     let note = model
         .requests()
@@ -147,6 +186,94 @@ fn remediation_feeds_missing_evidence_and_rechecks() {
         .unwrap();
     assert!(note.contains("帮我建个周会并确认"), "{note}");
     assert!(note.contains("direct_event"), "{note}");
+}
+
+#[test]
+fn unrelated_readback_or_invalid_grade_never_unlocks_a_direct_effect() {
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    for verdict in [
+        grade("fail", "read-1"),
+        grade("ambiguous", "read-1"),
+        grade("pass", "invented"),
+        ChatResponse::text("invalid"),
+    ] {
+        let h = harness();
+        let model = Arc::new(ScriptedModel::ok("m", vec![
+            direct("1"), ChatResponse::text("建好了。"), readback("2"),
+            ChatResponse::text("已确认。"), verdict,
+        ]));
+        let r = run(&h, model.clone(), config(true));
+        assert!(matches!(r.stop, StopReason::VerificationBlocked(_)));
+        assert!(!r.verification.last().unwrap().accepted());
+        assert_eq!(model.requests().len(), 5);
+        assert_eq!(remediation_notes(&model), 1);
+    }
+}
+
+#[test]
+fn every_direct_action_needs_a_verdict() {
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let h = harness();
+    let model = Arc::new(ScriptedModel::ok("m", vec![
+        direct("1"),
+        ChatResponse::calls(vec![call("2", "direct_event", json!({"title":"月会"}))]),
+        ChatResponse::text("完成。"), readback("3"), ChatResponse::text("已确认。"),
+        grade("pass", "read-1"),
+    ]));
+    let r = run(&h, model.clone(), config(true));
+    assert!(matches!(r.stop, StopReason::VerificationBlocked(_)));
+    assert_eq!(r.verification.last().unwrap().checks.len(), 2);
+}
+
+#[test]
+fn failed_or_intercepted_read_is_not_new_evidence() {
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    for duplicate in [false, true] {
+        let h = harness();
+        let mut responses = vec![direct("1")];
+        if duplicate {
+            responses.push(readback("before"));
+        }
+        responses.push(ChatResponse::text("建好了。"));
+        responses.push(if duplicate {
+            readback("after")
+        } else {
+            ChatResponse::calls(vec![call("after", "calendar_snapshot", json!({"offline":true}))])
+        });
+        responses.push(ChatResponse::text("确认成功。"));
+        responses.push(grade("pass", "read-1"));
+        let model = Arc::new(ScriptedModel::ok("m", responses));
+        let r = run(&h, model.clone(), config(true));
+        assert!(matches!(r.stop, StopReason::VerificationBlocked(_)));
+        assert!(model.requests().iter().all(|req| !req.json_mode));
+    }
+}
+
+#[test]
+fn intercepted_duplicate_write_is_not_a_second_effect() {
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let h = harness();
+    let model = Arc::new(ScriptedModel::ok("m", vec![
+        direct("1"), direct("duplicate"), ChatResponse::text("完成。"),
+        ChatResponse::calls(vec![call("2", "calendar_snapshot", json!({}))]),
+        ChatResponse::text("已回读确认。"), grade("pass", "read-1"),
+    ]));
+    let r = run(&h, model, config(true));
+    assert_eq!(r.stop, StopReason::Answered);
+    assert_eq!(r.verification.last().unwrap().checks.len(), 1);
+}
+
+#[test]
+fn no_remediation_when_grade_would_spend_the_call_reserve() {
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    std::env::set_var("HATCH_VERIFICATION_MODE", "enforce");
+    let h = harness();
+    let model = Arc::new(ScriptedModel::ok("m", vec![direct("1"), ChatResponse::text("完成。")]));
+    let mut cfg = config(true);
+    cfg.reserved_model_calls = 1;
+    let (r, _) = h.run(Router::single(model.clone()).with_max_calls(5), cfg, "建个周会并确认");
+    assert!(matches!(r.stop, StopReason::VerificationBlocked(_)));
+    assert_eq!(model.requests().len(), 2);
 }
 
 /// A bare re-answer after the note is not new evidence: the gate
@@ -185,7 +312,7 @@ fn new_direct_effect_after_remediation_blocks_again() {
         vec![
             direct("1"),
             ChatResponse::text("建好了。"),
-            direct("2"),
+            ChatResponse::calls(vec![call("2", "direct_event", json!({"title":"月会"}))]),
             ChatResponse::text("两个都建好了。"),
             readback("3"),
             ChatResponse::text("确认都建好了。"),

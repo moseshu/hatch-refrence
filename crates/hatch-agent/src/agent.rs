@@ -427,14 +427,9 @@ impl<'a> Agent<'a> {
         let mut executed_effects: Vec<String> = Vec::new();
         let mut lookup_steps = 0;
         let mut completeness_checked = false;
-        // Bounded verification remediation (opt-in): one attempt per
-        // turn; `remediation_tool_mark` records the tool-call count
-        // when the note was injected so direct-effect blockers are
-        // discharged only if the model actually gathered new
-        // evidence afterwards, never for a bare re-answer.
         let mut remediation_used = false;
-        let mut remediation_tool_mark: Option<usize> = None;
         let mut remediation_effect_mark = 0usize;
+        let mut readbacks = Vec::new();
         for attempt_step in 0..self.config.max_steps {
             let step = start_step + attempt_step;
             if cancel.is_cancelled() {
@@ -757,8 +752,6 @@ impl<'a> Agent<'a> {
                     continue;
                 }
                 let candidate = resp.content.unwrap_or_default();
-                let direct_discharged = remediation_tool_mark
-                    .is_some_and(|mark| report.tool_calls.len() > mark);
                 let decision = crate::verification::check(
                     self,
                     &crate::verification::CheckInput {
@@ -766,12 +759,9 @@ impl<'a> Agent<'a> {
                         turn_id: &turn_id,
                         goal: input,
                         candidate: &candidate,
-                        direct_effects: if direct_discharged {
-                            &unverified_direct_effects[remediation_effect_mark..]
-                        } else {
-                            &unverified_direct_effects
-                        },
-                        direct_discharged,
+                        direct_effects: &unverified_direct_effects,
+                        remediation_effect_mark,
+                        readbacks: &readbacks,
                         now,
                         cancel: &cancel,
                     },
@@ -795,7 +785,6 @@ impl<'a> Agent<'a> {
                     match verdict {
                         vr::Decision::Remediate => {
                             remediation_used = true;
-                            remediation_tool_mark = Some(report.tool_calls.len());
                             remediation_effect_mark = unverified_direct_effects.len();
                             let note = vr::remediation_note(input, &decision.blockers);
                             let _ = self.db.audit(
@@ -1099,6 +1088,7 @@ impl<'a> Agent<'a> {
                     }
                 }
                 if !blocked
+                    && dup_of.is_none()
                     && approvals.is_empty()
                     && !content.starts_with("ERROR:")
                     && self
@@ -1106,7 +1096,11 @@ impl<'a> Agent<'a> {
                         .get(&reported_name)
                         .is_some_and(|t| hatch_tools::verification::requires_evidence(t.class()))
                 {
-                    unverified_direct_effects.push(format!("{} 缺少独立验收证据", reported_name));
+                    unverified_direct_effects.push(crate::verification::DirectEffect {
+                        key: effect_intent,
+                        tool: reported_name.clone(),
+                        arguments: call.arguments.clone(),
+                    });
                 }
                 report.tool_calls.push(reported_name.clone());
                 let read_only = self.tools.get(&reported_name).is_some_and(|t| {
@@ -1117,6 +1111,18 @@ impl<'a> Agent<'a> {
                             | ActionClass::BrowseLocal
                     )
                 });
+                // Only actual observations after the reminder can support a recheck.
+                // Never promote worker arguments, duplicates or errors to evidence.
+                if remediation_effect_mark > 0 && read_only && !blocked && dup_of.is_none()
+                    && approvals.is_empty() && !content.trim().is_empty()
+                    && !hatch_tools::verification::result_reports_error(&content)
+                {
+                    readbacks.push(crate::independent_grader::GraderEvidence {
+                        id: format!("read-{}", readbacks.len() + 1),
+                        source: reported_name.clone(),
+                        value: serde_json::Value::String(hatch_core::secrets::redact(&content)),
+                    });
+                }
                 did_lookup |= read_only && dup_of.is_none() && !blocked;
                 observed.push((
                     reported_name.clone(),

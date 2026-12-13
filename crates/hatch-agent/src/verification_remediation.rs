@@ -159,9 +159,10 @@ pub fn evaluate(blockers: &[Blocker], trigger: &Trigger) -> Decision {
         return Decision::Skip(SkipReason::InsufficientSteps);
     }
     if let Some(left) = trigger.remaining_calls {
-        // One remediation tool step plus the final answer, on top of
-        // whatever the caller reserved.
-        if left <= trigger.reserved_calls + 1 {
+        // Allow a read, a final answer and, for direct actions, an isolated grade.
+        let direct = blockers.iter().any(|b| b.kind == BlockerKind::DirectEffect);
+        let required = if direct { 3 } else { 2 };
+        if left.saturating_sub(trigger.reserved_calls) < required {
             return Decision::Skip(SkipReason::InsufficientCalls);
         }
     }
@@ -318,14 +319,14 @@ mod tests {
             ),
             (
                 Trigger {
-                    remaining_calls: Some(1),
+                    remaining_calls: Some(2),
                     ..trigger()
                 },
                 SkipReason::InsufficientCalls,
             ),
             (
                 Trigger {
-                    remaining_calls: Some(3),
+                    remaining_calls: Some(4),
                     reserved_calls: 2,
                     ..trigger()
                 },
@@ -346,11 +347,11 @@ mod tests {
                 ..trigger()
             },
             Trigger {
-                remaining_calls: Some(2),
+                remaining_calls: Some(3),
                 ..trigger()
             },
             Trigger {
-                remaining_calls: Some(4),
+                remaining_calls: Some(5),
                 reserved_calls: 2,
                 ..trigger()
             },
