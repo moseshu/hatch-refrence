@@ -47,7 +47,9 @@ pub fn grade(
 }
 
 const SEQUENCE: &str = concat!(
-    "The rubric lists actions in execution order. Assess their net outcome and the final claims. ",
+    "Assess effect items in execution order. Separately judge final-answer using the full goal, ",
+    "candidate and independent observations. A supported action alone cannot establish that ",
+    "the answer is supported. Do not transfer verdicts between these items. ",
     "A later correction can supersede earlier replaceable state only on the same resource, ",
     "when independent readback proves the corrected final state. In that case pass the superseded ",
     "item too, citing the final evidence and explaining the correction. Never erase distinct or ",
