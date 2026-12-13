@@ -74,6 +74,13 @@ pub struct AgentConfig {
     /// request (see [`crate::completeness`]). Default on; the check
     /// runs at most once per turn.
     pub completeness_check: bool,
+    /// Bounded self-remediation after a turn-end verification block:
+    /// when every blocker is model-remediable and the turn has
+    /// headroom, feed the missing-evidence list back once and let
+    /// the model read back / continue / report honestly, then verify
+    /// again (see [`crate::verification_remediation`]). Default off
+    /// until live validation decides the default.
+    pub verification_remediation: bool,
     /// Return control to the caller after persisting a tool batch that queued
     /// an approval for this turn. The caller is responsible for resuming.
     pub yield_on_approval: bool,
@@ -168,6 +175,7 @@ impl Default for AgentConfig {
             plan_id: None,
             reanchor_every: crate::reanchor::DEFAULT_REANCHOR_EVERY,
             completeness_check: true,
+            verification_remediation: false,
             yield_on_approval: false,
             yield_on_approval_kind: None,
             reserved_model_calls: 0,

@@ -18,6 +18,11 @@ use std::collections::{HashMap, HashSet};
 pub(crate) struct Decision {
     pub text: Option<String>,
     pub blocked: bool,
+    /// Structured blockers behind a blocked decision, classified for
+    /// the remediation trigger (see `verification_remediation`).
+    pub blockers: Vec<crate::verification_remediation::Blocker>,
+    /// Approvals pending or approved-but-unexecuted at check time.
+    pub pending: usize,
 }
 
 /// Everything the turn-end verification needs besides the agent and
@@ -28,6 +33,11 @@ pub(crate) struct CheckInput<'a> {
     pub goal: &'a str,
     pub candidate: &'a str,
     pub direct_effects: &'a [String],
+    /// A remediation round already ran and produced new tool calls,
+    /// so direct-effect records from before it no longer block on
+    /// their own. New direct effects after remediation arrive via
+    /// `direct_effects` and block again.
+    pub direct_discharged: bool,
     pub now: &'a Timestamp,
     pub cancel: &'a CancelToken,
 }
@@ -41,6 +51,7 @@ pub(crate) fn check(
         session,
         turn_id,
         direct_effects,
+        direct_discharged,
         now,
         cancel,
         ..
@@ -95,7 +106,8 @@ pub(crate) fn check(
     }
     let replaced = superseded_states(agent, &approvals, &superseded, cancel)?;
     superseded.extend(replaced);
-    let mut blockers = Vec::new();
+    let mut blockers: Vec<crate::verification_remediation::Blocker> = Vec::new();
+    use crate::verification_remediation::{Blocker, BlockerKind};
     let mut pending = 0;
     let mut semantic_evidence = Vec::new();
     for a in &approvals {
@@ -109,7 +121,7 @@ pub(crate) fn check(
             continue;
         }
         if a.status == ApprovalStatus::NeedsReview {
-            blockers.push(format!("审批 {id} 执行结果不明，需要人工核对"));
+            blockers.push(Blocker::new(BlockerKind::NeedsReview, format!("审批 {id} 执行结果不明，需要人工核对")));
             continue;
         }
         if a.status != ApprovalStatus::Executed {
@@ -148,7 +160,7 @@ pub(crate) fn check(
             record = store.get(&owner, 0, id)?.unwrap();
         }
         if record.contract != contract {
-            blockers.push(format!("审批 {id} 的校验规则已变化，需要重新核对"));
+            blockers.push(Blocker::new(BlockerKind::Integrity, format!("审批 {id} 的校验规则已变化，需要重新核对")));
             continue;
         }
         let mut latest = store.latest(&owner, 0, id)?;
@@ -204,7 +216,22 @@ pub(crate) fn check(
         }
         if let Some(r) = latest {
             if !r.accepted() {
-                blockers.push(r.reason());
+                let kind = if r.checks.iter().any(|c| c.rule == "executor-missing") {
+                    BlockerKind::MissingExecutor
+                } else if r.checks.iter().any(|c| c.rule == "approval-integrity") {
+                    BlockerKind::Integrity
+                } else {
+                    BlockerKind::Readback
+                };
+                let detail = r.reason();
+                blockers.push(Blocker::new(
+                    kind,
+                    if detail.is_empty() {
+                        format!("审批 {id} 独立回读未通过")
+                    } else {
+                        detail
+                    },
+                ));
             }
             if r.verdict == Verdict::Pass && report.approvals.contains(id) && a.payload_intact() {
                 // Semantic evidence is the observed state, projected
@@ -243,30 +270,42 @@ pub(crate) fn check(
             }
             report.verification.push(r);
         } else {
-            blockers.push(format!("审批 {id} 没有验证报告"));
+            blockers.push(Blocker::new(BlockerKind::MissingReport, format!("审批 {id} 没有验证报告")));
         }
     }
-    for (key, version, record) in store.records(&owner)? {
-        if key.starts_with("direct:") && record.mode == VerificationMode::Enforce {
-            blockers.push(format!(
-                "直接动作 {key} 缺少独立验收记录（{}）；需要人工核对",
-                record.phase
-            ));
+    if !direct_discharged {
+        for (key, version, record) in store.records(&owner)? {
+            if key.starts_with("direct:") && record.mode == VerificationMode::Enforce {
+                blockers.push(Blocker::new(
+                    BlockerKind::DirectEffect,
+                    format!(
+                        "直接动作 {key} 缺少独立验收记录（{}）；需要人工核对",
+                        record.phase
+                    ),
+                ));
+            }
+            let _ = version;
         }
-        let _ = version;
     }
     // Direct state-changing tools have no immutable approval payload to read
     // back against. They must not inherit success from the model's answer.
     if VerificationMode::configured()? == VerificationMode::Enforce {
-        blockers.extend(direct_effects.iter().cloned());
+        blockers.extend(
+            direct_effects
+                .iter()
+                .map(|d| Blocker::new(BlockerKind::DirectEffect, d.clone())),
+        );
     }
     if !blockers.is_empty() {
+        let details: Vec<&str> = blockers.iter().map(|b| b.detail.as_str()).collect();
         return Ok(Decision {
             text: Some(format!(
                 "任务尚未通过验证：{}。已经生效的动作不会自动重做。",
-                blockers.join("；")
+                details.join("；")
             )),
             blocked: true,
+            blockers,
+            pending,
         });
     }
     if pending > 0 {
@@ -275,20 +314,30 @@ pub(crate) fn check(
                 "已有 {pending} 项动作等待审批或执行，任务尚未完成；可在审批列表中查看。"
             )),
             blocked: false,
+            blockers,
+            pending,
         });
     }
     if !semantic_evidence.is_empty()
         && std::env::var("HATCH_SEMANTIC_VERIFICATION").ok().as_deref() == Some("1")
     {
         let text = semantic_grade(agent, input, semantic_evidence, report)?;
+        let blockers = match &text {
+            Some(t) => vec![Blocker::new(BlockerKind::Semantic, t.clone())],
+            None => Vec::new(),
+        };
         return Ok(Decision {
             blocked: text.is_some(),
             text,
+            blockers,
+            pending,
         });
     }
     Ok(Decision {
         text: None,
         blocked: false,
+        blockers,
+        pending,
     })
 }
 
