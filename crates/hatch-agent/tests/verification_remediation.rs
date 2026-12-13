@@ -354,3 +354,30 @@ fn insufficient_steps_stays_terminal() {
     );
     assert_eq!(remediation_notes(&model), 0);
 }
+
+/// Remediation may need to finish or fix the work, not only read back:
+/// a fix-up direct write during remediation invalidates earlier
+/// readbacks, the same read afterwards is a fresh observation (not a
+/// duplicate), and the recheck grades evidence against both effects.
+#[test]
+fn remediation_fixup_write_rechecks_against_all_effects() {
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let h = harness();
+    let grade2 = ChatResponse::text(json!({"items":[
+        {"id":"effect-1","verdict":"pass","evidence":["read-1"],"reason":"snapshot"},
+        {"id":"effect-2","verdict":"pass","evidence":["read-1"],"reason":"snapshot"}
+    ]}).to_string());
+    let model = Arc::new(ScriptedModel::ok("m", vec![
+        direct("1"),
+        ChatResponse::text("建好了。"),
+        ChatResponse::calls(vec![call("2", "calendar_snapshot", json!({}))]),
+        ChatResponse::calls(vec![call("3", "direct_event", json!({"title": "周会（修正）"}))]),
+        ChatResponse::calls(vec![call("4", "calendar_snapshot", json!({}))]),
+        ChatResponse::text("已修正并回读确认。"),
+        grade2,
+    ]));
+    let r = run(&h, model.clone(), config(true));
+    assert_eq!(r.stop, StopReason::Answered, "{:?}", r.answer);
+    assert_eq!(model.requests().len(), 7);
+    assert_eq!(remediation_notes(&model), 1);
+}
