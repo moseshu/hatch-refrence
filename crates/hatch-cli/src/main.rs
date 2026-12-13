@@ -143,9 +143,12 @@ enum Cmd {
         /// L0 评审独立请求上限，包含重试（默认 12）。
         #[arg(long, requires = "intent_review_model")]
         intent_review_max_calls: Option<u64>,
-        /// 仅浏览器报名世界（--live 开发模式）：启用独立 C9 语义裁判。填 config.toml 中的模型配置名，或 env（优先读取 HATCH_C9_JUDGE_*，否则回退 HATCH_LLM_*；HATCH_C9_JUDGE_* 不能与 inference.proxy_url 同用）。
+        /// 公开报名 --live 默认用 HATCH_C9_JUDGE_*。可指定 config.toml 中的裁判名。显式 env 缺少独立配置时会使用 HATCH_LLM_*。
         #[arg(long)]
         c9_judge_model: Option<String>,
+        /// 公开报名 --live 复现旧规则评分，跳过语义裁判。
+        #[arg(long, requires = "live", conflicts_with_all = ["c9_judge_model", "heldout"])]
+        c9_rule_only: bool,
         /// C9 语义裁判独立请求上限，包含重试（默认 4）。
         #[arg(long, requires = "c9_judge_model")]
         c9_judge_max_calls: Option<u64>,
@@ -401,6 +404,7 @@ fn main() {
             intent_review_model,
             intent_review_max_calls,
             c9_judge_model,
+            c9_rule_only,
             c9_judge_max_calls,
             c9_judge_max_tokens,
             out,
@@ -424,6 +428,7 @@ fn main() {
                     model,
                     max_calls: intent_review_max_calls.unwrap_or(12),
                 }),
+                c9_rule_only,
                 c9_judge: c9_judge_model.map(|model| commands::eval::C9JudgeOptions {
                     model,
                     max_calls: c9_judge_max_calls.unwrap_or(4),
