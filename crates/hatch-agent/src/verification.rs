@@ -291,10 +291,19 @@ pub(crate) fn check(
         && agent.router.remaining_calls().is_none_or(|n| n > agent.config.reserved_model_calls)
         && VerificationMode::configured()? == VerificationMode::Enforce;
     let mut reconsidered: Vec<serde_json::Value> = Vec::new();
+    let mut reconsidered_keys: Vec<Option<String>> = Vec::new();
     for (key, _, record) in store.records(&owner)? {
         if key.starts_with("direct:") && record.mode == VerificationMode::Enforce {
             let covered = direct_effects.iter().any(|d| d.key.as_deref() == Some(key.as_str()))
                 || remediation_keys.iter().any(|k| k == &key);
+            // An action whose semantic acceptance was persisted in an
+            // earlier turn stays accepted; it must not block later,
+            // unrelated tasks in the same conversation.
+            if record.phase == "verified"
+                && store.latest(&owner, 0, &key)?.is_some_and(|r| r.accepted())
+            {
+                continue;
+            }
             if recheck && record.phase == "executed" && covered {
                 let contract: serde_json::Value =
                     serde_json::from_str(&record.contract).unwrap_or(serde_json::Value::Null);
@@ -302,6 +311,7 @@ pub(crate) fn check(
                     "tool": contract.get("tool").cloned().unwrap_or(serde_json::Value::Null),
                     "arguments": contract.get("arguments").cloned().unwrap_or(serde_json::Value::Null),
                 }));
+                reconsidered_keys.push(Some(key.clone()));
                 continue;
             }
             blockers.push(Blocker::with_key(
@@ -330,6 +340,7 @@ pub(crate) fn check(
         for d in direct_effects {
             if d.key.as_deref().is_none_or(|k| !recorded.contains(k)) {
                 reconsidered.push(serde_json::json!({"tool": d.tool, "arguments": d.arguments}));
+                reconsidered_keys.push(d.key.clone());
             }
         }
         let items = reconsidered.iter().enumerate().map(|(index, action)| {
@@ -341,8 +352,41 @@ pub(crate) fn check(
                 ),
             }
         }).collect();
-        if let Some(reason) = semantic_grade(agent, input, readbacks.to_vec(), report, items, true)? {
-            blockers.push(Blocker::new(BlockerKind::Semantic, reason));
+        match semantic_grade(agent, input, readbacks.to_vec(), report, items, true)? {
+            Some(reason) => blockers.push(Blocker::new(BlockerKind::Semantic, reason)),
+            None => {
+                // Persist acceptance per action identity so later
+                // turns recognise these effects as verified instead
+                // of re-blocking on their executed records.
+                let grade_step = report.verification.last()
+                    .map(|r| r.step_id.clone()).unwrap_or_default();
+                for key in reconsidered_keys.iter().flatten() {
+                    if let Some(record) = store.get(&owner, 0, key)? {
+                        if record.phase == "executed" {
+                            let check = EvidenceCheck {
+                                verdict: Verdict::Pass,
+                                ..EvidenceCheck::unknown(
+                                    "remediation-semantic-v1",
+                                    format!("补救语义验收通过（{grade_step}）"),
+                                )
+                            };
+                            store.save(&VerificationReport {
+                                owner: owner.clone(),
+                                version: 0,
+                                step_id: key.clone(),
+                                contract_digest: digest(record.contract.as_bytes()),
+                                rules_digest: digest(RULESET.as_bytes()),
+                                mode: record.mode,
+                                attempt: record.attempts + 1,
+                                observed_at: to_rfc3339(&hatch_core::time::now()),
+                                verdict: Verdict::Pass,
+                                shadow_verdict: Some(Verdict::Pass),
+                                checks: vec![check],
+                            })?;
+                        }
+                    }
+                }
+            }
         }
     }
     if !blockers.is_empty() {
