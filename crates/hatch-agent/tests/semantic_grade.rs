@@ -759,3 +759,41 @@ fn identical_correction_resubmission_is_deduplicated() {
         .collect();
     assert_eq!(chain.len(), 2, "one failed call and one correction: {chain:?}");
 }
+
+#[test]
+fn resumed_approval_without_direct_writes_still_runs_contract_grader() {
+    use hatch_policy::{Autonomy, Gatekeeper, PolicyConfig};
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    std::env::set_var("HATCH_SEMANTIC_VERIFICATION", "1");
+    std::env::remove_var("HATCH_ACCEPTANCE_ENFORCE");
+    let h = harness(true);
+    let mut policy = PolicyConfig::default();
+    policy.set(ActionClass::FetchWeb, Autonomy::Draft);
+    let gate = Gatekeeper::new(policy);
+    let (router, seen) = scripted("pass");
+    let agent = hatch_agent::Agent {
+        db: &h.db, router: &router, tools: &h.tools, executors: &h.exec, gate: &gate,
+        config: AgentConfig {
+            completeness_check: false,
+            yield_on_approval: true,
+            verification_remediation: true,
+            acceptance: vec![nl("nl-1", "回答引用了页面来源")],
+            ..Default::default()
+        },
+    };
+    let now = hatch_core::time::now();
+    let sid = hatch_agent::SessionStore::new(&h.db).create("task", &now).unwrap();
+    let mut task = hatch_agent::TaskEvidence::default();
+    let goal = "打开页面看看会议在哪";
+    let first = agent.run_task_turn(&sid, goal, &now, Default::default(), &mut task).unwrap();
+    assert_eq!(first.stop, StopReason::AwaitingApproval);
+    let id = &first.approvals[0];
+    ApprovalQueue::new(&h.db).decide(id, true, "test", &now).unwrap();
+    execute_approved(&h.db, &h.exec, id, &now).unwrap();
+    let report = agent.run_task_turn(&sid, "继续", &now, Default::default(), &mut task).unwrap();
+    std::env::remove_var("HATCH_SEMANTIC_VERIFICATION");
+    assert_eq!(l3_report(&report).shadow(), Verdict::Pass);
+    let data = grader_payload(&seen);
+    assert_eq!(data["goal"], goal);
+    assert_eq!(data["evidence"][0]["id"], *id);
+}

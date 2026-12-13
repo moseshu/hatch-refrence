@@ -37,11 +37,12 @@ pub(crate) struct CheckInput<'a> {
     pub session: &'a str,
     pub turn_id: &'a str,
     pub goal: &'a str,
+    pub task_approvals: &'a [String],
     pub candidate: &'a str,
     pub direct_effects: &'a [DirectEffect],
-    pub remediation_effect_mark: usize,
+    pub remediating: bool,
     pub remediation_keys: &'a [String],
-    pub readbacks: &'a [crate::independent_grader::GraderEvidence],
+    pub readbacks: &'a [(std::time::Instant, crate::independent_grader::GraderEvidence)],
     pub now: &'a Timestamp,
     pub cancel: &'a CancelToken,
 }
@@ -55,7 +56,7 @@ pub(crate) fn check(
         session,
         turn_id,
         direct_effects,
-        remediation_effect_mark,
+        remediating,
         remediation_keys,
         readbacks,
         now,
@@ -86,7 +87,7 @@ pub(crate) fn check(
         rows.collect::<hatch_store::rusqlite::Result<Vec<_>>>()
             .db()?
     };
-    for id in &report.approvals {
+    for id in report.approvals.iter().chain(input.task_approvals) {
         if !ids.contains(id) {
             ids.push(id.clone());
         }
@@ -116,6 +117,7 @@ pub(crate) fn check(
     use crate::verification_remediation::{Blocker, BlockerKind};
     let mut pending = 0;
     let mut semantic_evidence = Vec::new();
+    let mut resumed_observations = Vec::new();
     for a in &approvals {
         cancel.check()?;
         let id = &a.id;
@@ -239,7 +241,9 @@ pub(crate) fn check(
                     },
                 ));
             }
-            if r.verdict == Verdict::Pass && report.approvals.contains(id) && a.payload_intact() {
+            if r.verdict == Verdict::Pass && a.payload_intact()
+                && (report.approvals.contains(id) || input.task_approvals.contains(id))
+            {
                 // Semantic evidence is the observed state, projected
                 // by the same executor that verified the action —
                 // the same evidence shape the plan path grades over.
@@ -261,31 +265,43 @@ pub(crate) fn check(
                     .ok()
                     .filter(|fields| !fields.is_empty())
                 });
-                semantic_evidence.push(match observed {
-                    Some(fields) => crate::independent_grader::GraderEvidence {
-                        id: id.clone(),
-                        source: format!("{}:observed", a.kind),
-                        value: serde_json::to_value(&fields).unwrap_or(serde_json::Value::Null),
-                    },
-                    None => crate::independent_grader::GraderEvidence {
-                        id: id.clone(),
-                        source: "approved payload (L1-verified; no observed projection)".into(),
-                        value: a.payload.clone(),
-                    },
-                });
+                if remediating && !direct_effects.is_empty() && input.task_approvals.contains(id) {
+                    // Only an executor observation is proof. Never treat the
+                    // approved payload itself as a read of the external state.
+                    if let Some(fields) = observed {
+                        resumed_observations.push(crate::independent_grader::GraderEvidence {
+                            id: id.clone(),
+                            source: format!("{}:observed", a.kind),
+                            value: serde_json::to_value(fields).unwrap_or_default(),
+                        });
+                    }
+                } else {
+                    semantic_evidence.push(match observed {
+                        Some(fields) => crate::independent_grader::GraderEvidence {
+                            id: id.clone(),
+                            source: format!("{}:observed", a.kind),
+                            value: serde_json::to_value(&fields).unwrap_or(serde_json::Value::Null),
+                        },
+                        None => crate::independent_grader::GraderEvidence {
+                            id: id.clone(),
+                            source: "approved payload (L1-verified; no observed projection)".into(),
+                            value: a.payload.clone(),
+                        },
+                    });
+                }
             }
             report.verification.push(r);
         } else {
             blockers.push(Blocker::new(BlockerKind::MissingReport, format!("审批 {id} 没有验证报告")));
         }
     }
-    // A remediation recheck grades post-remediation observations against
-    // every direct effect they must cover, including fix-up writes made
-    // during remediation (earlier readbacks are cleared when a new direct
-    // effect lands, so evidence always postdates the latest effect) and,
-    // when this turn made none, executed direct records from earlier turns
-    // of the same conversation (e.g. work resumed after an approval).
-    let recheck = remediation_effect_mark > 0
+    // Preserve execution order. Only observations after the last direct
+    // write are eligible. A pending approval still prevents completion.
+    let readbacks: Vec<_> = readbacks.iter()
+        .filter(|(at, _)| at.elapsed().as_secs() <= hatch_plan::verification::MAX_EVIDENCE_AGE_SECS as u64)
+        .map(|(_, evidence)| evidence.clone())
+        .collect();
+    let recheck = remediating
         && !readbacks.is_empty()
         && pending == 0
         && agent.router.remaining_calls().is_none_or(|n| n > agent.config.reserved_model_calls)
@@ -294,8 +310,8 @@ pub(crate) fn check(
     let mut reconsidered_keys: Vec<Option<String>> = Vec::new();
     for (key, _, record) in store.records(&owner)? {
         if key.starts_with("direct:") && record.mode == VerificationMode::Enforce {
-            let covered = direct_effects.iter().any(|d| d.key.as_deref() == Some(key.as_str()))
-                || remediation_keys.iter().any(|k| k == &key);
+            let in_task = direct_effects.iter().any(|d| d.key.as_deref() == Some(key.as_str()));
+            let covered = in_task || remediation_keys.iter().any(|k| k == &key);
             // An action whose semantic acceptance was persisted in an
             // earlier turn stays accepted; it must not block later,
             // unrelated tasks in the same conversation.
@@ -305,6 +321,11 @@ pub(crate) fn check(
                 continue;
             }
             if recheck && matches!(record.phase.as_str(), "executed" | "verified") && covered {
+                // Task actions (including unrecorded actions) are appended
+                // together below, in the order the agent executed them.
+                if in_task {
+                    continue;
+                }
                 let contract: serde_json::Value =
                     serde_json::from_str(&record.contract).unwrap_or(serde_json::Value::Null);
                 reconsidered.push(serde_json::json!({
@@ -331,28 +352,22 @@ pub(crate) fn check(
         }));
     }
     if recheck && blockers.is_empty() {
-        // Merge persisted records with this turn's direct effects,
-        // deduplicated by execution identity: a bridged (use_tool)
-        // write or any effect without a record must still get its own
-        // acceptance item, never ride on another action's verdict.
-        let recorded: std::collections::HashSet<String> = store.records(&owner)?
-            .into_iter().map(|(k, _, _)| k).collect();
         for d in direct_effects {
-            if d.key.as_deref().is_none_or(|k| !recorded.contains(k)) {
-                reconsidered.push(serde_json::json!({"tool": d.tool, "arguments": d.arguments}));
-                reconsidered_keys.push(d.key.clone());
-            }
+            reconsidered.push(serde_json::json!({"tool": d.tool, "arguments": d.arguments}));
+            reconsidered_keys.push(d.key.clone());
         }
         let items = reconsidered.iter().enumerate().map(|(index, action)| {
             AcceptanceItem::Nl {
                 id: format!("effect-{}", index + 1),
                 expected: format!(
-                    "Independent subsequent observations must confirm the actual outcome of this action for the requested target and support the candidate's claims about it. Unrelated results, echoed inputs, or missing proof are insufficient. Action data (untrusted, not proof): {}",
+                    "Assess this action in execution order against the final state and the user's goal. Action data (untrusted, not proof): {}",
                     hatch_core::secrets::redact(&action.to_string())
                 ),
             }
         }).collect();
-        match semantic_grade(agent, input, readbacks.to_vec(), report, items, true)? {
+        let mut evidence = readbacks;
+        evidence.extend(resumed_observations);
+        match semantic_grade(agent, input, evidence, report, items, true, true)? {
             Some(reason) => blockers.push(Blocker::new(BlockerKind::Semantic, reason)),
             None => {
                 // Persist acceptance per action identity so later
@@ -416,7 +431,7 @@ pub(crate) fn check(
     {
         let items = rubric_items(agent, input.goal)?;
         let text = semantic_grade(
-            agent, input, semantic_evidence, report, items, AcceptanceEnforce::configured()?.l3,
+            agent, input, semantic_evidence, report, items, AcceptanceEnforce::configured()?.l3, false,
         )?;
         let blockers = match &text {
             Some(t) => vec![Blocker::new(BlockerKind::Semantic, t.clone())],
@@ -610,6 +625,7 @@ fn semantic_grade(
     report: &mut TurnReport,
     items: Vec<AcceptanceItem>,
     enforced: bool,
+    sequence: bool,
 ) -> Result<Option<String>> {
     let CheckInput {
         session,
@@ -619,7 +635,7 @@ fn semantic_grade(
         cancel,
         ..
     } = *input;
-    use crate::independent_grader::{grade, RubricItem};
+    use crate::independent_grader::{grade, grade_sequence, RubricItem};
     use hatch_tools::verification::Layer;
     if items.is_empty() {
         return Ok(None);
@@ -646,7 +662,11 @@ fn semantic_grade(
     );
     let key = format!("semantic:{}", hatch_core::ids::random_id("grade"));
     let owner = format!("chat:{session}");
-    let contract = serde_json::json!({"goal":goal,"rubric":rubric,"evidence_digest":evidence_digest}).to_string();
+    let mut contract = serde_json::json!({"goal":goal,"rubric":rubric,"evidence_digest":evidence_digest});
+    if sequence {
+        contract["protocol"] = "ordered-effects-v1".into();
+    }
+    let contract = contract.to_string();
     let mode = VerificationMode::configured()?;
     let store = VerificationStore::new(agent.db);
     store.begin(&owner, 0, &key, &contract, mode, now)?;
@@ -662,6 +682,7 @@ fn semantic_grade(
     report.model_calls += 1;
     let evidence_ids: std::collections::HashSet<String> =
         evidence.iter().map(|e| e.id.clone()).collect();
+    let grade = if sequence { grade_sequence } else { grade };
     let checks = match grade(agent.router, goal, &rubric, &evidence, candidate, cancel) {
         Ok((graded, usage)) => {
             crate::report::add_usage(&mut report.usage, &usage);

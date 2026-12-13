@@ -48,6 +48,32 @@ pub struct Agent<'a> {
     pub config: AgentConfig,
 }
 
+/// A single task's in-memory verification handoff. Create a fresh value per
+/// task and reuse it only for its approval continuations, never for new input.
+/// No tools, permissions or budget are carried by this handle.
+#[derive(Default)]
+pub struct TaskEvidence(Option<ApprovalHandoff>);
+
+struct ApprovalHandoff {
+    session: String,
+    origin: String,
+    goal: String,
+    effects: Vec<crate::verification::DirectEffect>,
+    keys: Vec<String>,
+    reads: Vec<(std::time::Instant, crate::independent_grader::GraderEvidence)>,
+    remediating: bool,
+    approvals: Vec<String>,
+}
+
+impl ApprovalHandoff {
+    fn save(mut self, task: Option<&mut TaskEvidence>, report: &TurnReport) {
+        if let Some(task) = task {
+            self.approvals.extend(report.approvals.iter().cloned());
+            task.0 = Some(self);
+        }
+    }
+}
+
 impl<'a> Agent<'a> {
     fn layers(
         &self,
@@ -199,7 +225,7 @@ impl<'a> Agent<'a> {
         opts: RunOptions<'_>,
         continuation: Option<&TurnContinuation>,
     ) -> Result<TurnReport> {
-        self.run_inner(session, input, now, opts, continuation, None, None)
+        self.run_inner(session, input, now, opts, continuation, None, None, None)
     }
 
     /// Run with an injected L0 reviewer and optional prior user intent.
@@ -211,7 +237,7 @@ impl<'a> Agent<'a> {
         opts: RunOptions<'_>,
         review: TurnIntentReview<'_>,
     ) -> Result<TurnReport> {
-        self.run_inner(session, input, now, opts, None, Some(review), None)
+        self.run_inner(session, input, now, opts, None, Some(review), None, None)
     }
 
     /// Observe the request that received a response, before its tool calls
@@ -224,7 +250,20 @@ impl<'a> Agent<'a> {
         opts: RunOptions<'_>,
         observer: &mut ModelResponseObserver<'_>,
     ) -> Result<TurnReport> {
-        self.run_inner(session, input, now, opts, None, None, Some(observer))
+        self.run_inner(session, input, now, opts, None, None, Some(observer), None)
+    }
+
+    /// Run one turn of a task whose caller controls approval resumption.
+    /// The handoff is consumed on entry and renewed only at another approval.
+    pub fn run_task_turn(
+        &self,
+        session: &str,
+        input: &str,
+        now: &Timestamp,
+        opts: RunOptions<'_>,
+        task: &mut TaskEvidence,
+    ) -> Result<TurnReport> {
+        self.run_inner(session, input, now, opts, None, None, None, Some(task))
     }
 
     fn run_inner(
@@ -236,7 +275,18 @@ impl<'a> Agent<'a> {
         continuation: Option<&TurnContinuation>,
         intent_review: Option<TurnIntentReview<'_>>,
         mut on_model_response: Option<&mut ModelResponseObserver<'_>>,
+        mut task: Option<&mut TaskEvidence>,
     ) -> Result<TurnReport> {
+        let mut prior = task.as_deref_mut().and_then(|t| t.0.take());
+        if let Some(saved) = &prior {
+            let origin = self.config.origin.clone().unwrap_or_else(|| format!("chat:{session}"));
+            if saved.session != session || saved.origin != origin {
+                return Err(hatch_core::Error::Invalid("补救证据与当前任务会话不匹配".into()));
+            }
+        }
+        if !self.config.verification_remediation {
+            prior = None;
+        }
         let RunOptions {
             mut on_delta,
             cancel,
@@ -408,7 +458,7 @@ impl<'a> Agent<'a> {
         // A skill allowlist narrows what the model may call for the rest of
         // this turn, including tools loaded mid-turn via `load_skill`.
         let mut skill_allowlist = self.config.skill_tools.clone();
-        let mut unverified_direct_effects = Vec::new();
+
         let mut retried_truncation = false;
         let mut overflow_compaction: Option<crate::compact_trigger::OverflowCompaction> = None;
         // Record only successful executions. A failed attempt leaves the
@@ -426,10 +476,16 @@ impl<'a> Agent<'a> {
         let mut executed_effects: Vec<String> = Vec::new();
         let mut lookup_steps = 0;
         let mut completeness_checked = false;
-        let mut remediation_used = false;
-        let mut remediation_effect_mark = 0usize;
-        let mut remediation_keys: Vec<String> = Vec::new();
-        let mut readbacks = Vec::new();
+        let mut handoff = prior.unwrap_or_else(|| ApprovalHandoff {
+            session: session.into(),
+            origin: origin.clone(),
+            goal: input.into(),
+            effects: Vec::new(),
+            keys: Vec::new(),
+            reads: Vec::new(),
+            remediating: false,
+            approvals: Vec::new(),
+        });
         for attempt_step in 0..self.config.max_steps {
             let step = start_step + attempt_step;
             if cancel.is_cancelled() {
@@ -757,12 +813,13 @@ impl<'a> Agent<'a> {
                     &crate::verification::CheckInput {
                         session,
                         turn_id: &turn_id,
-                        goal: input,
+                        goal: &handoff.goal,
+                        task_approvals: &handoff.approvals,
                         candidate: &candidate,
-                        direct_effects: &unverified_direct_effects,
-                        remediation_effect_mark,
-                        remediation_keys: &remediation_keys,
-                        readbacks: &readbacks,
+                        direct_effects: &handoff.effects,
+                        remediating: handoff.remediating,
+                        remediation_keys: &handoff.keys,
+                        readbacks: &handoff.reads,
                         now,
                         cancel: &cancel,
                     },
@@ -778,18 +835,20 @@ impl<'a> Agent<'a> {
                             budget_wrapup,
                             depth: self.config.depth,
                             pending_approvals: decision.pending,
-                            already_remediated: remediation_used,
+                            already_remediated: handoff.remediating,
                             remaining_calls: self.router.remaining_calls(),
                             reserved_calls: self.config.reserved_model_calls,
                         },
                     );
                     match verdict {
                         vr::Decision::Remediate => {
-                            remediation_used = true;
-                            remediation_effect_mark = unverified_direct_effects.len().max(1);
-                            remediation_keys = decision.blockers.iter()
-                                .filter_map(|b| b.key.clone()).collect();
-                            let note = vr::remediation_note(input, &decision.blockers);
+                            handoff.remediating = true;
+                            // Explicit tasks may only discharge their own effects.
+                            if task.is_none() {
+                                handoff.keys = decision.blockers.iter()
+                                    .filter_map(|b| b.key.clone()).collect();
+                            }
+                            let note = vr::remediation_note(&handoff.goal, &decision.blockers);
                             let _ = self.db.audit(
                                 &format!("chat:{session}"),
                                 "verification_remediation",
@@ -811,6 +870,9 @@ impl<'a> Agent<'a> {
                             );
                         }
                     }
+                }
+                if self.config.verification_remediation && decision.pending > 0 {
+                    handoff.save(task, &report);
                 }
                 let text = decision.text.unwrap_or_else(|| candidate.clone());
                 if let Some(sink) = on_delta.as_mut() {
@@ -1130,12 +1192,12 @@ impl<'a> Agent<'a> {
                             )
                         })
                     });
-                    if remediation_effect_mark > 0 {
+                    if handoff.remediating {
                         // Evidence must postdate the latest direct effect:
                         // a fix-up write invalidates earlier readbacks.
-                        readbacks.clear();
+                        handoff.reads.clear();
                     }
-                    unverified_direct_effects.push(crate::verification::DirectEffect {
+                    handoff.effects.push(crate::verification::DirectEffect {
                         key: effect_intent,
                         tool: reported_name.clone(),
                         arguments: identity.arguments.clone(),
@@ -1152,15 +1214,16 @@ impl<'a> Agent<'a> {
                 });
                 // Only actual observations after the reminder can support a recheck.
                 // Never promote worker arguments, duplicates or errors to evidence.
-                if remediation_effect_mark > 0 && read_only && !blocked && dup_of.is_none()
+                if handoff.remediating && read_only && !blocked && dup_of.is_none()
                     && approvals.is_empty() && !content.trim().is_empty()
                     && !hatch_tools::verification::result_reports_error(&content)
                 {
-                    readbacks.push(crate::independent_grader::GraderEvidence {
-                        id: format!("read-{}", readbacks.len() + 1),
+                    let evidence = crate::independent_grader::GraderEvidence {
+                        id: format!("read-{}", handoff.reads.len() + 1),
                         source: reported_name.clone(),
                         value: serde_json::Value::String(hatch_core::secrets::redact(&content)),
-                    });
+                    };
+                    handoff.reads.push((std::time::Instant::now(), evidence));
                 }
                 did_lookup |= read_only && dup_of.is_none() && !blocked;
                 observed.push((
@@ -1256,6 +1319,9 @@ impl<'a> Agent<'a> {
                             || self.config.yield_on_approval_kind == Some(approval.kind.as_str()))
                     {
                         report.stop = StopReason::AwaitingApproval;
+                        if self.config.verification_remediation {
+                            handoff.save(task, &report);
+                        }
                         return Ok(report);
                     }
                 }
