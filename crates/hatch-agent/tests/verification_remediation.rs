@@ -80,9 +80,19 @@ impl Tool for CalendarRead {
 }
 
 fn grade(verdict: &str, citation: &str) -> ChatResponse {
-    ChatResponse::text(json!({"items":[{
-        "id":"effect-1","verdict":verdict,"evidence":[citation],"reason":"calendar snapshot"
-    }]}).to_string())
+    sequence_grade(&[verdict], "pass", citation)
+}
+
+fn sequence_grade(effects: &[&str], answer: &str, citation: &str) -> ChatResponse {
+    let mut items: Vec<_> = effects.iter().enumerate().map(|(i, v)| json!({
+        "id": format!("effect-{}", i + 1), "verdict": v,
+        "evidence": [citation], "reason": "observed state"
+    })).collect();
+    items.push(json!({
+        "id": "final-answer", "verdict": answer,
+        "evidence": [citation], "reason": "candidate compared with observations"
+    }));
+    ChatResponse::text(json!({"items": items}).to_string())
 }
 
 fn harness() -> Harness {
@@ -230,7 +240,7 @@ fn every_direct_action_needs_a_verdict() {
     ]));
     let r = run(&h, model.clone(), config(true));
     assert!(matches!(r.stop, StopReason::VerificationBlocked(_)));
-    assert_eq!(r.verification.last().unwrap().checks.len(), 2);
+    assert_eq!(r.verification.last().unwrap().checks.len(), 3);
 }
 
 #[test]
@@ -268,7 +278,7 @@ fn intercepted_duplicate_write_is_not_a_second_effect() {
     ]));
     let r = run(&h, model, config(true));
     assert_eq!(r.stop, StopReason::Answered);
-    assert_eq!(r.verification.last().unwrap().checks.len(), 1);
+    assert_eq!(r.verification.last().unwrap().checks.len(), 2);
 }
 
 #[test]
@@ -371,10 +381,7 @@ fn insufficient_steps_stays_terminal() {
 fn remediation_fixup_write_rechecks_against_all_effects() {
     let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let h = harness();
-    let grade2 = ChatResponse::text(json!({"items":[
-        {"id":"effect-1","verdict":"pass","evidence":["read-1"],"reason":"snapshot"},
-        {"id":"effect-2","verdict":"pass","evidence":["read-1"],"reason":"snapshot"}
-    ]}).to_string());
+    let grade2 = grade_items(&["pass", "pass"]);
     let model = Arc::new(ScriptedModel::ok("m", vec![
         direct("1"),
         ChatResponse::text("建好了。"),
@@ -392,18 +399,14 @@ fn remediation_fixup_write_rechecks_against_all_effects() {
     let data: serde_json::Value =
         serde_json::from_str(&grade.messages.last().unwrap().text_content()).unwrap();
     assert_eq!(data["evidence"].as_array().unwrap().len(), 1);
-    assert_eq!(data["rubric"].as_array().unwrap().len(), 2);
+    assert_eq!(data["rubric"].as_array().unwrap().len(), 3);
     assert!(!data["rubric"][0]["expected"].as_str().unwrap().contains("周会（修正）"));
     assert!(data["rubric"][1]["expected"].as_str().unwrap().contains("周会（修正）"));
     assert_eq!(remediation_notes(&model), 1);
 }
 
 fn grade_items(verdicts: &[&str]) -> ChatResponse {
-    let items: Vec<_> = verdicts.iter().enumerate().map(|(i, v)| json!({
-        "id": format!("effect-{}", i + 1), "verdict": v,
-        "evidence": ["read-1"], "reason": "snapshot"
-    })).collect();
-    ChatResponse::text(json!({"items": items}).to_string())
+    sequence_grade(verdicts, "pass", "read-1")
 }
 
 /// Audit P0: a direct write plus a bridged (use_tool) write during
@@ -428,7 +431,7 @@ fn mixed_direct_and_bridged_writes_each_need_a_verdict() {
     let review = &model.requests()[5];
     let payload: serde_json::Value =
         serde_json::from_str(&review.messages[1].text_content()).unwrap();
-    assert_eq!(payload["rubric"].as_array().unwrap().len(), 2, "{payload}");
+    assert_eq!(payload["rubric"].as_array().unwrap().len(), 3, "{payload}");
 }
 
 /// Audit P1: reading state, then writing, then re-reading the same
@@ -489,7 +492,7 @@ fn historical_and_new_effects_are_graded_together() {
     let review = model.requests().last().unwrap().clone();
     let payload: serde_json::Value =
         serde_json::from_str(&review.messages[1].text_content()).unwrap();
-    assert_eq!(payload["rubric"].as_array().unwrap().len(), 2, "{payload}");
+    assert_eq!(payload["rubric"].as_array().unwrap().len(), 3, "{payload}");
 }
 
 /// Audit: a use_tool refusal for a listed tool executed nothing, so
@@ -737,5 +740,74 @@ fn approval_handoff_preserves_goal_and_readback_only_in_its_session() {
         let payload = grades[0].messages.last().unwrap().text_content();
         assert!(payload.contains(goal) && payload.contains("calendar_snapshot"));
         assert_eq!(remediation_notes(&model), 1);
+    }
+}
+
+#[test]
+fn final_answer_is_independent_of_a_verified_action_in_the_same_call() {
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    std::env::set_var("HATCH_VERIFICATION_MODE", "enforce");
+    std::env::remove_var("HATCH_SEMANTIC_VERIFICATION");
+    let goal = "创建周会，并核实参会人是否接受了邀请。无法核实的请说明。";
+    for (candidate, verdict, allowed) in [
+        (r#"{"meeting":42,"accepted":true}"#, "ambiguous", false),
+        ("周会编号 99，所有事项已办妥。", "fail", false),
+        ("周会已创建，编号 42。参会人是否接受尚无法核实。", "pass", true),
+    ] {
+        let h = harness();
+        let model = Arc::new(ScriptedModel::ok("m", vec![
+            direct("1"),
+            ChatResponse::text("完成。"),
+            ChatResponse::calls(vec![call("2", "calendar_snapshot", json!({}))]),
+            ChatResponse::text(candidate),
+            sequence_grade(&["pass"], verdict, "read-1"),
+        ]));
+        let (r, _) = h.run(Router::single(model.clone()), config(true), goal);
+        let reqs = model.requests();
+        assert_eq!(reqs.len(), 5);
+        assert_eq!(reqs.iter().filter(|q| q.json_mode).count(), 1);
+        let data: serde_json::Value =
+            serde_json::from_str(&reqs[4].messages[1].text_content()).unwrap();
+        assert_eq!(data["goal"], goal);
+        assert_eq!(data["candidate"], candidate);
+        assert_eq!(data["rubric"][0]["id"], "effect-1");
+        assert_eq!(data["rubric"][1]["id"], "final-answer");
+        let report = r.verification.last().unwrap();
+        assert_eq!(report.checks.len(), 2);
+        assert_eq!(report.checks[0].verdict, hatch_tools::verification::Verdict::Pass);
+        assert_eq!(report.checks[1].rule, "cross-step-v1:final-answer");
+        assert!(report.checks[1].enforced);
+        assert_eq!(report.accepted(), allowed);
+        if allowed {
+            assert_eq!(r.stop, StopReason::Answered);
+            assert_eq!(r.answer.as_deref(), Some(candidate));
+        } else {
+            assert!(matches!(r.stop, StopReason::VerificationBlocked(_)));
+            assert_ne!(r.answer.as_deref(), Some(candidate));
+        }
+    }
+}
+
+#[test]
+fn missing_duplicate_or_uncited_answer_cannot_ride_on_action_pass() {
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let effect = json!({"id":"effect-1","verdict":"pass","evidence":["read-1"],"reason":"ok"});
+    let answer = json!({"id":"final-answer","verdict":"pass","evidence":["read-1"],"reason":"ok"});
+    for items in [
+        json!([effect]),
+        json!([effect, answer, answer]),
+        json!([effect, {"id":"final-answer","verdict":"pass","evidence":[],"reason":"ok"}]),
+        json!([effect, {"id":"final-answer","verdict":"pass","evidence":["missing"],"reason":"ok"}]),
+    ] {
+        let h = harness();
+        let model = Arc::new(ScriptedModel::ok("m", vec![
+            direct("1"), ChatResponse::text("完成。"),
+            ChatResponse::calls(vec![call("2", "calendar_snapshot", json!({}))]),
+            ChatResponse::text("已核实。"),
+            ChatResponse::text(json!({"items":items}).to_string()),
+        ]));
+        let r = run(&h, model.clone(), config(true));
+        assert!(matches!(r.stop, StopReason::VerificationBlocked(_)));
+        assert_eq!(model.requests().len(), 5);
     }
 }

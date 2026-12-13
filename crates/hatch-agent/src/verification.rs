@@ -356,7 +356,7 @@ pub(crate) fn check(
             reconsidered.push(serde_json::json!({"tool": d.tool, "arguments": d.arguments}));
             reconsidered_keys.push(d.key.clone());
         }
-        let items = reconsidered.iter().enumerate().map(|(index, action)| {
+        let mut items: Vec<_> = reconsidered.iter().enumerate().map(|(index, action)| {
             AcceptanceItem::Nl {
                 id: format!("effect-{}", index + 1),
                 expected: format!(
@@ -365,6 +365,22 @@ pub(crate) fn check(
                 ),
             }
         }).collect();
+        // The answer is a separate obligation, never a persisted action.
+        // It can assert outcomes beyond the actions that produced records.
+        items.push(AcceptanceItem::Nl {
+            id: "final-answer".into(),
+            expected: concat!(
+                "Independently evaluate the entire candidate against the original goal. ",
+                "Account for each requested outcome and every material factual claim, including ",
+                "implicit claims in structured values and outcomes outside the listed actions. ",
+                "Cite observations supporting the claims at the stated precision. Distinguish ",
+                "an attempted or accepted action from its downstream outcome. Contradicted claims ",
+                "fail. Unsupported claims or unresolved conflicts require ambiguous or fail. ",
+                "An accurate partial report may pass if it clearly identifies what remains ",
+                "unverified, respects the requested constraints and never implies full completion. ",
+                "An omission or vague disclaimer cannot excuse an unsupported claim."
+            ).into(),
+        });
         let mut evidence = readbacks;
         evidence.extend(resumed_observations);
         match semantic_grade(agent, input, evidence, report, items, true, true)? {
@@ -664,7 +680,7 @@ fn semantic_grade(
     let owner = format!("chat:{session}");
     let mut contract = serde_json::json!({"goal":goal,"rubric":rubric,"evidence_digest":evidence_digest});
     if sequence {
-        contract["protocol"] = "ordered-effects-v1".into();
+        contract["protocol"] = "ordered-effects-v2".into();
     }
     let contract = contract.to_string();
     let mode = VerificationMode::configured()?;
