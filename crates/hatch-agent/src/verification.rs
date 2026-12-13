@@ -40,6 +40,7 @@ pub(crate) struct CheckInput<'a> {
     pub candidate: &'a str,
     pub direct_effects: &'a [DirectEffect],
     pub remediation_effect_mark: usize,
+    pub remediation_keys: &'a [String],
     pub readbacks: &'a [crate::independent_grader::GraderEvidence],
     pub now: &'a Timestamp,
     pub cancel: &'a CancelToken,
@@ -55,6 +56,7 @@ pub(crate) fn check(
         turn_id,
         direct_effects,
         remediation_effect_mark,
+        remediation_keys,
         readbacks,
         now,
         cancel,
@@ -292,7 +294,7 @@ pub(crate) fn check(
     for (key, _, record) in store.records(&owner)? {
         if key.starts_with("direct:") && record.mode == VerificationMode::Enforce {
             let covered = direct_effects.iter().any(|d| d.key.as_deref() == Some(key.as_str()))
-                || direct_effects.is_empty();
+                || remediation_keys.iter().any(|k| k == &key);
             if recheck && record.phase == "executed" && covered {
                 let contract: serde_json::Value =
                     serde_json::from_str(&record.contract).unwrap_or(serde_json::Value::Null);
@@ -302,22 +304,33 @@ pub(crate) fn check(
                 }));
                 continue;
             }
-            blockers.push(Blocker::new(
+            blockers.push(Blocker::with_key(
                 BlockerKind::DirectEffect,
                 format!("直接动作 {key} 缺少独立验收记录（{}）；需要人工核对", record.phase),
+                Some(key.clone()),
             ));
         }
     }
     if !recheck && VerificationMode::configured()? == VerificationMode::Enforce {
         blockers.extend(direct_effects.iter().map(|d| {
-            Blocker::new(BlockerKind::DirectEffect, format!("{} 缺少独立验收证据", d.tool))
+            Blocker::with_key(
+                BlockerKind::DirectEffect,
+                format!("{} 缺少独立验收证据", d.tool),
+                d.key.clone(),
+            )
         }));
     }
     if recheck && blockers.is_empty() {
-        if reconsidered.is_empty() {
-            reconsidered = direct_effects.iter()
-                .map(|d| serde_json::json!({"tool": d.tool, "arguments": d.arguments}))
-                .collect();
+        // Merge persisted records with this turn's direct effects,
+        // deduplicated by execution identity: a bridged (use_tool)
+        // write or any effect without a record must still get its own
+        // acceptance item, never ride on another action's verdict.
+        let recorded: std::collections::HashSet<String> = store.records(&owner)?
+            .into_iter().map(|(k, _, _)| k).collect();
+        for d in direct_effects {
+            if d.key.as_deref().is_none_or(|k| !recorded.contains(k)) {
+                reconsidered.push(serde_json::json!({"tool": d.tool, "arguments": d.arguments}));
+            }
         }
         let items = reconsidered.iter().enumerate().map(|(index, action)| {
             AcceptanceItem::Nl {

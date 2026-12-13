@@ -67,14 +67,18 @@ impl BlockerKind {
 pub struct Blocker {
     pub kind: BlockerKind,
     pub detail: String,
+    /// Execution identity of the blocked direct action, when known.
+    /// Remediation captures these keys so the recheck covers exactly
+    /// the actions that blocked, plus any new ones made while fixing.
+    pub key: Option<String>,
 }
 
 impl Blocker {
     pub fn new(kind: BlockerKind, detail: impl Into<String>) -> Self {
-        Blocker {
-            kind,
-            detail: detail.into(),
-        }
+        Blocker { kind, detail: detail.into(), key: None }
+    }
+    pub fn with_key(kind: BlockerKind, detail: impl Into<String>, key: Option<String>) -> Self {
+        Blocker { kind, detail: detail.into(), key }
     }
 }
 

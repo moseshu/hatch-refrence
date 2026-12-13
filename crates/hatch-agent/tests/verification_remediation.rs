@@ -381,3 +381,97 @@ fn remediation_fixup_write_rechecks_against_all_effects() {
     assert_eq!(model.requests().len(), 7);
     assert_eq!(remediation_notes(&model), 1);
 }
+
+fn grade_items(verdicts: &[&str]) -> ChatResponse {
+    let items: Vec<_> = verdicts.iter().enumerate().map(|(i, v)| json!({
+        "id": format!("effect-{}", i + 1), "verdict": v,
+        "evidence": ["read-1"], "reason": "snapshot"
+    })).collect();
+    ChatResponse::text(json!({"items": items}).to_string())
+}
+
+/// Audit P0: a direct write plus a bridged (use_tool) write during
+/// remediation must both reach the grader; one verdict must not
+/// discharge the other action.
+#[test]
+fn mixed_direct_and_bridged_writes_each_need_a_verdict() {
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let h = harness();
+    let model = Arc::new(ScriptedModel::ok("m", vec![
+        direct("1"),
+        ChatResponse::text("周会建好了。"),
+        ChatResponse::calls(vec![call("2", "use_tool", json!({
+            "name": "direct_event", "arguments": {"title": "月会"}
+        }))]),
+        ChatResponse::calls(vec![call("3", "calendar_snapshot", json!({}))]),
+        ChatResponse::text("周会和月会都建好了。"),
+        grade_items(&["pass", "ambiguous"]),
+    ]));
+    let r = run(&h, model.clone(), config(true));
+    assert!(matches!(r.stop, StopReason::VerificationBlocked(_)), "{:?}", r.answer);
+    let review = &model.requests()[5];
+    let payload: serde_json::Value =
+        serde_json::from_str(&review.messages[1].text_content()).unwrap();
+    assert_eq!(payload["rubric"].as_array().unwrap().len(), 2, "{payload}");
+}
+
+/// Audit P1: reading state, then writing, then re-reading the same
+/// state during remediation is a fresh observation, not a duplicate.
+#[test]
+fn reread_after_first_write_is_not_a_duplicate() {
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let h = harness();
+    let model = Arc::new(ScriptedModel::ok("m", vec![
+        ChatResponse::calls(vec![call("0", "calendar_snapshot", json!({}))]),
+        direct("1"),
+        ChatResponse::text("建好了。"),
+        ChatResponse::calls(vec![call("2", "calendar_snapshot", json!({}))]),
+        ChatResponse::text("已回读确认。"),
+        grade("pass", "read-1"),
+    ]));
+    let r = run(&h, model.clone(), config(true));
+    assert_eq!(r.stop, StopReason::Answered, "{:?}", r.answer);
+    assert_eq!(model.requests().len(), 6);
+}
+
+/// Audit P1: a historical direct action from an earlier turn plus a
+/// new direct action in the resumed turn are graded together.
+#[test]
+fn historical_and_new_effects_are_graded_together() {
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    std::env::set_var("HATCH_VERIFICATION_MODE", "enforce");
+    std::env::remove_var("HATCH_SEMANTIC_VERIFICATION");
+    let h = harness();
+    let model = Arc::new(ScriptedModel::ok("m", vec![
+        // Turn 1: direct write, premature claim, remediation off in
+        // effect because the scripted answer is terminal here.
+        direct("1"),
+        ChatResponse::text("建好了。"),
+        // Turn 2 (resumed): new direct write, claim, remediation,
+        // readback, final answer, grade over both effects.
+        ChatResponse::calls(vec![call("2", "direct_event", json!({"title": "月会"}))]),
+        ChatResponse::text("月会也建好了。"),
+        ChatResponse::calls(vec![call("3", "calendar_snapshot", json!({}))]),
+        ChatResponse::text("两场会都已回读确认。"),
+        grade_items(&["pass", "pass"]),
+    ]));
+    let router = Router::single(model.clone());
+    let agent = hatch_agent::Agent {
+        db: &h.db, router: &router, tools: &h.tools, executors: &h.exec,
+        gate: &h.gate, config: config(false),
+    };
+    let now = hatch_core::time::now();
+    let sid = hatch_agent::SessionStore::new(&h.db).create("t", &now).unwrap();
+    let r1 = agent.run_turn(&sid, "帮我建个周会并确认", &now).unwrap();
+    assert!(matches!(r1.stop, StopReason::VerificationBlocked(_)));
+    let agent2 = hatch_agent::Agent {
+        db: &h.db, router: &router, tools: &h.tools, executors: &h.exec,
+        gate: &h.gate, config: config(true),
+    };
+    let r2 = agent2.run_turn(&sid, "继续，再建个月会并确认", &now).unwrap();
+    assert_eq!(r2.stop, StopReason::Answered, "{:?}", r2.answer);
+    let review = model.requests().last().unwrap().clone();
+    let payload: serde_json::Value =
+        serde_json::from_str(&review.messages[1].text_content()).unwrap();
+    assert_eq!(payload["rubric"].as_array().unwrap().len(), 2, "{payload}");
+}

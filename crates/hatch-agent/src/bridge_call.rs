@@ -124,7 +124,7 @@ pub fn bridge_call(
                     // A name outside the profile is refused by dispatch as
                     // unknown, exactly as a direct call would be — and it
                     // keeps use_tool's own name, since nothing ran under it.
-                    let reported = if bridge.contains(&name) { name } else { own };
+                    let reported = if tools.get(&name).is_some() { name } else { own };
                     (
                         out.content,
                         out.trust,
