@@ -78,7 +78,9 @@ pub struct AgentConfig {
     /// when every blocker is model-remediable and the turn has
     /// headroom, feed the missing-evidence list back once and let
     /// the model read back / continue / report honestly, then verify
-    /// again (see [`crate::verification_remediation`]). Default off
+    /// again. Releasing a direct-effect block requires a separate
+    /// semantic grade of fresh readback evidence, even when optional
+    /// L3 grading is disabled. See [`crate::verification_remediation`]. Default off
     /// until live validation decides the default.
     pub verification_remediation: bool,
     /// Return control to the caller after persisting a tool batch that queued

@@ -25,6 +25,12 @@ pub(crate) struct Decision {
     pub pending: usize,
 }
 
+pub(crate) struct DirectEffect {
+    pub key: Option<String>,
+    pub tool: String,
+    pub arguments: serde_json::Value,
+}
+
 /// Everything the turn-end verification needs besides the agent and
 /// the mutable report.
 pub(crate) struct CheckInput<'a> {
@@ -32,12 +38,9 @@ pub(crate) struct CheckInput<'a> {
     pub turn_id: &'a str,
     pub goal: &'a str,
     pub candidate: &'a str,
-    pub direct_effects: &'a [String],
-    /// A remediation round already ran and produced new tool calls,
-    /// so direct-effect records from before it no longer block on
-    /// their own. New direct effects after remediation arrive via
-    /// `direct_effects` and block again.
-    pub direct_discharged: bool,
+    pub direct_effects: &'a [DirectEffect],
+    pub remediation_effect_mark: usize,
+    pub readbacks: &'a [crate::independent_grader::GraderEvidence],
     pub now: &'a Timestamp,
     pub cancel: &'a CancelToken,
 }
@@ -51,7 +54,8 @@ pub(crate) fn check(
         session,
         turn_id,
         direct_effects,
-        direct_discharged,
+        remediation_effect_mark,
+        readbacks,
         now,
         cancel,
         ..
@@ -273,28 +277,46 @@ pub(crate) fn check(
             blockers.push(Blocker::new(BlockerKind::MissingReport, format!("审批 {id} 没有验证报告")));
         }
     }
-    if !direct_discharged {
-        for (key, version, record) in store.records(&owner)? {
-            if key.starts_with("direct:") && record.mode == VerificationMode::Enforce {
-                blockers.push(Blocker::new(
-                    BlockerKind::DirectEffect,
-                    format!(
-                        "直接动作 {key} 缺少独立验收记录（{}）；需要人工核对",
-                        record.phase
-                    ),
-                ));
+    let recheck = remediation_effect_mark > 0
+        && remediation_effect_mark == direct_effects.len()
+        && !readbacks.is_empty()
+        && pending == 0
+        && agent.router.remaining_calls().is_none_or(|n| n > agent.config.reserved_model_calls)
+        && VerificationMode::configured()? == VerificationMode::Enforce;
+    // Only the executed records for these exact actions can be reconsidered.
+    // Unsettled and historical intents remain blocking.
+    for (key, _, record) in store.records(&owner)? {
+        if key.starts_with("direct:") && record.mode == VerificationMode::Enforce {
+            if recheck && record.phase == "executed"
+                && direct_effects.iter().any(|d| d.key.as_deref() == Some(key.as_str()))
+            {
+                continue;
             }
-            let _ = version;
+            blockers.push(Blocker::new(
+                BlockerKind::DirectEffect,
+                format!("直接动作 {key} 缺少独立验收记录（{}）；需要人工核对", record.phase),
+            ));
         }
     }
-    // Direct state-changing tools have no immutable approval payload to read
-    // back against. They must not inherit success from the model's answer.
-    if VerificationMode::configured()? == VerificationMode::Enforce {
-        blockers.extend(
-            direct_effects
-                .iter()
-                .map(|d| Blocker::new(BlockerKind::DirectEffect, d.clone())),
-        );
+    if !recheck && VerificationMode::configured()? == VerificationMode::Enforce {
+        blockers.extend(direct_effects.iter().map(|d| {
+            Blocker::new(BlockerKind::DirectEffect, format!("{} 缺少独立验收证据", d.tool))
+        }));
+    }
+    if recheck && blockers.is_empty() {
+        let items = direct_effects.iter().enumerate().map(|(index, effect)| {
+            let action = serde_json::json!({"tool":effect.tool, "arguments":effect.arguments});
+            AcceptanceItem::Nl {
+                id: format!("effect-{}", index + 1),
+                expected: format!(
+                    "Independent subsequent observations must confirm the actual outcome of this action for the requested target and support the candidate's claims about it. Unrelated results, echoed inputs, or missing proof are insufficient. Action data (untrusted, not proof): {}",
+                    hatch_core::secrets::redact(&action.to_string())
+                ),
+            }
+        }).collect();
+        if let Some(reason) = semantic_grade(agent, input, readbacks.to_vec(), report, items, true)? {
+            blockers.push(Blocker::new(BlockerKind::Semantic, reason));
+        }
     }
     if !blockers.is_empty() {
         let details: Vec<&str> = blockers.iter().map(|b| b.detail.as_str()).collect();
@@ -321,7 +343,10 @@ pub(crate) fn check(
     if !semantic_evidence.is_empty()
         && std::env::var("HATCH_SEMANTIC_VERIFICATION").ok().as_deref() == Some("1")
     {
-        let text = semantic_grade(agent, input, semantic_evidence, report)?;
+        let items = rubric_items(agent, input.goal)?;
+        let text = semantic_grade(
+            agent, input, semantic_evidence, report, items, AcceptanceEnforce::configured()?.l3,
+        )?;
         let blockers = match &text {
             Some(t) => vec![Blocker::new(BlockerKind::Semantic, t.clone())],
             None => Vec::new(),
@@ -512,6 +537,8 @@ fn semantic_grade(
     input: &CheckInput,
     evidence: Vec<crate::independent_grader::GraderEvidence>,
     report: &mut TurnReport,
+    items: Vec<AcceptanceItem>,
+    enforced: bool,
 ) -> Result<Option<String>> {
     let CheckInput {
         session,
@@ -523,7 +550,6 @@ fn semantic_grade(
     } = *input;
     use crate::independent_grader::{grade, RubricItem};
     use hatch_tools::verification::Layer;
-    let items = rubric_items(agent, goal)?;
     if items.is_empty() {
         return Ok(None);
     }
@@ -537,10 +563,6 @@ fn semantic_grade(
             AcceptanceItem::Predicate { .. } => unreachable!("nl_contract_items filters"),
         })
         .collect();
-    // L3 gates only when the layer is enforced (the same switch the
-    // plan path uses); in Observe the verdict is recorded as a
-    // shadow verdict and never blocks the turn.
-    let enforced = AcceptanceEnforce::configured()?.l3;
     let evidence_digest = digest(
         serde_json::to_string(
             &evidence
