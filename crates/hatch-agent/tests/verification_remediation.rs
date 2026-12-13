@@ -387,6 +387,14 @@ fn remediation_fixup_write_rechecks_against_all_effects() {
     let r = run(&h, model.clone(), config(true));
     assert_eq!(r.stop, StopReason::Answered, "{:?}", r.answer);
     assert_eq!(model.requests().len(), 7);
+    let requests = model.requests();
+    let grade = requests.last().unwrap();
+    let data: serde_json::Value =
+        serde_json::from_str(&grade.messages.last().unwrap().text_content()).unwrap();
+    assert_eq!(data["evidence"].as_array().unwrap().len(), 1);
+    assert_eq!(data["rubric"].as_array().unwrap().len(), 2);
+    assert!(!data["rubric"][0]["expected"].as_str().unwrap().contains("周会（修正）"));
+    assert!(data["rubric"][1]["expected"].as_str().unwrap().contains("周会（修正）"));
     assert_eq!(remediation_notes(&model), 1);
 }
 
@@ -660,5 +668,74 @@ fn successful_write_retry_blocks_duplicates_across_call_paths() {
         assert!(reply(1).contains("transient failure"));
         assert!(reply(2).contains("created"));
         assert!(reply(3).contains("duplicates step 2"), "{}", reply(3));
+    }
+}
+
+#[test]
+fn a_sequence_pass_cannot_omit_an_observation() {
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let h = harness();
+    let model = Arc::new(ScriptedModel::ok("m", vec![
+        direct("create"),
+        ChatResponse::text("完成。"),
+        ChatResponse::calls(vec![call("snapshot", "calendar_snapshot", json!({}))]),
+        readback("other"),
+        ChatResponse::text("已核实。"),
+        grade("pass", "read-1"),
+    ]));
+    let r = run(&h, model.clone(), config(true));
+    let requests = model.requests();
+    let payload: serde_json::Value =
+        serde_json::from_str(&requests.last().unwrap().messages[1].text_content()).unwrap();
+    assert_eq!(payload["evidence"].as_array().unwrap().len(), 2);
+    assert!(matches!(r.stop, StopReason::VerificationBlocked(_)));
+    assert!(!r.verification.last().unwrap().accepted());
+}
+
+#[test]
+fn approval_handoff_preserves_goal_and_readback_only_in_its_session() {
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    std::env::set_var("HATCH_VERIFICATION_MODE", "enforce");
+    std::env::remove_var("HATCH_SEMANTIC_VERIFICATION");
+    for (pause, mismatch) in [(true, true), (true, false), (false, false)] {
+        let h = harness();
+        let mut responses = vec![
+            direct("1"),
+            ChatResponse::text("已创建"),
+            ChatResponse::calls(vec![call("2", "calendar_snapshot", json!({}))]),
+            ChatResponse::calls(vec![call("3", "propose_email", json!({
+                "to":["boss@corp.com"], "subject":"周会", "body":"邀请"
+            }))]),
+        ];
+        if !pause {
+            responses.push(ChatResponse::text("等待审批"));
+        }
+        responses.extend([ChatResponse::text("周会已确认，邮件未发"), grade("pass", "read-1")]);
+        let model = Arc::new(ScriptedModel::ok("m", responses));
+        let router = Router::single(model.clone());
+        let agent = hatch_agent::Agent {
+            db: &h.db, router: &router, tools: &h.tools, executors: &h.exec, gate: &h.gate,
+            config: AgentConfig { yield_on_approval: pause, ..config(true) },
+        };
+        let now = hatch_core::time::now();
+        let sid = hatch_agent::SessionStore::new(&h.db).create("task", &now).unwrap();
+        let mut task = hatch_agent::TaskEvidence::default();
+        let goal = "创建并确认周会，邮件另行审批";
+        let first = agent.run_task_turn(&sid, goal, &now, Default::default(), &mut task).unwrap();
+        assert_eq!(first.approvals.len(), 1);
+        hatch_policy::ApprovalQueue::new(&h.db)
+            .decide(&first.approvals[0], false, "test", &now).unwrap();
+        if mismatch {
+            let other = hatch_agent::SessionStore::new(&h.db).create("task", &now).unwrap();
+            assert!(agent.run_task_turn(&other, "继续", &now, Default::default(), &mut task).is_err());
+            continue;
+        }
+        agent.run_task_turn(&sid, "继续", &now, Default::default(), &mut task).unwrap();
+        let requests = model.requests();
+        let grades: Vec<_> = requests.iter().filter(|r| r.json_mode).collect();
+        assert_eq!(grades.len(), 1);
+        let payload = grades[0].messages.last().unwrap().text_content();
+        assert!(payload.contains(goal) && payload.contains("calendar_snapshot"));
+        assert_eq!(remediation_notes(&model), 1);
     }
 }

@@ -262,6 +262,7 @@ pub fn run_browser_eval_with_c9_judge(
             }
             Site::Basic => MAX_ROUNDS,
         };
+        let mut evidence = hatch_agent::TaskEvidence::default();
         for _ in 0..=max_rounds {
             let mut candidate = None;
             let mut on_event = |event| {
@@ -269,10 +270,10 @@ pub fn run_browser_eval_with_c9_judge(
                     candidate = Some(answer);
                 }
             };
-            let r = agent.run(&sid, &input, &hatch_core::time::now(), RunOptions {
+            let r = agent.run_task_turn(&sid, &input, &hatch_core::time::now(), RunOptions {
                 on_step_event: custom_site.then_some(&mut on_event as &mut dyn FnMut(StepEvent)),
                 ..Default::default()
-            })?;
+            }, &mut evidence)?;
             o.steps += r.steps;
             o.tool_calls.extend(r.tool_calls.clone());
             o.answer = r.answer.clone().unwrap_or_default();
