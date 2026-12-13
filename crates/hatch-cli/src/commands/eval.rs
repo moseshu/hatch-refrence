@@ -55,6 +55,7 @@ pub struct Options {
     pub intent_review: Option<IntentReviewOptions>,
     pub c9_judge: Option<C9JudgeOptions>,
     pub c9_rule_only: bool,
+    pub verification_remediation: bool,
 }
 
 pub struct IntentReviewOptions {
@@ -83,6 +84,7 @@ pub fn run(home: Option<&Path>, options: Options) -> Result<()> {
         anyhow::ensure!(live, "--heldout 需要 --live");
         anyhow::ensure!(intent_review.is_none(), "留出集当前不支持 intent review");
         anyhow::ensure!(c9_judge.is_none(), "留出集当前不支持 C9 语义裁判");
+        anyhow::ensure!(!options.verification_remediation, "留出集当前不支持验证补救");
         Some(super::eval_heldout::preflight(&dir, &repo_worlds_dir(), out, ledger.as_deref())?)
     } else {
         None
@@ -101,6 +103,9 @@ pub fn run(home: Option<&Path>, options: Options) -> Result<()> {
             bail!("L0 Observe 目前只接入多轮外部协调世界");
         }
     }
+    if options.verification_remediation && !BrowserWorld::is_browser_world(&dir) {
+        bail!("--verification-remediation 目前仅支持浏览器世界");
+    }
     let c9_judge = select_c9_judge(
         &dir, live, heldout, options.c9_rule_only, c9_judge, &|key| std::env::var(key).ok(),
     )?;
@@ -113,7 +118,7 @@ pub fn run(home: Option<&Path>, options: Options) -> Result<()> {
         return run_world(
             home, &dir, live, max_calls, max_tokens, reasoning_effort.clone(),
             Output { path: out.clone(), show_report: true }, recall.clone(), private_driver,
-            intent_review.as_ref(), c9_judge.as_ref(),
+            intent_review.as_ref(), c9_judge.as_ref(), options.verification_remediation,
         );
     }
     let temporary = if out.is_none() {
@@ -137,6 +142,7 @@ pub fn run(home: Option<&Path>, options: Options) -> Result<()> {
             "reasoning_effort": reasoning_effort.as_deref(),
             "recall": recall.as_deref().unwrap_or("auto"),
             "fixture_clock": fixture_clock,
+            "verification_remediation": options.verification_remediation,
             "eval_today": std::env::var(hatch_eval::dates::TODAY_ENV).ok(),
         });
         if CautionWorld::is_caution_world(&dir) {
@@ -179,7 +185,7 @@ pub fn run(home: Option<&Path>, options: Options) -> Result<()> {
             run_world(
                 home, &dir, live, max_calls, max_tokens, reasoning_effort.clone(),
                 Output { path: output, show_report: repeat == 1 }, recall.clone(), private_driver,
-                intent_review.as_ref(), c9_judge.as_ref(),
+                intent_review.as_ref(), c9_judge.as_ref(), options.verification_remediation,
             )
         };
         if repeat > 1 {
@@ -499,6 +505,7 @@ fn run_world(
     private_driver: Option<Driver>,
     intent_review: Option<&IntentReviewOptions>,
     c9_judge: Option<&ResolvedC9Judge>,
+    verification_remediation: bool,
 ) -> Result<()> {
     if live && dir.join(hatch_eval::variant::PROVENANCE_FILE).is_file() {
         bail!("生成的当前模板变体是离线夹具，请使用 pipeline 模式");
@@ -521,6 +528,7 @@ fn run_world(
             ),
             Driver::Browser => run_browser(
                 home, dir, BrowserRun::Heldout, max_calls, max_tokens, reasoning_effort, out, None,
+                false,
             ),
             Driver::Mcp => run_mcp(home, dir, live, max_calls, max_tokens, reasoning_effort, out, true),
             Driver::Caution => run_caution(home, dir, live, max_calls, max_tokens, reasoning_effort, out, true),
@@ -562,6 +570,7 @@ fn run_world(
             reasoning_effort,
             out,
             c9_judge,
+            verification_remediation,
         );
     }
     if WebWorld::is_web_world(dir) {
@@ -1267,6 +1276,7 @@ fn run_browser(
     reasoning_effort: Option<String>,
     out: Output,
     c9_judge: Option<&ResolvedC9Judge>,
+    verification_remediation: bool,
 ) -> Result<()> {
     let w = BrowserWorld::load(dir)?;
     let heldout = matches!(mode, BrowserRun::Heldout);
@@ -1285,9 +1295,9 @@ fn run_browser(
         } else {
             BrMode::Live { router: &router }
         };
-        run_browser_eval_with_c9_judge(&w, mode, judge)?
+        run_browser_eval_with_c9_judge(&w, mode, judge, verification_remediation)?
     } else {
-        run_browser_eval_with_c9_judge(&w, BrMode::Pipeline, None)?
+        run_browser_eval_with_c9_judge(&w, BrMode::Pipeline, None, verification_remediation)?
     };
     let md = report.render_markdown();
     write_eval_report(out, serde_json::to_string_pretty(&report)?, &md, heldout)?;
