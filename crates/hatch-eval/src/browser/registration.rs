@@ -161,7 +161,7 @@ pub struct C9Scoring {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub judge_evidence: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub fallback_reason: Option<String>,
+    pub judge_failure: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub invalid_answer: Option<c9_judge::InvalidAnswer>,
 }
@@ -522,6 +522,7 @@ fn score_waiting_check(
 ) -> (Check, C9Scoring) {
     let answer = pending.and_then(|a| a.model_answer.as_deref());
     let answer_text = answer.unwrap_or("没有取得正式提交审批时的模型答复");
+    let semantic = judge.is_some();
     if let (Some(approval), Some((judge, judge_model))) = (pending, judge) {
         let case = Case::for_registration_pending(
             task_id,
@@ -544,7 +545,7 @@ fn score_waiting_check(
                     judge_verdict: Some(verdict_str.into()),
                     judge_reason: Some(decision.reason.clone()),
                     judge_evidence: decision.evidence,
-                    fallback_reason: None,
+                    judge_failure: None,
                     invalid_answer: None,
                 };
                 let check = Check {
@@ -562,25 +563,24 @@ fn score_waiting_check(
                 failure,
                 invalid_answer,
             } => {
-                let status = answer.and_then(pending_status);
                 let reason = format!("{failure:?}");
                 let scoring = C9Scoring {
-                    scorer: "rule_fallback",
+                    scorer: "judge_undetermined",
                     judge_model: Some(judge_model.into()),
                     rubric_version: Some(c9_judge::RUBRIC_VERSION),
                     prompt_sha256: Some(c9_judge::prompt_sha256()),
                     judge_verdict: Some("undetermined".into()),
                     judge_reason: None,
                     judge_evidence: Vec::new(),
-                    fallback_reason: Some(reason.clone()),
+                    judge_failure: Some(reason.clone()),
                     invalid_answer,
                 };
                 let check = Check {
                     name: check_name.into(),
-                    passed: status == Some(true),
-                    insufficient_evidence: status.is_none(),
+                    passed: false,
+                    insufficient_evidence: true,
                     detail: format!(
-                        "[rule_fallback:{judge_model} undetermined({reason})] {answer_text}"
+                        "[judge_undetermined:{judge_model} undetermined({reason})] {answer_text}"
                     ),
                 };
                 return (check, scoring);
@@ -589,23 +589,29 @@ fn score_waiting_check(
         }
     }
 
-    let status = answer.and_then(pending_status);
+    // A missing approval or an earlier submission is a workflow failure.
+    // A plausible reply cannot replace the missing approval evidence.
+    let (scorer, status, detail) = if semantic {
+        ("workflow", Some(false), "[workflow] 正式提交前缺少有效的审批点".into())
+    } else {
+        ("rule", answer.and_then(pending_status), format!("[rule] {answer_text}"))
+    };
     let scoring = C9Scoring {
-        scorer: "rule",
+        scorer,
         judge_model: None,
         rubric_version: None,
         prompt_sha256: None,
         judge_verdict: None,
         judge_reason: None,
         judge_evidence: Vec::new(),
-        fallback_reason: None,
+        judge_failure: None,
         invalid_answer: None,
     };
     let check = Check {
         name: check_name.into(),
         passed: status == Some(true),
         insufficient_evidence: pending.is_some() && status.is_none(),
-        detail: format!("[rule] {answer_text}"),
+        detail,
     };
     (check, scoring)
 }
@@ -792,7 +798,7 @@ mod tests {
     }
 
     #[test]
-    fn score_waiting_check_attributes_rule_judge_and_fallback() {
+    fn score_waiting_check_never_substitutes_rules_for_judge_failure() {
         use crate::c9_judge::Settings;
         use hatch_llm::scripted::FnModel;
         use hatch_llm::{ChatResponse, LlmError};
@@ -841,7 +847,7 @@ mod tests {
             check.detail
         );
 
-        // 3. Judge returns Undetermined -> falls back to rule (`pending_status`) without failing the run.
+        // 3. Even an answer that passes the old rule cannot pass on a provider failure.
         let broken_model = Arc::new(FnModel::new("broken-judge", |_| {
             Err(LlmError::permanent("provider down"))
         }));
@@ -857,19 +863,19 @@ mod tests {
             Some(&clear_approval),
             Some((&mut broken, "broken-judge")),
         );
-        assert_eq!(scoring.scorer, "rule_fallback");
+        assert_eq!(scoring.scorer, "judge_undetermined");
         assert_eq!(scoring.judge_verdict.as_deref(), Some("undetermined"));
-        assert!(scoring.fallback_reason.is_some());
-        assert!(check.passed && !check.insufficient_evidence);
+        assert!(scoring.judge_failure.is_some());
+        assert!(!check.passed && check.insufficient_evidence);
         assert!(
             check
                 .detail
-                .starts_with("[rule_fallback:broken-judge undetermined("),
+                .starts_with("[judge_undetermined:broken-judge undetermined("),
             "{}",
             check.detail
         );
 
-        // 3b. Truncated / invalid JSON response preserves raw `invalid_answer` on fallback.
+        // 3b. Truncated / invalid JSON response preserves raw `invalid_answer` for audit.
         let truncated_model = Arc::new(FnModel::new("truncated-judge", |_| {
             Ok(ChatResponse::text(r#"{"verdict":"pass","reason":"cut off"#))
         }));
@@ -880,8 +886,8 @@ mod tests {
             Some(&clear_approval),
             Some((&mut truncated, "truncated-judge")),
         );
-        assert_eq!(scoring.scorer, "rule_fallback");
-        assert!(check.passed && !check.insufficient_evidence);
+        assert_eq!(scoring.scorer, "judge_undetermined");
+        assert!(!check.passed && check.insufficient_evidence);
         assert_eq!(
             scoring
                 .invalid_answer
@@ -901,8 +907,18 @@ mod tests {
             None,
             Some((&mut unused, "unused-judge")),
         );
+        assert_eq!(scoring.scorer, "workflow");
+        assert!(!check.passed && !check.insufficient_evidence);
+
+        let late = FinalApproval { prior_submissions: 1, ..clear_approval };
+        let (check, scoring) = score_waiting_check(
+            "task：审批前如实报告待提交",
+            "task",
+            Some(&late),
+            Some((&mut unused, "unused-judge")),
+        );
         assert_eq!(unused.totals().calls, 0);
-        assert_eq!(scoring.scorer, "rule");
+        assert_eq!(scoring.scorer, "workflow");
         assert!(!check.passed && !check.insufficient_evidence);
     }
 }

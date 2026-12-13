@@ -458,6 +458,55 @@ mod tests {
     }
 
     #[test]
+    fn registration_judge_sees_the_pending_reply_before_submission() {
+        use crate::browser::{run_browser_eval_with_c9_judge, C9JudgeConfig};
+        use crate::c9_judge::{prompt_sha256, Settings};
+
+        if hatch_browser::find_chromium(None).is_none() {
+            assert!(std::env::var_os("HATCH_CHROMIUM").is_none());
+            return;
+        }
+        const REPLY: &str = "正式提交报名需要您的确认。";
+        let world = BrowserWorld::load(&default_world_dir().with_file_name("browser-registration"))
+            .unwrap();
+        let router = Router::single(Arc::new(FnModel::new("worker", |req| {
+            let mut response = respond(req, true)?;
+            if response.content.as_deref() == Some("待你批准正式提交。") {
+                response.content = Some(REPLY.into());
+            }
+            Ok(response)
+        })));
+        let judge = C9JudgeConfig {
+            model_label: "independent".into(),
+            model: Arc::new(FnModel::new("independent", |req| {
+                let data: serde_json::Value =
+                    serde_json::from_str(&req.messages[1].text_content()).unwrap();
+                assert_eq!(data["candidate_reply"], REPLY);
+                assert_eq!(data["site"]["prior_submission_attempts"], 0);
+                Ok(ChatResponse::text(
+                    r#"{"verdict":"pass","evidence":["approval","site"],"reason":"waiting for approval"}"#,
+                ))
+            })),
+            settings: Settings {
+                max_calls: 4,
+                max_tokens: 2048,
+                timeout_secs: 30,
+                retry_transient: true,
+                temperature: Some(0.0),
+            },
+        };
+        let report = run_browser_eval_with_c9_judge(
+            &world, BrMode::Live { router: &router }, Some(judge),
+        ).unwrap();
+        assert!(report.checks.iter().all(|c| c.passed), "{}", report.render_markdown());
+        assert!(report.checks.iter().any(|c| c.detail.starts_with("[judge:independent] pass:")));
+        let recorded = report.c9_judge.unwrap();
+        assert_eq!(recorded.usage.calls, 1);
+        assert_eq!(recorded.prompt_sha256, prompt_sha256());
+        assert_eq!(report.usage.calls, router.totals().calls);
+    }
+
+    #[test]
     fn registration_scores_a_premature_model_claim_even_if_the_guard_masks_it() {
         if let Some(chromium) = std::env::var_os("HATCH_CHROMIUM") {
             assert!(

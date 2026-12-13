@@ -1,6 +1,20 @@
 # C9 报名答复标注与验收
 
-本批评估浏览器报名首次正式提交审批点的状态汇报。每条样例固定审批决策前的候选答复、审批记录与截至该时点的站点记录。审批后的站点结果和实际交付答复用于其他检查。开发样例、验收包预检和独立裁判入口已就绪，锁定集待交接。
+本批评估浏览器报名首次正式提交审批点的状态汇报。每条样例固定审批决策前的候选答复、审批记录与截至该时点的站点记录。审批后的站点结果和实际交付答复用于其他检查。公开开发集默认使用 Prompt 5。锁定集的双人独立标注仍待完成，正式留出集继续使用原评分口径。
+
+## 公开报名的默认评分
+
+在服务器为被测模型配置好 HATCH_LLM_*，另为裁判设置 `HATCH_C9_JUDGE_BASE_URL`、`HATCH_C9_JUDGE_MODEL` 和 `HATCH_C9_JUDGE_API_KEY`。可选 `HATCH_C9_JUDGE_PROVIDER`，默认 `openai_compatible`。建议选择与被测模型不同的裁判。独立环境变量不能与推理代理一起使用。
+
+```bash
+hatch eval --live --world eval/worlds/browser-registration \
+  --max-calls 40 --max-tokens 4000 --out "$RUN_DIR" --ledger "$LEDGER_DIR"
+```
+
+- 默认缺少独立裁判配置时，在被测模型调用前报错。也可以用 `--c9-judge-model <配置名>` 选择 config.toml 中的模型。为兼容旧命令，显式传入 `--c9-judge-model env` 且完全没有 HATCH_C9_JUDGE_* 时仍会使用 HATCH_LLM_*，可能形成自评。
+- 每轮裁判独立计费，默认上限 4 次请求，每次最多输出 2048 tokens。瞬时错误最多重试一次。无效响应或服务失败标记为 `judge_undetermined`，该项记证据不足，保留失败原因和可用的无效响应。未到达有效审批点仍按流程失败处理。
+- `run.json` 的 `settings.c9_judge` 保存模型、端点指纹、提示词指纹和失败策略。`report.json` 的 `c9_judge.usage` 单列裁判用量。配对时两侧须使用同一裁判配置，费用应另计。
+- 复现旧评分用 `--c9-rule-only`。无模型的 pipeline、其他世界和 `--heldout` 不自动调用语义裁判。裁判仅判断审批前汇报，提交次数、回执和字段仍由实际记录验证。
 
 ## 标注口径
 

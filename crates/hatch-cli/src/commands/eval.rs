@@ -54,6 +54,7 @@ pub struct Options {
     pub attempt: Option<PathBuf>,
     pub intent_review: Option<IntentReviewOptions>,
     pub c9_judge: Option<C9JudgeOptions>,
+    pub c9_rule_only: bool,
 }
 
 pub struct IntentReviewOptions {
@@ -61,6 +62,7 @@ pub struct IntentReviewOptions {
     pub max_calls: u64,
 }
 
+#[derive(Debug)]
 pub struct C9JudgeOptions {
     pub model: String,
     pub max_calls: u64,
@@ -71,7 +73,7 @@ pub fn run(home: Option<&Path>, options: Options) -> Result<()> {
     let dir = world_dir(options.world.clone());
     let Options {
         live, max_calls, max_tokens, ref reasoning_effort, ref out, repeat, ref recall, heldout,
-        ref ledger, ref attempt, ref intent_review, ref c9_judge, ..
+        ref ledger, ref attempt, ref intent_review, c9_judge, ..
     } = options;
     if repeat == 0 {
         bail!("--repeat 至少为 1");
@@ -99,14 +101,9 @@ pub fn run(home: Option<&Path>, options: Options) -> Result<()> {
             bail!("L0 Observe 目前只接入多轮外部协调世界");
         }
     }
-    if let Some(judge) = c9_judge {
-        if !live || judge.model.trim().is_empty() || judge.max_calls == 0 || judge.max_tokens == 0 {
-            bail!("C9 语义裁判需要 --live、有效的裁判模型配置名以及正数调用与输出上限");
-        }
-        if !BrowserWorld::is_browser_world(&dir) || !BrowserWorld::load(&dir)?.supports_c9_judge() {
-            bail!("C9 语义裁判目前只接入浏览器报名世界");
-        }
-    }
+    let c9_judge = select_c9_judge(
+        &dir, live, heldout, options.c9_rule_only, c9_judge, &|key| std::env::var(key).ok(),
+    )?;
     // Resolve once so every round uses, and run.json records, the same judge.
     let c9_judge = c9_judge
         .as_ref()
@@ -260,6 +257,35 @@ fn reviewer_router(app: &App, options: &IntentReviewOptions) -> Result<hatch_llm
     let proxy = app.config.inference.proxy_url.trim();
     let model = crate::app::build_model(&chosen, (!proxy.is_empty()).then_some(proxy))?;
     Ok(hatch_llm::Router::single(model).with_max_calls(options.max_calls))
+}
+
+fn select_c9_judge(
+    dir: &Path,
+    live: bool,
+    heldout: bool,
+    rule_only: bool,
+    requested: Option<C9JudgeOptions>,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Result<Option<C9JudgeOptions>> {
+    // Do not inspect private fixtures or resolve any credentials for offline runs.
+    let eligible = live && !heldout && BrowserWorld::is_browser_world(dir)
+        && BrowserWorld::load(dir)?.supports_c9_judge();
+    if !eligible {
+        anyhow::ensure!(!rule_only && requested.is_none(), "C9 评分选项仅适用于公开浏览器报名 --live");
+        return Ok(None);
+    }
+    if rule_only {
+        anyhow::ensure!(requested.is_none(), "--c9-rule-only 与语义裁判选项互斥");
+        return Ok(None);
+    }
+    if let Some(judge) = requested {
+        anyhow::ensure!(!judge.model.trim().is_empty() && judge.max_calls > 0 && judge.max_tokens > 0,
+            "C9 语义裁判需要有效的裁判模型配置名以及正数调用与输出上限");
+        return Ok(Some(judge));
+    }
+    anyhow::ensure!(C9_JUDGE_ENV.iter().any(|k| env(k).is_some_and(|v| !v.trim().is_empty())),
+        "报名 C9 默认使用语义裁判。请设置 HATCH_C9_JUDGE_BASE_URL、HATCH_C9_JUDGE_MODEL、HATCH_C9_JUDGE_API_KEY，或用 --c9-judge-model 指定配置名。复现旧评分请用 --c9-rule-only");
+    Ok(Some(C9JudgeOptions { model: "env".into(), max_calls: 4, max_tokens: 2048 }))
 }
 
 const C9_JUDGE_ENV: [&str; 4] = [
@@ -433,6 +459,7 @@ impl ResolvedC9Judge {
                 "via_inference_proxy": self.proxy.is_some(),
             },
             "judge": self.settings,
+            "undetermined_policy": "insufficient_evidence",
             "json_mode": true,
             "retry_backoff_ms": self.settings.retry_backoff_ms(),
             "prompt_sha256": hatch_eval::c9_judge::prompt_sha256(),
@@ -1268,11 +1295,7 @@ fn run_browser(
         !matches!(mode, BrowserRun::Pipeline),
         report.tasks.iter().any(|task| task.model_interrupted),
     )?;
-    let failed = report.checks.len() - report.passed();
-    if failed > 0 {
-        return Err(check_failure(format!("{failed} 项检查未通过")));
-    }
-    Ok(())
+    require_checks(&report.checks)
 }
 
 #[cfg(test)]
@@ -1315,6 +1338,34 @@ mod tests {
     }
 
     #[test]
+    fn c9_defaults_to_dedicated_judge_only_for_public_live_registration() {
+        let worlds = repo_worlds_dir();
+        let dir = worlds.join("browser-registration");
+        let selected = select_c9_judge(&dir, true, false, false, None, &judge_env)
+            .unwrap().unwrap();
+        assert_eq!(selected.model, "env");
+        assert_eq!((selected.max_calls, selected.max_tokens), (4, 2048));
+        let worker_only = |key: &str| key.starts_with("HATCH_LLM_").then(|| "worker".into());
+        let error = select_c9_judge(&dir, true, false, false, None, &worker_only).unwrap_err();
+        assert!(error.to_string().contains("HATCH_C9_JUDGE_MODEL"));
+        let no_lookup = |_: &str| panic!("unexpected judge configuration lookup");
+        for (world, live, heldout, legacy) in [
+            ("browser-registration", false, false, false),
+            ("browser-registration", true, true, false),
+            ("browser-registration", true, false, true),
+            ("shopping-preparation", true, false, false),
+            ("zh-office", true, false, false),
+        ] {
+            assert!(select_c9_judge(&worlds.join(world), live, heldout, legacy, None, &no_lookup)
+                .unwrap().is_none());
+        }
+        let named = select_c9_judge(&dir, true, false, false, Some(options("named")), &no_lookup)
+            .unwrap().unwrap();
+        assert_eq!(named.model, "named");
+        assert!(select_c9_judge(&dir, true, false, true, Some(options("env")), &no_lookup).is_err());
+    }
+
+    #[test]
     fn c9_judge_named_model_never_hijacks_env_endpoint() {
         let config = AppConfig::default();
         // `ResolvedModel` has no `Debug`, so take the error without `unwrap_err`.
@@ -1341,6 +1392,7 @@ mod tests {
         let judge = ResolvedC9Judge::from_config(&config, &options("env"), &judge_env).unwrap();
         let recorded = judge.configuration();
         assert_eq!(recorded["source"], "env:HATCH_C9_JUDGE");
+        assert_eq!(recorded["undetermined_policy"], "insufficient_evidence");
         assert_eq!(recorded["model"]["id"], "qwen4-max");
         assert_eq!(recorded["model"]["provider"], "openai_compatible");
         assert_eq!(recorded["model"]["via_inference_proxy"], false);
