@@ -13,6 +13,7 @@ use crate::{LlmError, LlmErrorKind};
 pub use crate::workload::Workload;
 use hatch_core::CancelToken;
 use std::collections::{BTreeMap, HashMap};
+use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -332,6 +333,7 @@ pub struct Router {
     call_budget: Mutex<CallBudget>,
     max_calls: Option<u64>,
     default_max_tokens: Option<u32>,
+    grader_max_tokens: NonZeroU32,
     default_reasoning_effort: Option<String>,
     backoff: Duration,
     retry_empty_answer: bool,
@@ -353,6 +355,7 @@ impl Router {
             call_budget: Mutex::new(CallBudget::default()),
             max_calls: None,
             default_max_tokens: None,
+            grader_max_tokens: Self::default_grader_max_tokens(),
             default_reasoning_effort: None,
             backoff: Duration::from_millis(800),
             retry_empty_answer: true,
@@ -408,6 +411,20 @@ impl Router {
     /// Maximum model request attempts for this router, including retries.
     pub fn call_limit(&self) -> Option<u64> {
         self.max_calls
+    }
+
+    /// Independent semantic grading has a separate per-request reasoning and JSON budget.
+    pub fn default_grader_max_tokens() -> NonZeroU32 {
+        NonZeroU32::new(16_384).unwrap()
+    }
+
+    pub fn with_grader_max_tokens(mut self, limit: NonZeroU32) -> Self {
+        self.grader_max_tokens = limit;
+        self
+    }
+
+    pub fn grader_max_tokens(&self) -> u32 {
+        self.grader_max_tokens.get()
     }
 
     pub fn with_default_max_tokens(mut self, n: u32) -> Self {

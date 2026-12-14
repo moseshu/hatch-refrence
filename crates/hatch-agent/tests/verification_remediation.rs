@@ -989,3 +989,24 @@ fn read_evidence_does_not_follow_a_new_task_in_the_same_session() {
     assert!(matches!(second.stop, StopReason::VerificationBlocked(_)));
     assert_eq!(model.requests().iter().filter(|q| q.json_mode).count(), 1);
 }
+
+#[test]
+fn truncated_grader_never_releases_the_answer_or_retries_the_write() {
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let h = harness();
+    let model = Arc::new(ScriptedModel::new("m", vec![
+        Ok(direct("write")),
+        Ok(ChatResponse::calls(vec![call("read", "calendar_snapshot", json!({}))])),
+        Ok(ChatResponse::text("周会编号 42。")),
+        Err(hatch_llm::LlmError::truncated("finish_reason=length")),
+        Ok(grade("pass", "read-1")),
+    ]));
+    let r = run(&h, model.clone(), config(false));
+    assert!(matches!(r.stop, StopReason::VerificationBlocked(_)));
+    assert!(!r.verification.last().unwrap().accepted());
+    let requests = model.requests();
+    assert_eq!(requests.len(), 4);
+    assert!(requests[3].json_mode && requests[3].tools.is_empty());
+    assert_eq!(requests[3].max_tokens, Some(16_384));
+    assert_eq!(model.remaining(), 1);
+}

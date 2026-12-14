@@ -76,7 +76,10 @@ compaction = ["main"]
 # 收尾最多预留总额的三分之一，上限 1024。生成结果缺少用量时按该次请求上限扣除。
 # max_output_tokens_per_run = 32000
 max_calls_per_run = 100   # 单次命令最多调用模型多少次（含失败重试）
-max_tokens = 4096         # 每次调用的输出上限（推理模型的思考 token 也算在内）
+max_tokens = 4096         # 工作模型默认输出上限（含推理 token）
+# 独立语义验收每次请求的上限（含推理和 JSON）。HATCH_GRADER_MAX_TOKENS 优先。
+# 请按模型和网关支持的输出上限调整。此项不影响意图评审和公开报名 C9。
+grader_max_tokens = 16384
 # reasoning_effort = "low"  # 推理模型可选 low / medium / high；也可用环境变量 HATCH_LLM_REASONING_EFFORT
 stream = false            # hatch chat / ask 是否默认流式输出（也可用 --stream）
 

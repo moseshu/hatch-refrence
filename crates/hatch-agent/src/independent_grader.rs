@@ -91,7 +91,7 @@ fn grade_with_context(
         ChatMessage::user(payload.to_string()),
     ]);
     req.json_mode = true;
-    req.max_tokens = Some(2048);
+    req.max_tokens = Some(router.grader_max_tokens());
     let response = router.chat_review(&req, cancel)?;
     if !response.tool_calls.is_empty() {
         return Err(Error::Invalid("grader 不允许调用工具".into()));
@@ -133,6 +133,33 @@ fn validate(result: &Grade, rubric: &[RubricItem], evidence: &[GraderEvidence]) 
 mod tests {
     use super::*;
     use hatch_tools::verification::Verdict;
+
+    #[test]
+    fn both_grading_paths_use_their_own_budget() {
+        use hatch_llm::{scripted::ScriptedModel, ChatResponse};
+        use std::sync::Arc;
+
+        for cap in [None, Some(8192)] {
+            let model = Arc::new(ScriptedModel::ok("grader", vec![
+                ChatResponse::text("invalid"),
+                ChatResponse::text("invalid"),
+            ]));
+            let mut router = Router::single(model.clone()).with_default_max_tokens(4000);
+            if let Some(n) = cap {
+                router = router.with_grader_max_tokens(std::num::NonZeroU32::new(n).unwrap());
+            }
+            let cancel = CancelToken::new();
+            assert!(grade(&router, "goal", &[], &[], "answer", &cancel).is_err());
+            assert!(grade_sequence(&router, "goal", &[], &[], "answer", &cancel).is_err());
+            let requests = model.requests();
+            assert_eq!(requests.len(), 2);
+            for req in requests {
+                assert_eq!(req.max_tokens, Some(cap.unwrap_or(16_384)));
+                assert!(req.json_mode && req.tools.is_empty());
+            }
+        }
+    }
+
     #[test]
     fn fabricated_evidence_and_missing_criteria_cannot_pass() {
         let rubric = vec![RubricItem {

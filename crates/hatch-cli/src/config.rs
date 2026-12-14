@@ -8,6 +8,7 @@
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 
 pub const EXAMPLE: &str = include_str!("../../../config/hatch.example.toml");
@@ -28,6 +29,7 @@ pub const PROVIDERS: &[&str] = &[
     "anthropic",
     "gemini",
 ];
+pub const ENV_GRADER_MAX_TOKENS: &str = "HATCH_GRADER_MAX_TOKENS";
 /// Optional: `low` / `medium` / `high` for reasoning models.
 pub const ENV_REASONING_EFFORT: &str = "HATCH_LLM_REASONING_EFFORT";
 
@@ -123,6 +125,8 @@ pub struct LimitsConfig {
     /// Output cap per call. Reasoning models count hidden reasoning against it,
     /// so this must leave room for thinking *and* the answer.
     pub max_tokens: Option<u32>,
+    /// Independent semantic grader only, separate from worker and intent review.
+    pub grader_max_tokens: NonZeroU32,
     /// `low` / `medium` / `high`; only sent when set (env `HATCH_LLM_REASONING_EFFORT` overrides).
     pub reasoning_effort: Option<String>,
     /// Stream answers in `hatch chat` / `hatch ask` (also `--stream`).
@@ -135,6 +139,7 @@ impl Default for LimitsConfig {
             max_calls_per_run: Some(100),
             max_output_tokens_per_run: None,
             max_tokens: Some(4_096),
+            grader_max_tokens: hatch_llm::Router::default_grader_max_tokens(),
             reasoning_effort: None,
             stream: false,
         }
@@ -142,6 +147,14 @@ impl Default for LimitsConfig {
 }
 
 impl LimitsConfig {
+    pub fn effective_grader_max_tokens(&self) -> Result<NonZeroU32> {
+        match std::env::var(ENV_GRADER_MAX_TOKENS) {
+            Ok(raw) => raw.trim().parse().context("HATCH_GRADER_MAX_TOKENS must be a positive u32"),
+            Err(std::env::VarError::NotPresent) => Ok(self.grader_max_tokens),
+            Err(_) => bail!("HATCH_GRADER_MAX_TOKENS must be a positive u32"),
+        }
+    }
+
     /// Effective reasoning effort: environment first, then the config file.
     pub fn effective_reasoning_effort(&self) -> Option<String> {
         std::env::var(ENV_REASONING_EFFORT)
@@ -886,6 +899,19 @@ mod tests {
 
         let c = AppConfig::parse("[limits]\nmax_tokens = 4000\n").unwrap();
         assert_eq!(c.limits.max_tokens, Some(4000));
+    }
+
+    #[test]
+    fn grader_budget_defaults_independently_and_requires_positive_values() {
+        for text in ["", EXAMPLE, "[limits]\nmax_tokens = 4000"] {
+            assert_eq!(AppConfig::parse(text).unwrap().limits.grader_max_tokens.get(), 16_384);
+        }
+        let c = AppConfig::parse("[limits]\ngrader_max_tokens = 8192").unwrap();
+        assert_eq!(c.limits.grader_max_tokens.get(), 8192);
+        assert_eq!(c.limits.max_tokens, Some(4096));
+        for invalid in ["0", "-1", "4294967296"] {
+            assert!(AppConfig::parse(&format!("[limits]\ngrader_max_tokens = {invalid}")).is_err());
+        }
     }
 
     #[test]

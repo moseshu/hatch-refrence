@@ -237,6 +237,7 @@ pub fn build_router(config: &AppConfig, home: &Path, limits: Limits) -> Result<R
     };
     let r = &config.routing;
     let mut router = Router::new(chain(&[])?)
+        .with_grader_max_tokens(config.limits.effective_grader_max_tokens()?)
         .route(Workload::Main, chain(&r.main)?)
         .route(Workload::Triage, chain(&r.triage)?)
         .route(Workload::Draft, chain(&r.draft)?)
