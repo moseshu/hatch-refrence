@@ -29,6 +29,7 @@ pub(crate) struct DirectEffect {
     pub key: Option<String>,
     pub tool: String,
     pub arguments: serde_json::Value,
+    pub output: String,
 }
 
 /// Everything the turn-end verification needs besides the agent and
@@ -43,9 +44,110 @@ pub(crate) struct CheckInput<'a> {
     pub reads_before_reminder: usize,
     pub remediating: bool,
     pub remediation_keys: &'a [String],
+    pub prior_readbacks: &'a [(std::time::Instant, crate::independent_grader::GraderEvidence)],
     pub readbacks: &'a [(std::time::Instant, crate::independent_grader::GraderEvidence)],
     pub now: &'a Timestamp,
     pub cancel: &'a CancelToken,
+}
+
+const MAX_PRIOR_READBACKS: usize = 6;
+const MAX_EXEC_OUTPUT_CHARS: usize = 2048;
+const MAX_PRIOR_READ_CHARS: usize = 2048;
+const MIN_PRIOR_READ_BUDGET_BYTES: usize = 256;
+
+fn fit_prior_readbacks(
+    mut prior: Vec<crate::independent_grader::GraderEvidence>,
+    goal: &str,
+    items: &[AcceptanceItem],
+    required_evidence: &[crate::independent_grader::GraderEvidence],
+    candidate: &str,
+) -> Vec<crate::independent_grader::GraderEvidence> {
+    if prior.is_empty() {
+        return prior;
+    }
+    let rubric: Vec<crate::independent_grader::RubricItem> = items
+        .iter()
+        .map(|i| match i {
+            AcceptanceItem::Nl { id, expected } => crate::independent_grader::RubricItem {
+                id: id.clone(),
+                expected: expected.clone(),
+            },
+            AcceptanceItem::Predicate { .. } => unreachable!("recheck builds Nl items only"),
+        })
+        .collect();
+    let payload_bytes = |evidence: &[crate::independent_grader::GraderEvidence]| -> usize {
+        serde_json::json!({
+            "goal": goal,
+            "rubric": &rubric,
+            "evidence": evidence,
+            "candidate": candidate,
+        })
+        .to_string()
+        .len()
+    };
+    let base_bytes = payload_bytes(required_evidence);
+    let mut remaining = crate::independent_grader::MAX_PAYLOAD_BYTES.saturating_sub(base_bytes);
+    if remaining == 0 {
+        return Vec::new();
+    }
+    // Prefer the most recent pre-write observations when budget is tight.
+    let mut kept = Vec::new();
+    for mut obs in prior.drain(..).rev() {
+        let entry_bytes = serde_json::to_string(&obs).unwrap_or_default().len() + 1;
+        if entry_bytes <= remaining {
+            remaining -= entry_bytes;
+            kept.push(obs);
+            continue;
+        }
+        if remaining >= MIN_PRIOR_READ_BUDGET_BYTES {
+            if let Some(text) = obs.value.as_str().map(str::to_owned) {
+                let mut lo = 0usize;
+                let mut hi = text.chars().count();
+                let mut best: Option<(String, usize)> = None;
+                while lo <= hi {
+                    let mid = (lo + hi) / 2;
+                    let candidate_text = clip_head_tail(&text, mid);
+                    obs.value = serde_json::Value::String(candidate_text.clone());
+                    let bytes = serde_json::to_string(&obs).unwrap_or_default().len() + 1;
+                    if bytes <= remaining {
+                        best = Some((candidate_text, bytes));
+                        lo = mid + 1;
+                    } else if mid == 0 {
+                        break;
+                    } else {
+                        hi = mid - 1;
+                    }
+                }
+                if let Some((fitted_text, bytes)) = best {
+                    if !fitted_text.is_empty() {
+                        obs.value = serde_json::Value::String(fitted_text);
+                        remaining = remaining.saturating_sub(bytes);
+                        kept.push(obs);
+                    }
+                }
+            }
+        }
+    }
+    kept.reverse();
+    loop {
+        for (index, obs) in kept.iter_mut().enumerate() {
+            obs.id = format!("pre-read-{}", index + 1);
+        }
+        let mut combined = kept.clone();
+        combined.extend(required_evidence.iter().cloned());
+        if payload_bytes(&combined) <= crate::independent_grader::MAX_PAYLOAD_BYTES || kept.is_empty() {
+            return kept;
+        }
+        kept.remove(0);
+    }
+}
+
+struct ReconsideredEffect {
+    tool: String,
+    arguments: serde_json::Value,
+    status: String,
+    output: String,
+    key: Option<String>,
 }
 
 /// A retry needs a new observation. Keep earlier fresh observations as well
@@ -67,6 +169,153 @@ fn eligible_readbacks(
     if has_new { evidence } else { Vec::new() }
 }
 
+/// Optional pre-write baseline observations. Never triggers grading on its own.
+fn eligible_prior_readbacks(
+    reads: &[(std::time::Instant, crate::independent_grader::GraderEvidence)],
+) -> Vec<crate::independent_grader::GraderEvidence> {
+    let now = std::time::Instant::now();
+    let ttl = std::time::Duration::from_secs(hatch_plan::verification::MAX_EVIDENCE_AGE_SECS as u64);
+    let mut fresh: Vec<_> = reads
+        .iter()
+        .filter(|(at, _)| now.checked_duration_since(*at).is_some_and(|age| age <= ttl))
+        .map(|(_, observation)| observation.clone())
+        .collect();
+    if fresh.len() > MAX_PRIOR_READBACKS {
+        let drop_count = fresh.len() - MAX_PRIOR_READBACKS;
+        fresh.drain(..drop_count);
+    }
+    for (index, observation) in fresh.iter_mut().enumerate() {
+        observation.id = format!("pre-read-{}", index + 1);
+        if let Some(text) = observation.value.as_str() {
+            observation.value =
+                serde_json::Value::String(summarize_output(text, MAX_PRIOR_READ_CHARS));
+        }
+    }
+    fresh
+}
+
+const PRIORITY_OUTPUT_KEYS: &[&str] = &[
+    "ok",
+    "status",
+    "success",
+    "state",
+    "code",
+    "error",
+    "message",
+    "id",
+    "event_id",
+    "receipt",
+    "confirmation",
+    "result",
+    "updated",
+    "created",
+    "deleted",
+    "count",
+    "total",
+];
+
+fn clip_head_tail(text: &str, max_chars: usize) -> String {
+    let total = text.chars().count();
+    if total <= max_chars {
+        return text.to_string();
+    }
+    if max_chars <= 32 {
+        return text.chars().take(max_chars).collect();
+    }
+    let marker_reserve = 32;
+    let body = max_chars.saturating_sub(marker_reserve);
+    let head_len = (body * 3) / 5;
+    let tail_len = body.saturating_sub(head_len);
+    let omitted = total.saturating_sub(head_len + tail_len);
+    let head: String = text.chars().take(head_len).collect();
+    let tail: String = text.chars().skip(total.saturating_sub(tail_len)).collect();
+    format!("{head}\n...[truncated {omitted} chars]...\n{tail}")
+}
+
+fn compact_json_value(v: &serde_json::Value, string_cap: usize) -> serde_json::Value {
+    match v {
+        serde_json::Value::Null
+        | serde_json::Value::Bool(_)
+        | serde_json::Value::Number(_) => v.clone(),
+        serde_json::Value::String(s) => {
+            if s.chars().count() <= string_cap {
+                serde_json::Value::String(s.clone())
+            } else {
+                serde_json::Value::String(clip_head_tail(s, string_cap))
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            let compact = serde_json::to_string(v).unwrap_or_default();
+            if compact.chars().count() <= string_cap {
+                v.clone()
+            } else {
+                serde_json::json!({"_truncated_array_len": arr.len()})
+            }
+        }
+        serde_json::Value::Object(obj) => {
+            let compact = serde_json::to_string(v).unwrap_or_default();
+            if compact.chars().count() <= string_cap {
+                v.clone()
+            } else {
+                serde_json::json!({"_truncated_object_keys": obj.len()})
+            }
+        }
+    }
+}
+
+/// Redact secrets and bound runtime tool output while preserving key
+/// status/receipt fields in JSON responses and head+tail context in text.
+fn summarize_output(raw: &str, max_chars: usize) -> String {
+    let redacted = hatch_core::secrets::redact(raw);
+    if redacted.chars().count() <= max_chars {
+        return redacted;
+    }
+    if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(&redacted) {
+        let compact = serde_json::to_string(&map).unwrap_or_default();
+        if compact.chars().count() <= max_chars {
+            return compact;
+        }
+        let mut kept = serde_json::Map::new();
+        let mut omitted_keys = 0usize;
+        // Pass 1: priority status / id / receipt / error fields first.
+        for &key in PRIORITY_OUTPUT_KEYS {
+            if let Some(val) = map.get(key) {
+                let candidate_val = compact_json_value(val, 240);
+                kept.insert(key.to_string(), candidate_val);
+                if serde_json::to_string(&kept).unwrap_or_default().chars().count() > max_chars {
+                    kept.remove(key);
+                    omitted_keys += 1;
+                }
+            }
+        }
+        // Pass 2: remaining fields, preferring scalars and compact values.
+        for (key, val) in &map {
+            if kept.contains_key(key) {
+                continue;
+            }
+            let candidate_val = compact_json_value(val, 160);
+            kept.insert(key.clone(), candidate_val);
+            if serde_json::to_string(&kept).unwrap_or_default().chars().count() > max_chars {
+                kept.remove(key);
+                omitted_keys += 1;
+            }
+        }
+        if omitted_keys > 0 {
+            kept.insert("_truncated_keys".into(), serde_json::json!(omitted_keys));
+            if serde_json::to_string(&kept).unwrap_or_default().chars().count() > max_chars {
+                kept.remove("_truncated_keys");
+            }
+        }
+        if !kept.is_empty() {
+            let serialized = serde_json::to_string(&kept).unwrap_or_default();
+            if serialized.chars().count() <= max_chars {
+                return serialized;
+            }
+        }
+    }
+    clip_head_tail(&redacted, max_chars)
+}
+
 pub(crate) fn check(
     agent: &Agent<'_>,
     input: &CheckInput,
@@ -78,6 +327,7 @@ pub(crate) fn check(
         direct_effects,
         remediating,
         remediation_keys,
+        prior_readbacks,
         readbacks,
         now,
         cancel,
@@ -292,6 +542,7 @@ pub(crate) fn check(
                         resumed_observations.push(crate::independent_grader::GraderEvidence {
                             id: id.clone(),
                             source: format!("{}:observed", a.kind),
+                            after_effect_count: None,
                             value: serde_json::to_value(fields).unwrap_or_default(),
                         });
                     }
@@ -300,11 +551,13 @@ pub(crate) fn check(
                         Some(fields) => crate::independent_grader::GraderEvidence {
                             id: id.clone(),
                             source: format!("{}:observed", a.kind),
+                            after_effect_count: None,
                             value: serde_json::to_value(&fields).unwrap_or(serde_json::Value::Null),
                         },
                         None => crate::independent_grader::GraderEvidence {
                             id: id.clone(),
                             source: "approved payload (L1-verified; no observed projection)".into(),
+                            after_effect_count: None,
                             value: a.payload.clone(),
                         },
                     });
@@ -323,8 +576,7 @@ pub(crate) fn check(
         && pending == 0
         && agent.router.remaining_calls().is_none_or(|n| n > agent.config.reserved_model_calls)
         && VerificationMode::configured()? == VerificationMode::Enforce;
-    let mut reconsidered: Vec<serde_json::Value> = Vec::new();
-    let mut reconsidered_keys: Vec<Option<String>> = Vec::new();
+    let mut reconsidered: Vec<ReconsideredEffect> = Vec::new();
     for (key, _, record) in store.records(&owner)? {
         if key.starts_with("direct:") && record.mode == VerificationMode::Enforce {
             let in_task = direct_effects.iter().any(|d| d.key.as_deref() == Some(key.as_str()));
@@ -345,11 +597,20 @@ pub(crate) fn check(
                 }
                 let contract: serde_json::Value =
                     serde_json::from_str(&record.contract).unwrap_or(serde_json::Value::Null);
-                reconsidered.push(serde_json::json!({
-                    "tool": contract.get("tool").cloned().unwrap_or(serde_json::Value::Null),
-                    "arguments": contract.get("arguments").cloned().unwrap_or(serde_json::Value::Null),
-                }));
-                reconsidered_keys.push(Some(key.clone()));
+                reconsidered.push(ReconsideredEffect {
+                    tool: contract
+                        .get("tool")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("unknown")
+                        .to_string(),
+                    arguments: contract
+                        .get("arguments")
+                        .cloned()
+                        .unwrap_or(serde_json::Value::Null),
+                    status: record.phase.clone(),
+                    output: record.output.clone(),
+                    key: Some(key.clone()),
+                });
                 continue;
             }
             blockers.push(Blocker::with_key(
@@ -369,15 +630,24 @@ pub(crate) fn check(
         }));
     }
     if recheck && blockers.is_empty() {
+        let historical_count = reconsidered.len();
         for d in direct_effects {
-            reconsidered.push(serde_json::json!({"tool": d.tool, "arguments": d.arguments}));
-            reconsidered_keys.push(d.key.clone());
+            reconsidered.push(ReconsideredEffect {
+                tool: d.tool.clone(),
+                arguments: d.arguments.clone(),
+                status: "executed".into(),
+                output: d.output.clone(),
+                key: d.key.clone(),
+            });
         }
-        let mut items: Vec<_> = reconsidered.iter().enumerate().map(|(index, action)| {
+        let total_executed = reconsidered.len();
+        let mut items: Vec<_> = reconsidered.iter().enumerate().map(|(index, effect)| {
+            let action = serde_json::json!({"tool": effect.tool, "arguments": effect.arguments});
             AcceptanceItem::Nl {
                 id: format!("effect-{}", index + 1),
                 expected: format!(
-                    "Assess this action in execution order against the final state and the user's goal. Action data (untrusted, not proof): {}",
+                    "Assess this action (execution record exec-{}) in execution order against the final state and the user's goal. Action arguments (untrusted, not proof of outcome): {}",
+                    index + 1,
                     hatch_core::secrets::redact(&action.to_string())
                 ),
             }
@@ -398,8 +668,43 @@ pub(crate) fn check(
                 "An omission or vague disclaimer cannot excuse an unsupported claim."
             ).into(),
         });
-        let mut evidence = readbacks;
-        evidence.extend(resumed_observations);
+        let mut prior = eligible_prior_readbacks(prior_readbacks);
+        for obs in &mut prior {
+            if let Some(count) = &mut obs.after_effect_count {
+                *count += historical_count;
+            }
+        }
+        let mut required_evidence = Vec::new();
+        for (index, effect) in reconsidered.iter().enumerate() {
+            required_evidence.push(crate::independent_grader::GraderEvidence {
+                id: format!("exec-{}", index + 1),
+                source: crate::independent_grader::EXECUTION_RECORD_SOURCE.into(),
+                after_effect_count: None,
+                value: serde_json::json!({
+                    "sequence": index + 1,
+                    "total_executed_effects": total_executed,
+                    "tool": effect.tool,
+                    "status": effect.status,
+                    "output": summarize_output(&effect.output, MAX_EXEC_OUTPUT_CHARS),
+                }),
+            });
+        }
+        let mut post_reads = readbacks;
+        for obs in &mut post_reads {
+            if let Some(count) = &mut obs.after_effect_count {
+                *count += historical_count;
+            }
+        }
+        required_evidence.extend(post_reads);
+        required_evidence.extend(resumed_observations);
+        let mut evidence = fit_prior_readbacks(
+            prior,
+            input.goal,
+            &items,
+            &required_evidence,
+            input.candidate,
+        );
+        evidence.extend(required_evidence);
         match semantic_grade(agent, input, evidence, report, items, true, true)? {
             Some(reason) => blockers.push(Blocker::new(BlockerKind::Semantic, reason)),
             None => {
@@ -408,7 +713,7 @@ pub(crate) fn check(
                 // of re-blocking on their executed records.
                 let grade_step = report.verification.last()
                     .map(|r| r.step_id.clone()).unwrap_or_default();
-                for key in reconsidered_keys.iter().flatten() {
+                for key in reconsidered.iter().filter_map(|e| e.key.as_ref()) {
                     if let Some(record) = store.get(&owner, 0, key)? {
                         if matches!(record.phase.as_str(), "executed" | "verified") {
                             let check = EvidenceCheck {
@@ -684,20 +989,15 @@ fn semantic_grade(
         })
         .collect();
     let evidence_digest = digest(
-        serde_json::to_string(
-            &evidence
-                .iter()
-                .map(|e| (&e.id, &e.source, &e.value))
-                .collect::<Vec<_>>(),
-        )
-        .unwrap_or_default()
-        .as_bytes(),
+        serde_json::to_string(&evidence)
+            .unwrap_or_default()
+            .as_bytes(),
     );
     let key = format!("semantic:{}", hatch_core::ids::random_id("grade"));
     let owner = format!("chat:{session}");
     let mut contract = serde_json::json!({"goal":goal,"rubric":rubric,"evidence_digest":evidence_digest});
     if sequence {
-        contract["protocol"] = "ordered-effects-v2".into();
+        contract["protocol"] = "ordered-effects-v3".into();
     }
     let contract = contract.to_string();
     let mode = VerificationMode::configured()?;
@@ -777,8 +1077,8 @@ fn semantic_grade(
 
 #[cfg(test)]
 mod tests {
-    use super::eligible_readbacks;
-    use crate::independent_grader::GraderEvidence;
+    use super::{eligible_prior_readbacks, eligible_readbacks, summarize_output};
+    use crate::independent_grader::{GraderEvidence, PRE_WRITE_READ_PREFIX};
     use std::time::{Duration, Instant};
 
     #[test]
@@ -788,6 +1088,7 @@ mod tests {
         let read = |id: &str| GraderEvidence {
             id: id.into(),
             source: "snapshot".into(),
+            after_effect_count: Some(1),
             value: serde_json::json!("ok"),
         };
         let reads = [(old, read("read-1")), (now, read("read-2"))];
@@ -796,5 +1097,66 @@ mod tests {
         let fresh = eligible_readbacks(&reads, 1);
         assert_eq!(fresh.len(), 1);
         assert_eq!(fresh[0].id, "read-2");
+    }
+
+    #[test]
+    fn prior_readbacks_drop_expired_and_cap_oldest() {
+        let now = Instant::now();
+        let old = now - Duration::from_secs(hatch_plan::verification::MAX_EVIDENCE_AGE_SECS as u64 + 1);
+        let mut reads = vec![(
+            old,
+            GraderEvidence {
+                id: "pre-read-0".into(),
+                source: format!("{PRE_WRITE_READ_PREFIX}read_calendar"),
+                after_effect_count: Some(0),
+                value: serde_json::json!("stale"),
+            },
+        )];
+        for i in 1..=8 {
+            reads.push((
+                now,
+                GraderEvidence {
+                    id: format!("pre-read-{i}"),
+                    source: format!("{PRE_WRITE_READ_PREFIX}read_calendar"),
+                    after_effect_count: Some(0),
+                    value: serde_json::json!(format!("baseline-{i}")),
+                },
+            ));
+        }
+        let kept = eligible_prior_readbacks(&reads);
+        assert_eq!(kept.len(), 6);
+        assert_eq!(kept[0].id, "pre-read-1");
+        assert_eq!(kept[0].value, "baseline-3");
+        assert_eq!(kept[5].id, "pre-read-6");
+        assert_eq!(kept[5].value, "baseline-8");
+    }
+
+    #[test]
+    fn summarize_output_preserves_json_status_and_id_fields() {
+        let huge = "x".repeat(4000);
+        let raw = serde_json::json!({
+            "blob": huge,
+            "nested": {"items": vec!["a"; 400]},
+            "status": "ok",
+            "event_id": "evt_42",
+            "receipt": "rcpt_999"
+        })
+        .to_string();
+        let summary = summarize_output(&raw, 300);
+        assert!(summary.chars().count() <= 300, "{summary}");
+        let parsed: serde_json::Value = serde_json::from_str(&summary).unwrap();
+        assert_eq!(parsed["status"], "ok");
+        assert_eq!(parsed["event_id"], "evt_42");
+        assert_eq!(parsed["receipt"], "rcpt_999");
+    }
+
+    #[test]
+    fn summarize_output_preserves_utf8_head_and_tail() {
+        let raw = format!("开始：{}，结束回执：成功编号42", "测".repeat(500));
+        let summary = summarize_output(&raw, 120);
+        assert!(summary.chars().count() <= 120, "{summary}");
+        assert!(summary.starts_with("开始："));
+        assert!(summary.ends_with("成功编号42"));
+        assert!(summary.contains("[truncated"));
     }
 }
