@@ -1,6 +1,6 @@
 //! Opening and looking at pages: open, read, find, scroll, screenshot, back, close.
 
-use super::{err, notify_if_needed, own_session};
+use super::{err, notify_if_needed, own_mutable_session, own_session};
 use crate::browser_exec::OpenPayload;
 use crate::tool::{arg_opt_str, arg_str, PlannedAction, Tool, ToolContext, ToolOutput};
 use chrono::Duration;
@@ -47,6 +47,7 @@ impl Tool for BrowserOpen {
         self.broker.policy.check(url, RequestKind::Navigation).map_err(err)?;
         if let Some(s) = arg_opt_str(args, "session") {
             super::check_owner(s, ctx.db, &ctx.origin)?;
+            super::check_session_mutable(s, ctx.db)?;
         }
         let host = hatch_core::netguard::parse_http_url(url).map(|p| p.host).unwrap_or_default();
         let mut labels = Vec::new();
@@ -160,7 +161,7 @@ impl Tool for BrowserScroll {
     }
 
     fn call(&self, args: &Value, ctx: &ToolContext) -> Result<ToolOutput> {
-        let id = own_session(args, ctx)?;
+        let id = own_mutable_session(args, ctx)?;
         let dy = args.get("dy").and_then(Value::as_i64).unwrap_or(800).clamp(-20_000, 20_000);
         let v = self.broker.scroll(ctx.db, id, dy, Some(&ctx.cancel)).map_err(err)?;
         Ok(ToolOutput::untrusted(v.render()))
@@ -208,7 +209,7 @@ impl Tool for BrowserBack {
     }
 
     fn call(&self, args: &Value, ctx: &ToolContext) -> Result<ToolOutput> {
-        let id = own_session(args, ctx)?;
+        let id = own_mutable_session(args, ctx)?;
         let v = self.broker.back(ctx.db, id, Some(&ctx.cancel)).map_err(err)?;
         Ok(ToolOutput::untrusted(v.render()))
     }
@@ -228,7 +229,7 @@ impl Tool for BrowserClose {
     }
 
     fn call(&self, args: &Value, ctx: &ToolContext) -> Result<ToolOutput> {
-        let id = own_session(args, ctx)?;
+        let id = own_mutable_session(args, ctx)?;
         self.broker.close(ctx.db, id).map_err(err)?;
         Ok(ToolOutput::system(format!("Closed browser session {id}")))
     }
@@ -251,7 +252,7 @@ impl Tool for BrowserDownloadEnable {
     }
 
     fn call(&self, args: &Value, ctx: &ToolContext) -> Result<ToolOutput> {
-        let id = own_session(args, ctx)?;
+        let id = own_mutable_session(args, ctx)?;
         let dir = self.broker.enable_downloads(ctx.db, id).map_err(err)?;
         Ok(ToolOutput::system(format!("Downloads allowed; files will be saved to: {}", dir.display())))
     }

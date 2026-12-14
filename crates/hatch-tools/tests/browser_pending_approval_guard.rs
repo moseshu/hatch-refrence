@@ -137,12 +137,12 @@ fn queue_contact_submit(e: &Env, origin: &str) -> (String, String, u64, u64) {
     (session, approval_id, name_ref, submit_ref)
 }
 
-/// Reproduces the 7 observed approval execution failures:
+/// Verifies Scheme B prevents the 7 observed approval execution failures:
 /// while a browser submit approval is pending, navigating the same session
-/// away to a missing page destroys the original button, causing approved
-/// execution to fail with `[element_not_found]`.
+/// away is blocked with `[browser_approval_pending]`, preserving the page
+/// so the approved submission executes cleanly once.
 #[test]
-fn pending_submit_fails_when_same_session_navigates_away() {
+fn pending_submit_blocks_same_session_navigation_and_executes_once() {
     let Some(e) = env() else { return };
     let origin = "chat:repro-1";
     let (session, approval_id, _, _) = queue_contact_submit(&e, origin);
@@ -154,18 +154,19 @@ fn pending_submit_fails_when_same_session_navigates_away() {
         "browser_open",
         json!({"session": session, "url": e.site.url("/detail/main.ini")}),
     );
-    assert!(nav.content.starts_with("已执行"), "baseline allows same-session nav: {}", nav.content);
+    assert!(
+        nav.content.contains("[browser_approval_pending]"),
+        "expected same-session navigation to be blocked, got: {}",
+        nav.content
+    );
+    assert!(nav.content.contains(&approval_id), "{}", nav.content);
 
     let now = hatch_core::time::now();
     let q = ApprovalQueue::new(&e.db);
     q.decide(&approval_id, true, "ok", &now).unwrap();
-    let err = execute_approved(&e.db, &e.exec, &approval_id, &now)
-        .expect_err("navigating away invalidates the pending submit button");
-    let msg = err.to_string();
-    assert!(
-        msg.contains("element_not_found") || msg.contains("找不到该元素"),
-        "expected element_not_found failure, got: {msg}"
-    );
-    assert_eq!(q.get(&approval_id).unwrap().status, ApprovalStatus::Failed);
-    assert!(e.site.submissions_to("/contact").is_empty());
+    execute_approved(&e.db, &e.exec, &approval_id, &now).unwrap();
+    assert_eq!(q.get(&approval_id).unwrap().status, ApprovalStatus::Executed);
+    assert_eq!(e.site.submissions_to("/contact").len(), 1);
+    assert!(execute_approved(&e.db, &e.exec, &approval_id, &now).is_err());
+    assert_eq!(e.site.submissions_to("/contact").len(), 1);
 }
