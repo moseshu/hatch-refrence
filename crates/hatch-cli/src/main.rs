@@ -90,7 +90,7 @@ enum Cmd {
         /// 本次命令的模型调用上限（含重试）
         #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
         max_calls: Option<u64>,
-        /// 本次命令的每次模型输出 token 上限
+        /// 工作模型每次输出上限，独立语义裁判使用 limits.grader_max_tokens
         #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
         max_tokens: Option<u32>,
         #[arg(long, alias = "resume")]
@@ -131,7 +131,7 @@ enum Cmd {
         /// live 模式的模型调用上限（默认不限制）
         #[arg(long)]
         max_calls: Option<u64>,
-        /// live 模式每次调用的 max_tokens（推理模型的思考 token 也计入）
+        /// live 工作模型的输出上限（含推理 token），独立语义裁判使用 limits.grader_max_tokens
         #[arg(long, default_value_t = 4000)]
         max_tokens: u32,
         /// 推理模型的推理强度：low / medium / high（默认取配置或环境变量）
