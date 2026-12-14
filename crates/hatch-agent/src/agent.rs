@@ -60,6 +60,7 @@ struct ApprovalHandoff {
     goal: String,
     effects: Vec<crate::verification::DirectEffect>,
     keys: Vec<String>,
+    prior_reads: Vec<(std::time::Instant, crate::independent_grader::GraderEvidence)>,
     reads: Vec<(std::time::Instant, crate::independent_grader::GraderEvidence)>,
     reads_before_reminder: usize,
     remediating: bool,
@@ -496,6 +497,7 @@ impl<'a> Agent<'a> {
             goal: input.into(),
             effects: Vec::new(),
             keys: Vec::new(),
+            prior_reads: Vec::new(),
             reads: Vec::new(),
             reads_before_reminder: 0,
             remediating: false,
@@ -834,6 +836,7 @@ impl<'a> Agent<'a> {
                         direct_effects: &handoff.effects,
                         remediating: handoff.remediating,
                         remediation_keys: &handoff.keys,
+                        prior_readbacks: &handoff.prior_reads,
                         readbacks: &handoff.reads,
                         reads_before_reminder: handoff.reads_before_reminder,
                         now,
@@ -1206,30 +1209,64 @@ impl<'a> Agent<'a> {
                     // observation, not a duplicate call. Write calls keep
                     // their duplicate protection.
                     successful_calls.retain(|(name, _), _| !is_read_only(name));
-                    // Even before the first grade, a new write invalidates prior reads.
-                    handoff.reads.clear();
+                    // Preserve superseded post-write observations as pre-write
+                    // baselines, then clear post-write reads so a new write
+                    // always requires a fresh post-write readback.
+                    for (at, mut obs) in handoff.reads.drain(..) {
+                        obs.id = format!("pre-read-{}", handoff.prior_reads.len() + 1);
+                        if !obs
+                            .source
+                            .starts_with(crate::independent_grader::PRE_WRITE_READ_PREFIX)
+                        {
+                            obs.source = format!(
+                                "{}{}",
+                                crate::independent_grader::PRE_WRITE_READ_PREFIX,
+                                obs.source
+                            );
+                        }
+                        handoff.prior_reads.push((at, obs));
+                    }
                     handoff.reads_before_reminder = 0;
                     handoff.effects.push(crate::verification::DirectEffect {
                         key: effect_intent,
                         tool: reported_name.clone(),
                         arguments: identity.arguments.clone(),
+                        output: content.clone(),
                     });
                 }
                 report.tool_calls.push(reported_name.clone());
                 let read_only = is_read_only(&reported_name);
                 // Use dispatched observations, never candidates or transcript history.
-                if (handoff.remediating || !handoff.effects.is_empty())
-                    && read_only && executed && dup_of.is_none()
+                if read_only
+                    && executed
+                    && dup_of.is_none()
                     && reported_name != hatch_tools::builtin::ask_user::ASK_KIND
                     && !content.trim().is_empty()
                     && !hatch_tools::verification::result_reports_error(&content)
                 {
-                    let evidence = crate::independent_grader::GraderEvidence {
-                        id: format!("read-{}", handoff.reads.len() + 1),
-                        source: reported_name.clone(),
-                        value: serde_json::Value::String(hatch_core::secrets::redact(&content)),
-                    };
-                    handoff.reads.push((std::time::Instant::now(), evidence));
+                    if handoff.remediating || !handoff.effects.is_empty() {
+                        let evidence = crate::independent_grader::GraderEvidence {
+                            id: format!("read-{}", handoff.reads.len() + 1),
+                            source: reported_name.clone(),
+                            after_effect_count: Some(handoff.effects.len()),
+                            value: serde_json::Value::String(hatch_core::secrets::redact(&content)),
+                        };
+                        handoff.reads.push((std::time::Instant::now(), evidence));
+                    } else {
+                        let evidence = crate::independent_grader::GraderEvidence {
+                            id: format!("pre-read-{}", handoff.prior_reads.len() + 1),
+                            source: format!(
+                                "{}{}",
+                                crate::independent_grader::PRE_WRITE_READ_PREFIX,
+                                reported_name
+                            ),
+                            after_effect_count: Some(handoff.effects.len()),
+                            value: serde_json::Value::String(hatch_core::secrets::redact(&content)),
+                        };
+                        handoff
+                            .prior_reads
+                            .push((std::time::Instant::now(), evidence));
+                    }
                 }
                 did_lookup |= read_only && dup_of.is_none() && !blocked;
                 observed.push((

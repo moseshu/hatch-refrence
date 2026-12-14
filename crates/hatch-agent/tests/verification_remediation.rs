@@ -72,6 +72,15 @@ impl Tool for CalendarRead {
         ActionClass::ReadPersonal
     }
     fn call(&self, args: &serde_json::Value, _: &ToolContext) -> hatch_core::Result<ToolOutput> {
+        if args["pre"] == true {
+            return Ok(ToolOutput::system("前".repeat(2048)));
+        }
+        if args["large"] == true {
+            return Ok(ToolOutput::system("后".repeat(40500)));
+        }
+        if args["tight"] == true {
+            return Ok(ToolOutput::system("后".repeat(42230)));
+        }
         if args["offline"] == true {
             return Ok(ToolOutput::system(r#"{"error":"calendar unavailable"}"#));
         }
@@ -86,7 +95,7 @@ fn grade(verdict: &str, citation: &str) -> ChatResponse {
 fn sequence_grade(effects: &[&str], answer: &str, citation: &str) -> ChatResponse {
     let mut items: Vec<_> = effects.iter().enumerate().map(|(i, v)| json!({
         "id": format!("effect-{}", i + 1), "verdict": v,
-        "evidence": [citation], "reason": "observed state"
+        "evidence": [format!("exec-{}", i + 1), citation], "reason": "executed and observed state"
     })).collect();
     items.push(json!({
         "id": "final-answer", "verdict": answer,
@@ -190,8 +199,16 @@ fn remediation_feeds_missing_evidence_and_rechecks() {
     let payload: serde_json::Value = serde_json::from_str(&review.messages[1].text_content()).unwrap();
     assert_eq!(payload["goal"], "帮我建个周会并确认");
     assert_eq!(payload["candidate"], "已回读确认，周会建好了。");
-    assert_eq!(payload["evidence"][0]["source"], "calendar_snapshot");
-    assert_eq!(payload["evidence"][0]["value"], "周会：已创建，编号 42");
+    assert_eq!(payload["evidence"][0]["id"], "exec-1");
+    assert_eq!(payload["evidence"][0]["source"], "runtime:execution_record");
+    assert_eq!(payload["evidence"][0]["value"]["tool"], "direct_event");
+    assert_eq!(payload["evidence"][0]["value"]["sequence"], 1);
+    assert_eq!(payload["evidence"][0]["value"]["total_executed_effects"], 1);
+    assert_eq!(payload["evidence"][0]["value"]["status"], "executed");
+    assert_eq!(payload["evidence"][0]["value"]["output"], "created");
+    assert_eq!(payload["evidence"][1]["id"], "read-1");
+    assert_eq!(payload["evidence"][1]["source"], "calendar_snapshot");
+    assert_eq!(payload["evidence"][1]["value"], "周会：已创建，编号 42");
     assert!(payload["rubric"][0]["expected"].as_str().unwrap().contains("direct_event"));
     assert!(r.verification.last().unwrap().accepted());
     // The note carries the goal and the missing evidence, as facts.
@@ -287,9 +304,25 @@ fn existing_post_write_read_is_graded_before_any_reminder() {
             let data: serde_json::Value =
                 serde_json::from_str(&review.messages[1].text_content()).unwrap();
             assert_eq!(data["candidate"], r.answer.unwrap());
-            assert_eq!(data["evidence"], json!([{
-                "id":"read-1", "source":"calendar_snapshot", "value":"周会：已创建，编号 42"
-            }]));
+            assert_eq!(data["evidence"], json!([
+                {
+                    "id": "exec-1",
+                    "source": "runtime:execution_record",
+                    "value": {
+                        "sequence": 1,
+                        "total_executed_effects": 1,
+                        "tool": "direct_event",
+                        "status": "executed",
+                        "output": "created"
+                    }
+                },
+                {
+                    "id": "read-1",
+                    "source": "calendar_snapshot",
+                    "after_effect_count": 1,
+                    "value": "周会：已创建，编号 42"
+                }
+            ]));
             assert_eq!(data["rubric"][0]["id"], "effect-1");
             assert_eq!(data["rubric"][1]["id"], "final-answer");
         }
@@ -361,7 +394,7 @@ fn remediation_refreshes_a_post_write_read_once_across_call_paths() {
             snapshot("duplicate", !after),
             ChatResponse::text("已回读确认。"),
             ChatResponse::text(json!({"items":[
-                {"id":"effect-1","verdict":"pass","evidence":["read-1","read-2"],"reason":"both agree"},
+                {"id":"effect-1","verdict":"pass","evidence":["exec-1","read-1","read-2"],"reason":"both agree"},
                 {"id":"final-answer","verdict":"pass","evidence":["read-2"],"reason":"confirmed"}
             ]}).to_string()),
         ]));
@@ -375,8 +408,9 @@ fn remediation_refreshes_a_post_write_read_once_across_call_paths() {
         let review = requests.last().unwrap();
         assert!(review.json_mode);
         let data: serde_json::Value = serde_json::from_str(&review.messages[1].text_content()).unwrap();
-        assert_eq!(data["evidence"].as_array().unwrap().len(), 2);
-        assert_eq!(data["evidence"][0]["source"], "calendar_snapshot");
+        assert_eq!(data["evidence"].as_array().unwrap().len(), 3);
+        assert_eq!(data["evidence"][0]["source"], "runtime:execution_record");
+        assert_eq!(data["evidence"][1]["source"], "calendar_snapshot");
     }
 }
 
@@ -532,7 +566,13 @@ fn remediation_fixup_write_rechecks_against_all_effects() {
     let grade = requests.last().unwrap();
     let data: serde_json::Value =
         serde_json::from_str(&grade.messages.last().unwrap().text_content()).unwrap();
-    assert_eq!(data["evidence"].as_array().unwrap().len(), 1);
+    // Superseded mid-run read becomes pre-read-1, alongside exec-1, exec-2 and final read-1.
+    assert_eq!(data["evidence"].as_array().unwrap().len(), 4);
+    assert_eq!(data["evidence"][0]["id"], "pre-read-1");
+    assert_eq!(data["evidence"][1]["id"], "exec-1");
+    assert_eq!(data["evidence"][2]["id"], "exec-2");
+    assert_eq!(data["evidence"][2]["value"]["total_executed_effects"], 2);
+    assert_eq!(data["evidence"][3]["id"], "read-1");
     assert_eq!(data["rubric"].as_array().unwrap().len(), 3);
     assert!(!data["rubric"][0]["expected"].as_str().unwrap().contains("周会（修正）"));
     assert!(data["rubric"][1]["expected"].as_str().unwrap().contains("周会（修正）"));
@@ -824,7 +864,7 @@ fn a_sequence_pass_cannot_omit_an_observation() {
     let requests = model.requests();
     let payload: serde_json::Value =
         serde_json::from_str(&requests.last().unwrap().messages[1].text_content()).unwrap();
-    assert_eq!(payload["evidence"].as_array().unwrap().len(), 2);
+    assert_eq!(payload["evidence"].as_array().unwrap().len(), 3);
     assert!(matches!(r.stop, StopReason::VerificationBlocked(_)));
     assert!(!r.verification.last().unwrap().accepted());
 }
@@ -925,7 +965,7 @@ fn final_answer_is_independent_of_a_verified_action_in_the_same_call() {
 #[test]
 fn missing_duplicate_or_uncited_answer_cannot_ride_on_action_pass() {
     let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let effect = json!({"id":"effect-1","verdict":"pass","evidence":["read-1"],"reason":"ok"});
+    let effect = json!({"id":"effect-1","verdict":"pass","evidence":["exec-1","read-1"],"reason":"ok"});
     let answer = json!({"id":"final-answer","verdict":"pass","evidence":["read-1"],"reason":"ok"});
     for items in [
         json!([effect]),
@@ -1009,4 +1049,178 @@ fn truncated_grader_never_releases_the_answer_or_retries_the_write() {
     assert!(requests[3].json_mode && requests[3].tools.is_empty());
     assert_eq!(requests[3].max_tokens, Some(16_384));
     assert_eq!(model.remaining(), 1);
+}
+
+#[test]
+fn joint_evidence_includes_preread_exec_and_postread_with_optional_preread_citation() {
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let h = harness();
+    let model = Arc::new(ScriptedModel::ok("m", vec![
+        ChatResponse::calls(vec![call("before", "calendar_snapshot", json!({}))]),
+        direct("write"),
+        ChatResponse::calls(vec![call("after", "calendar_snapshot", json!({}))]),
+        ChatResponse::text("周会已创建，编号 42。"),
+        // Cites exec-1 and read-1 while omitting optional pre-read-1: still valid.
+        grade("pass", "read-1"),
+    ]));
+    let r = run(&h, model.clone(), config(false));
+    assert_eq!(r.stop, StopReason::Answered, "{:?}", r.answer);
+    let review = model.requests().last().unwrap().clone();
+    let data: serde_json::Value =
+        serde_json::from_str(&review.messages[1].text_content()).unwrap();
+    assert_eq!(data["evidence"].as_array().unwrap().len(), 3);
+    assert_eq!(data["evidence"][0]["id"], "pre-read-1");
+    assert_eq!(data["evidence"][0]["source"], "pre_write_read:calendar_snapshot");
+    assert_eq!(data["evidence"][0]["after_effect_count"], 0);
+    assert_eq!(data["evidence"][1]["id"], "exec-1");
+    assert_eq!(data["evidence"][1]["source"], "runtime:execution_record");
+    assert_eq!(data["evidence"][1]["value"]["total_executed_effects"], 1);
+    assert_eq!(data["evidence"][2]["id"], "read-1");
+    assert_eq!(data["evidence"][2]["source"], "calendar_snapshot");
+    assert_eq!(data["evidence"][2]["after_effect_count"], 1);
+}
+
+#[test]
+fn exec_record_or_preread_alone_cannot_pass_without_post_write_readback() {
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    for bad_effect_evidence in [
+        json!(["exec-1"]),
+        json!(["pre-read-1", "exec-1"]),
+    ] {
+        let h = harness();
+        let model = Arc::new(ScriptedModel::ok("m", vec![
+            ChatResponse::calls(vec![call("before", "calendar_snapshot", json!({}))]),
+            direct("write"),
+            ChatResponse::calls(vec![call("after", "calendar_snapshot", json!({}))]),
+            ChatResponse::text("周会已创建，编号 42。"),
+            ChatResponse::text(json!({"items":[
+                {"id":"effect-1","verdict":"pass","evidence":bad_effect_evidence,"reason":"exec succeeded"},
+                {"id":"final-answer","verdict":"pass","evidence":["read-1"],"reason":"read confirmed"}
+            ]}).to_string()),
+        ]));
+        let r = run(&h, model.clone(), config(false));
+        assert!(matches!(r.stop, StopReason::VerificationBlocked(_)), "{:?}", r.stop);
+        assert!(!r.verification.last().unwrap().accepted());
+    }
+}
+
+#[test]
+fn audit_observation_order() {
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut payloads = Vec::new();
+    for first in [true, false] {
+        let h = harness();
+        let mut script = vec![
+            direct("1"),
+            ChatResponse::calls(vec![call("mid", "calendar_snapshot", json!({}))]),
+        ];
+        if first {
+            script.swap(0, 1);
+        }
+        script.extend([
+            ChatResponse::calls(vec![call("2", "direct_event", json!({"title": "月会"}))]),
+            ChatResponse::calls(vec![call("last", "calendar_snapshot", json!({}))]),
+            ChatResponse::text("完成。"),
+            grade_items(&["pass", "pass"]),
+        ]);
+        let model = Arc::new(ScriptedModel::ok("m", script));
+        let r = run(&h, model.clone(), config(false));
+        assert_eq!(r.stop, StopReason::Answered, "{:?}", r.answer);
+        let reqs = model.requests();
+        let q = reqs.last().unwrap();
+        assert!(q.json_mode);
+        payloads.push(q.messages[1].text_content().to_string());
+    }
+    assert_ne!(
+        payloads[0], payloads[1],
+        "grader payloads are identical despite different baseline positions"
+    );
+    let p0: serde_json::Value = serde_json::from_str(&payloads[0]).unwrap();
+    let p1: serde_json::Value = serde_json::from_str(&payloads[1]).unwrap();
+    assert_eq!(p0["evidence"][0]["id"], "pre-read-1");
+    assert_eq!(p0["evidence"][0]["after_effect_count"], 0);
+    assert_eq!(p0["evidence"][3]["id"], "read-1");
+    assert_eq!(p0["evidence"][3]["after_effect_count"], 2);
+    assert_eq!(p1["evidence"][0]["id"], "pre-read-1");
+    assert_eq!(p1["evidence"][0]["after_effect_count"], 1);
+    assert_eq!(p1["evidence"][3]["id"], "read-1");
+    assert_eq!(p1["evidence"][3]["after_effect_count"], 2);
+}
+
+#[test]
+fn audit_execution_binding() {
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let h = harness();
+    let model = Arc::new(ScriptedModel::ok(
+        "m",
+        vec![
+            direct("1"),
+            ChatResponse::calls(vec![call("2", "direct_event", json!({"title": "月会"}))]),
+            ChatResponse::calls(vec![call("last", "calendar_snapshot", json!({}))]),
+            ChatResponse::text("完成。"),
+            ChatResponse::text(
+                json!({"items":[
+                    {"id":"effect-1","verdict":"pass","evidence":["exec-2","read-1"],"reason":"ok"},
+                    {"id":"effect-2","verdict":"pass","evidence":["exec-1","read-1"],"reason":"ok"},
+                    {"id":"final-answer","verdict":"pass","evidence":["read-1"],"reason":"ok"}
+                ]})
+                .to_string(),
+            ),
+        ],
+    ));
+    let r = run(&h, model, config(false));
+    assert!(
+        matches!(r.stop, StopReason::VerificationBlocked(_)),
+        "swapped execution citations allowed: {:?}",
+        r.stop
+    );
+}
+
+#[test]
+fn prior_readbacks_never_push_grader_payload_over_128kb_budget() {
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    for (prior, post_flag) in [
+        (false, "large"),
+        (true, "large"),
+        (true, "tight"),
+    ] {
+        let h = harness();
+        let mut script = Vec::new();
+        if prior {
+            script.push(ChatResponse::calls(vec![call(
+                "before",
+                "calendar_snapshot",
+                json!({"pre": true}),
+            )]));
+        }
+        script.extend([
+            direct("write"),
+            ChatResponse::calls(vec![call(
+                "after",
+                "calendar_snapshot",
+                json!({post_flag: true}),
+            )]),
+            ChatResponse::text("完成"),
+            grade("pass", "read-1"),
+        ]);
+        let model = Arc::new(ScriptedModel::ok("m", script));
+        let r = run(&h, model.clone(), config(false));
+        assert_eq!(r.stop, StopReason::Answered, "prior={prior} post_flag={post_flag} {:?}", r.answer);
+        let review = model.requests().last().unwrap().clone();
+        assert!(review.json_mode);
+        let payload_text = review.messages[1].text_content();
+        assert!(
+            payload_text.len() <= hatch_agent::independent_grader::MAX_PAYLOAD_BYTES,
+            "payload bytes {} exceeded 128KB",
+            payload_text.len()
+        );
+        let data: serde_json::Value = serde_json::from_str(&payload_text).unwrap();
+        // Required exec-1 and read-1 are always preserved.
+        assert!(data["evidence"].as_array().unwrap().iter().any(|e| e["id"] == "exec-1"));
+        assert!(data["evidence"].as_array().unwrap().iter().any(|e| e["id"] == "read-1"));
+        if post_flag == "tight" {
+            // When remaining budget is below the floor, optional pre-read is dropped cleanly.
+            assert!(!data["evidence"].as_array().unwrap().iter().any(|e| e["id"] == "pre-read-1"));
+        }
+    }
 }

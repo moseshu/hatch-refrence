@@ -26,6 +26,7 @@ fn ev(id: &str, value: Value) -> GraderEvidence {
     GraderEvidence {
         id: id.into(),
         source: format!("{id}:observed"),
+        after_effect_count: None,
         value,
     }
 }

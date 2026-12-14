@@ -220,6 +220,7 @@ pub(crate) fn run_plan_task(
                 .map(|e| hatch_agent::independent_grader::GraderEvidence {
                     id: e.id.clone(),
                     source: e.source.clone(),
+                    after_effect_count: None,
                     value: e.value.clone(),
                 })
                 .collect();
