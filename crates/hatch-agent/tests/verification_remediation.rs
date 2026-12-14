@@ -259,6 +259,87 @@ fn failed_read_is_not_new_evidence() {
 }
 
 #[test]
+fn existing_post_write_read_is_graded_before_any_reminder() {
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    for remediation in [false, true] {
+        for self_check in [false, true] {
+            let h = harness();
+            let mut script = vec![
+                direct("write"),
+                ChatResponse::calls(vec![call("read", "use_tool", json!({
+                    "name":"calendar_snapshot", "arguments":{}
+                }))]),
+                ChatResponse::text("周会编号 42。"),
+            ];
+            if self_check {
+                script.push(ChatResponse::text("核实周会编号 42。"));
+            }
+            script.push(grade("pass", "read-1"));
+            let model = Arc::new(ScriptedModel::ok("m", script));
+            let cfg = AgentConfig { completeness_check: self_check, ..config(remediation) };
+            let r = run(&h, model.clone(), cfg);
+            assert_eq!(r.stop, StopReason::Answered, "{:?}", r.answer);
+            assert_eq!(remediation_notes(&model), 0);
+            let reqs = model.requests();
+            assert_eq!(reqs.len(), 4 + usize::from(self_check));
+            let review = reqs.last().unwrap();
+            assert!(review.json_mode && review.tools.is_empty());
+            let data: serde_json::Value =
+                serde_json::from_str(&review.messages[1].text_content()).unwrap();
+            assert_eq!(data["candidate"], r.answer.unwrap());
+            assert_eq!(data["evidence"], json!([{
+                "id":"read-1", "source":"calendar_snapshot", "value":"周会：已创建，编号 42"
+            }]));
+            assert_eq!(data["rubric"][0]["id"], "effect-1");
+            assert_eq!(data["rubric"][1]["id"], "final-answer");
+        }
+    }
+}
+
+#[test]
+fn existing_read_cannot_bypass_answer_or_evidence_checks() {
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    for verdict in [
+        sequence_grade(&["pass"], "fail", "read-1"),
+        sequence_grade(&["ambiguous"], "pass", "read-1"),
+        grade("pass", "missing"),
+        ChatResponse::text("invalid"),
+    ] {
+        let h = harness();
+        let model = Arc::new(ScriptedModel::ok("m", vec![
+            direct("write"),
+            ChatResponse::calls(vec![call("read", "calendar_snapshot", json!({}))]),
+            ChatResponse::text("周会编号 99。"), verdict,
+        ]));
+        let r = run(&h, model.clone(), config(false));
+        assert!(matches!(r.stop, StopReason::VerificationBlocked(_)));
+        assert_eq!(model.requests().iter().filter(|q| q.json_mode).count(), 1);
+    }
+}
+
+#[test]
+fn initial_verification_ignores_pre_write_superseded_and_failed_reads() {
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    for earlier_write in [false, true] {
+        let h = harness();
+        let mut script = Vec::new();
+        if earlier_write {
+            script.push(direct("first"));
+        }
+        script.extend([
+            ChatResponse::calls(vec![call("old", "calendar_snapshot", json!({}))]),
+            ChatResponse::calls(vec![call("last", "direct_event", json!({"title":"月会"}))]),
+            ChatResponse::calls(vec![call("failed", "calendar_snapshot", json!({"offline":true}))]),
+            ChatResponse::text("完成。"),
+        ]);
+        let model = Arc::new(ScriptedModel::ok("m", script));
+        let r = run(&h, model.clone(), config(false));
+        assert!(matches!(r.stop, StopReason::VerificationBlocked(_)));
+        assert!(model.requests().iter().all(|req| !req.json_mode));
+    }
+}
+
+#[test]
 fn remediation_refreshes_a_post_write_read_once_across_call_paths() {
     let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let snapshot = |id: &str, bridged: bool| {
@@ -275,22 +356,26 @@ fn remediation_refreshes_a_post_write_read_once_across_call_paths() {
             direct("write"),
             snapshot("before", before),
             ChatResponse::text("建好了。"),
+            grade("ambiguous", "read-1"),
             snapshot("fresh", after),
             snapshot("duplicate", !after),
             ChatResponse::text("已回读确认。"),
-            grade("pass", "read-1"),
+            ChatResponse::text(json!({"items":[
+                {"id":"effect-1","verdict":"pass","evidence":["read-1","read-2"],"reason":"both agree"},
+                {"id":"final-answer","verdict":"pass","evidence":["read-2"],"reason":"confirmed"}
+            ]}).to_string()),
         ]));
         let r = run(&h, model.clone(), config(true));
         let requests = model.requests();
         let reply = |i: usize| requests[i].messages.last().unwrap().text_content();
-        assert_eq!(reply(4), "周会：已创建，编号 42");
-        assert!(reply(5).contains("duplicates step 4"), "{}", reply(5));
+        assert_eq!(reply(5), "周会：已创建，编号 42");
+        assert!(reply(6).contains("duplicates step 4"), "{}", reply(6));
         assert_eq!(r.stop, StopReason::Answered, "{:?}", r.answer);
         assert_eq!(remediation_notes(&model), 1);
         let review = requests.last().unwrap();
         assert!(review.json_mode);
         let data: serde_json::Value = serde_json::from_str(&review.messages[1].text_content()).unwrap();
-        assert_eq!(data["evidence"].as_array().unwrap().len(), 1);
+        assert_eq!(data["evidence"].as_array().unwrap().len(), 2);
         assert_eq!(data["evidence"][0]["source"], "calendar_snapshot");
     }
 }
@@ -303,6 +388,7 @@ fn remediation_preserves_write_dedup_and_requires_a_real_read() {
         direct("write"),
         ChatResponse::calls(vec![call("before", "calendar_snapshot", json!({}))]),
         ChatResponse::text("建好了。"),
+        grade("ambiguous", "read-1"),
         ChatResponse::calls(vec![call("retry", "use_tool", json!({
             "name":"direct_event", "arguments":{"title":"周会"}
         }))]),
@@ -311,8 +397,8 @@ fn remediation_preserves_write_dedup_and_requires_a_real_read() {
     let r = run(&h, model.clone(), config(true));
     assert!(matches!(r.stop, StopReason::VerificationBlocked(_)));
     let requests = model.requests();
-    assert!(requests[4].messages.last().unwrap().text_content().contains("duplicates step 1"));
-    assert!(requests.iter().all(|req| !req.json_mode));
+    assert!(requests[5].messages.last().unwrap().text_content().contains("duplicates step 1"));
+    assert_eq!(requests.iter().filter(|req| req.json_mode).count(), 1);
 }
 
 #[test]
@@ -858,4 +944,48 @@ fn missing_duplicate_or_uncited_answer_cannot_ride_on_action_pass() {
         assert!(matches!(r.stop, StopReason::VerificationBlocked(_)));
         assert_eq!(model.requests().len(), 5);
     }
+}
+
+#[test]
+fn existing_read_cannot_spend_reserved_calls() {
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    std::env::set_var("HATCH_VERIFICATION_MODE", "enforce");
+    let h = harness();
+    let model = Arc::new(ScriptedModel::ok("m", vec![
+        direct("write"),
+        ChatResponse::calls(vec![call("read", "calendar_snapshot", json!({}))]),
+        ChatResponse::text("已确认。"),
+        grade("pass", "read-1"),
+    ]));
+    let cfg = AgentConfig { reserved_model_calls: 1, ..config(false) };
+    let (r, _) = h.run(Router::single(model.clone()).with_max_calls(4), cfg, "建个周会并确认");
+    assert!(matches!(r.stop, StopReason::VerificationBlocked(_)));
+    assert_eq!(model.requests().len(), 3);
+}
+
+#[test]
+fn read_evidence_does_not_follow_a_new_task_in_the_same_session() {
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    std::env::set_var("HATCH_VERIFICATION_MODE", "enforce");
+    let h = harness();
+    let model = Arc::new(ScriptedModel::ok("m", vec![
+        direct("first"),
+        ChatResponse::calls(vec![call("read", "calendar_snapshot", json!({}))]),
+        ChatResponse::text("周会编号 42。"),
+        grade("pass", "read-1"),
+        ChatResponse::calls(vec![call("second", "direct_event", json!({"title":"月会"}))]),
+        ChatResponse::text("月会已确认。"),
+    ]));
+    let router = Router::single(model.clone());
+    let agent = hatch_agent::Agent {
+        db: &h.db, router: &router, tools: &h.tools, executors: &h.exec, gate: &h.gate,
+        config: config(false),
+    };
+    let now = hatch_core::time::now();
+    let sid = hatch_agent::SessionStore::new(&h.db).create("task", &now).unwrap();
+    let first = agent.run_turn(&sid, "创建周会并确认", &now).unwrap();
+    assert_eq!(first.stop, StopReason::Answered);
+    let second = agent.run_turn(&sid, "创建月会并确认", &now).unwrap();
+    assert!(matches!(second.stop, StopReason::VerificationBlocked(_)));
+    assert_eq!(model.requests().iter().filter(|q| q.json_mode).count(), 1);
 }
