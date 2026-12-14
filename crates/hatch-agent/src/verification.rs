@@ -40,11 +40,31 @@ pub(crate) struct CheckInput<'a> {
     pub task_approvals: &'a [String],
     pub candidate: &'a str,
     pub direct_effects: &'a [DirectEffect],
+    pub reads_before_reminder: usize,
     pub remediating: bool,
     pub remediation_keys: &'a [String],
     pub readbacks: &'a [(std::time::Instant, crate::independent_grader::GraderEvidence)],
     pub now: &'a Timestamp,
     pub cancel: &'a CancelToken,
+}
+
+/// A retry needs a new observation. Keep earlier fresh observations as well
+/// so that the grader must account for any conflicting evidence.
+fn eligible_readbacks(
+    reads: &[(std::time::Instant, crate::independent_grader::GraderEvidence)],
+    before_reminder: usize,
+) -> Vec<crate::independent_grader::GraderEvidence> {
+    let now = std::time::Instant::now();
+    let ttl = std::time::Duration::from_secs(hatch_plan::verification::MAX_EVIDENCE_AGE_SECS as u64);
+    let mut has_new = false;
+    let mut evidence = Vec::new();
+    for (index, (at, observation)) in reads.iter().enumerate() {
+        if now.checked_duration_since(*at).is_some_and(|age| age <= ttl) {
+            has_new |= index >= before_reminder;
+            evidence.push(observation.clone());
+        }
+    }
+    if has_new { evidence } else { Vec::new() }
 }
 
 pub(crate) fn check(
@@ -297,11 +317,8 @@ pub(crate) fn check(
     }
     // Preserve execution order. Only observations after the last direct
     // write are eligible. A pending approval still prevents completion.
-    let readbacks: Vec<_> = readbacks.iter()
-        .filter(|(at, _)| at.elapsed().as_secs() <= hatch_plan::verification::MAX_EVIDENCE_AGE_SECS as u64)
-        .map(|(_, evidence)| evidence.clone())
-        .collect();
-    let recheck = remediating
+    let readbacks = eligible_readbacks(readbacks, input.reads_before_reminder);
+    let recheck = (remediating || !direct_effects.is_empty())
         && !readbacks.is_empty()
         && pending == 0
         && agent.router.remaining_calls().is_none_or(|n| n > agent.config.reserved_model_calls)
@@ -755,4 +772,29 @@ fn semantic_grade(
     };
     report.verification.push(r);
     Ok(blocked)
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::eligible_readbacks;
+    use crate::independent_grader::GraderEvidence;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn expired_or_already_graded_observations_cannot_trigger_a_grade() {
+        let now = Instant::now();
+        let old = now - Duration::from_secs(hatch_plan::verification::MAX_EVIDENCE_AGE_SECS as u64 + 1);
+        let read = |id: &str| GraderEvidence {
+            id: id.into(),
+            source: "snapshot".into(),
+            value: serde_json::json!("ok"),
+        };
+        let reads = [(old, read("read-1")), (now, read("read-2"))];
+        assert!(eligible_readbacks(&reads[..1], 0).is_empty());
+        assert!(eligible_readbacks(&reads, 2).is_empty());
+        let fresh = eligible_readbacks(&reads, 1);
+        assert_eq!(fresh.len(), 1);
+        assert_eq!(fresh[0].id, "read-2");
+    }
 }

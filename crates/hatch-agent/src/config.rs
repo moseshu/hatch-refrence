@@ -74,6 +74,8 @@ pub struct AgentConfig {
     /// request (see [`crate::completeness`]). Default on; the check
     /// runs at most once per turn.
     pub completeness_check: bool,
+    /// Direct writes with post-write observations are independently graded
+    /// before this option is consulted. It controls only the extra attempt.
     /// Bounded self-remediation after a turn-end verification block:
     /// when every blocker is model-remediable and the turn has
     /// headroom, feed the missing-evidence list back once and let

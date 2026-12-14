@@ -61,6 +61,7 @@ struct ApprovalHandoff {
     effects: Vec<crate::verification::DirectEffect>,
     keys: Vec<String>,
     reads: Vec<(std::time::Instant, crate::independent_grader::GraderEvidence)>,
+    reads_before_reminder: usize,
     remediating: bool,
     approvals: Vec<String>,
 }
@@ -68,6 +69,11 @@ struct ApprovalHandoff {
 impl ApprovalHandoff {
     fn save(mut self, task: Option<&mut TaskEvidence>, report: &TurnReport) {
         if let Some(task) = task {
+            // Initial grading is turn-local. An approval may change state
+            // before the next turn; keep the existing remediation handoff only.
+            if !self.remediating {
+                self.reads.clear();
+            }
             self.approvals.extend(report.approvals.iter().cloned());
             task.0 = Some(self);
         }
@@ -491,6 +497,7 @@ impl<'a> Agent<'a> {
             effects: Vec::new(),
             keys: Vec::new(),
             reads: Vec::new(),
+            reads_before_reminder: 0,
             remediating: false,
             approvals: Vec::new(),
         });
@@ -828,6 +835,7 @@ impl<'a> Agent<'a> {
                         remediating: handoff.remediating,
                         remediation_keys: &handoff.keys,
                         readbacks: &handoff.reads,
+                        reads_before_reminder: handoff.reads_before_reminder,
                         now,
                         cancel: &cancel,
                     },
@@ -850,8 +858,10 @@ impl<'a> Agent<'a> {
                     );
                     match verdict {
                         vr::Decision::Remediate => {
-                            // Only post-reminder observations count. Allow one fresh success
-                            // per read identity, keeping writes and user questions deduplicated.
+                            // Do not retry the same grade without new evidence. Retain
+                            // earlier observations so the grader can see conflicts.
+                            handoff.reads_before_reminder = handoff.reads.len();
+                            // Refresh reads only. Writes and questions stay deduplicated.
                             successful_calls.retain(|(name, _), _| {
                                 name == hatch_tools::builtin::ask_user::ASK_KIND || !is_read_only(name)
                             });
@@ -1196,11 +1206,9 @@ impl<'a> Agent<'a> {
                     // observation, not a duplicate call. Write calls keep
                     // their duplicate protection.
                     successful_calls.retain(|(name, _), _| !is_read_only(name));
-                    if handoff.remediating {
-                        // Evidence must postdate the latest direct effect:
-                        // a fix-up write invalidates earlier readbacks.
-                        handoff.reads.clear();
-                    }
+                    // Even before the first grade, a new write invalidates prior reads.
+                    handoff.reads.clear();
+                    handoff.reads_before_reminder = 0;
                     handoff.effects.push(crate::verification::DirectEffect {
                         key: effect_intent,
                         tool: reported_name.clone(),
@@ -1209,10 +1217,11 @@ impl<'a> Agent<'a> {
                 }
                 report.tool_calls.push(reported_name.clone());
                 let read_only = is_read_only(&reported_name);
-                // Only actual observations after the reminder can support a recheck.
-                // Never promote worker arguments, duplicates or errors to evidence.
-                if handoff.remediating && read_only && !blocked && dup_of.is_none()
-                    && approvals.is_empty() && !content.trim().is_empty()
+                // Use dispatched observations, never candidates or transcript history.
+                if (handoff.remediating || !handoff.effects.is_empty())
+                    && read_only && executed && dup_of.is_none()
+                    && reported_name != hatch_tools::builtin::ask_user::ASK_KIND
+                    && !content.trim().is_empty()
                     && !hatch_tools::verification::result_reports_error(&content)
                 {
                     let evidence = crate::independent_grader::GraderEvidence {
