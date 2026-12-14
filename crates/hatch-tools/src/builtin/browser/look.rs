@@ -47,7 +47,7 @@ impl Tool for BrowserOpen {
         self.broker.policy.check(url, RequestKind::Navigation).map_err(err)?;
         if let Some(s) = arg_opt_str(args, "session") {
             super::check_owner(s, ctx.db, &ctx.origin)?;
-            super::check_session_mutable(s, ctx.db)?;
+            super::check_session_mutable(s, ctx.db, &ctx.now)?;
         }
         let host = hatch_core::netguard::parse_http_url(url).map(|p| p.host).unwrap_or_default();
         let mut labels = Vec::new();
