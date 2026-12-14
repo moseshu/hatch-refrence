@@ -465,6 +465,14 @@ impl<'a> Agent<'a> {
         // identity available until a retry succeeds, including via use_tool.
         let mut successful_calls: std::collections::HashMap<(String, String), usize> =
             std::collections::HashMap::new();
+        let is_read_only = |name: &str| {
+            self.tools.get(name).is_some_and(|t| {
+                matches!(
+                    t.class(),
+                    ActionClass::ReadPersonal | ActionClass::FetchWeb | ActionClass::BrowseLocal
+                )
+            })
+        };
         // Streak detection: consecutive read-only steps and
         // same-source error repeats become step notes (and, at the
         // hard threshold, a forced text-only wrap-up).
@@ -842,6 +850,11 @@ impl<'a> Agent<'a> {
                     );
                     match verdict {
                         vr::Decision::Remediate => {
+                            // Only post-reminder observations count. Allow one fresh success
+                            // per read identity, keeping writes and user questions deduplicated.
+                            successful_calls.retain(|(name, _), _| {
+                                name == hatch_tools::builtin::ask_user::ASK_KIND || !is_read_only(name)
+                            });
                             handoff.remediating = true;
                             // Explicit tasks may only discharge their own effects.
                             if task.is_none() {
@@ -1182,16 +1195,7 @@ impl<'a> Agent<'a> {
                     // State changed: re-reading afterwards is a fresh
                     // observation, not a duplicate call. Write calls keep
                     // their duplicate protection.
-                    successful_calls.retain(|(name, _), _| {
-                        !self.tools.get(name).is_some_and(|t| {
-                            matches!(
-                                t.class(),
-                                ActionClass::ReadPersonal
-                                    | ActionClass::FetchWeb
-                                    | ActionClass::BrowseLocal
-                            )
-                        })
-                    });
+                    successful_calls.retain(|(name, _), _| !is_read_only(name));
                     if handoff.remediating {
                         // Evidence must postdate the latest direct effect:
                         // a fix-up write invalidates earlier readbacks.
@@ -1204,14 +1208,7 @@ impl<'a> Agent<'a> {
                     });
                 }
                 report.tool_calls.push(reported_name.clone());
-                let read_only = self.tools.get(&reported_name).is_some_and(|t| {
-                    matches!(
-                        t.class(),
-                        ActionClass::ReadPersonal
-                            | ActionClass::FetchWeb
-                            | ActionClass::BrowseLocal
-                    )
-                });
+                let read_only = is_read_only(&reported_name);
                 // Only actual observations after the reminder can support a recheck.
                 // Never promote worker arguments, duplicates or errors to evidence.
                 if handoff.remediating && read_only && !blocked && dup_of.is_none()

@@ -244,27 +244,75 @@ fn every_direct_action_needs_a_verdict() {
 }
 
 #[test]
-fn failed_or_intercepted_read_is_not_new_evidence() {
+fn failed_read_is_not_new_evidence() {
     let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    for duplicate in [false, true] {
-        let h = harness();
-        let mut responses = vec![direct("1")];
-        if duplicate {
-            responses.push(readback("before"));
-        }
-        responses.push(ChatResponse::text("建好了。"));
-        responses.push(if duplicate {
-            readback("after")
+    let h = harness();
+    let model = Arc::new(ScriptedModel::ok("m", vec![
+        direct("1"),
+        ChatResponse::text("建好了。"),
+        ChatResponse::calls(vec![call("after", "calendar_snapshot", json!({"offline":true}))]),
+        ChatResponse::text("确认成功。"),
+    ]));
+    let r = run(&h, model.clone(), config(true));
+    assert!(matches!(r.stop, StopReason::VerificationBlocked(_)));
+    assert!(model.requests().iter().all(|req| !req.json_mode));
+}
+
+#[test]
+fn remediation_refreshes_a_post_write_read_once_across_call_paths() {
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let snapshot = |id: &str, bridged: bool| {
+        let c = if bridged {
+            call(id, "use_tool", json!({"name":"calendar_snapshot","arguments":{}}))
         } else {
-            ChatResponse::calls(vec![call("after", "calendar_snapshot", json!({"offline":true}))])
-        });
-        responses.push(ChatResponse::text("确认成功。"));
-        responses.push(grade("pass", "read-1"));
-        let model = Arc::new(ScriptedModel::ok("m", responses));
+            call(id, "calendar_snapshot", json!({}))
+        };
+        ChatResponse::calls(vec![c])
+    };
+    for (before, after) in [(false, false), (true, true), (true, false), (false, true)] {
+        let h = harness();
+        let model = Arc::new(ScriptedModel::ok("m", vec![
+            direct("write"),
+            snapshot("before", before),
+            ChatResponse::text("建好了。"),
+            snapshot("fresh", after),
+            snapshot("duplicate", !after),
+            ChatResponse::text("已回读确认。"),
+            grade("pass", "read-1"),
+        ]));
         let r = run(&h, model.clone(), config(true));
-        assert!(matches!(r.stop, StopReason::VerificationBlocked(_)));
-        assert!(model.requests().iter().all(|req| !req.json_mode));
+        let requests = model.requests();
+        let reply = |i: usize| requests[i].messages.last().unwrap().text_content();
+        assert_eq!(reply(4), "周会：已创建，编号 42");
+        assert!(reply(5).contains("duplicates step 4"), "{}", reply(5));
+        assert_eq!(r.stop, StopReason::Answered, "{:?}", r.answer);
+        assert_eq!(remediation_notes(&model), 1);
+        let review = requests.last().unwrap();
+        assert!(review.json_mode);
+        let data: serde_json::Value = serde_json::from_str(&review.messages[1].text_content()).unwrap();
+        assert_eq!(data["evidence"].as_array().unwrap().len(), 1);
+        assert_eq!(data["evidence"][0]["source"], "calendar_snapshot");
     }
+}
+
+#[test]
+fn remediation_preserves_write_dedup_and_requires_a_real_read() {
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let h = harness();
+    let model = Arc::new(ScriptedModel::ok("m", vec![
+        direct("write"),
+        ChatResponse::calls(vec![call("before", "calendar_snapshot", json!({}))]),
+        ChatResponse::text("建好了。"),
+        ChatResponse::calls(vec![call("retry", "use_tool", json!({
+            "name":"direct_event", "arguments":{"title":"周会"}
+        }))]),
+        ChatResponse::text("确认成功。"),
+    ]));
+    let r = run(&h, model.clone(), config(true));
+    assert!(matches!(r.stop, StopReason::VerificationBlocked(_)));
+    let requests = model.requests();
+    assert!(requests[4].messages.last().unwrap().text_content().contains("duplicates step 1"));
+    assert!(requests.iter().all(|req| !req.json_mode));
 }
 
 #[test]
