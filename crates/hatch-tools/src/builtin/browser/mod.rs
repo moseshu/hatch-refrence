@@ -80,7 +80,7 @@ pub(crate) fn own_session<'v>(args: &'v Value, ctx: &ToolContext) -> Result<&'v 
 /// submission approval is protecting this session's page state.
 pub(crate) fn own_mutable_session<'v>(args: &'v Value, ctx: &ToolContext) -> Result<&'v str> {
     let id = own_session(args, ctx)?;
-    check_session_mutable(id, ctx.db)?;
+    check_session_mutable(id, ctx.db, &ctx.now)?;
     Ok(id)
 }
 
@@ -92,10 +92,14 @@ pub(crate) fn check_owner(id: &str, db: &hatch_store::Db, origin: &str) -> Resul
     Ok(())
 }
 
-/// Guard against mutating a browser session while it has a `pending` or
-/// `approved` (not yet executed) `browser_submit` approval in the database.
-pub(crate) fn check_session_mutable(id: &str, db: &hatch_store::Db) -> Result<()> {
-    if let Some(blocking) = ApprovalQueue::new(db).active_browser_submit_for_session(id)? {
+/// Guard against mutating a browser session while it has an unexpired `pending`
+/// or `approved` (not yet executed) `browser_submit` approval in the database.
+pub(crate) fn check_session_mutable(
+    id: &str,
+    db: &hatch_store::Db,
+    now: &hatch_core::time::Timestamp,
+) -> Result<()> {
+    if let Some(blocking) = ApprovalQueue::new(db).active_browser_submit_for_session(id, now)? {
         return Err(Error::Denied(format!(
             "{BROWSER_APPROVAL_PENDING_TAG} 当前浏览器会话 {id} 存在待审批的提交操作（{}，状态：{}）。请等待审批完成，或使用 approval_status 查询状态。如需浏览其他页面，请省略 session 参数使用新的浏览器会话。",
             blocking.id,

@@ -51,7 +51,7 @@ impl ActionExecutor for BrowserOpenExecutor {
         let view = match &p.session {
             Some(s) => {
                 check_owner(s, ctx.db, ctx.origin)?;
-                check_session_mutable(s, ctx.db)?;
+                check_session_mutable(s, ctx.db, &ctx.now)?;
                 self.broker.navigate(ctx.db, s, &p.url, ctx.cancel)
             }
             None => self.broker.open(ctx.db, ctx.origin, &p.url, ctx.cancel),
@@ -88,6 +88,9 @@ impl ActionExecutor for BrowserClickExecutor {
             return Err(Error::Denied("支付只能由你本人完成，hatch 不会点击支付".into()));
         }
         check_owner(&p.session, ctx.db, ctx.origin)?;
+        if p.kind != ClickKind::Submit {
+            check_session_mutable(&p.session, ctx.db, &ctx.now)?;
+        }
         // Submissions are checked against exactly what was approved; links only against the page and element.
         let expect = if p.kind == ClickKind::Submit { p.expect.clone() } else { ClickExpect { form: vec![], ..p.expect.clone() } };
         let view = self.broker.click(ctx.db, &p.session, p.reference, Some(&expect), ctx.cancel).map_err(Error::from)?;

@@ -4,19 +4,24 @@
 //! Runs against `MockSite` and real Chromium through the full tool dispatcher
 //! (`gate → approval → executor`). Skipped when Chromium is unavailable.
 
+use chrono::Duration;
 use hatch_browser::testkit::MockSite;
-use hatch_browser::{find_chromium, Broker, BrowserConfig};
+use hatch_browser::{find_chromium, Broker, BrowserConfig, ClickExpect, ClickKind};
 use hatch_core::CancelToken;
 use hatch_llm::ToolCall;
-use hatch_policy::{ApprovalQueue, ApprovalStatus, Gatekeeper, PolicyConfig};
+use hatch_policy::{ActionClass, ApprovalQueue, ApprovalStatus, Gatekeeper, NewApproval, PolicyConfig};
 use hatch_store::Db;
+use hatch_tools::browser_exec::ClickPayload;
 use hatch_tools::builtin::browser::add_browser_tools;
 use hatch_tools::builtin::default_registry;
 use hatch_tools::{
-    dispatch_call, execute_approved, BrowserClickExecutor, BrowserOpenExecutor, ExecutorRegistry,
-    ToolContext,
+    dispatch_call, execute_approved, BrowserClickExecutor, BrowserOpenExecutor, ExecOutcome,
+    ExecutorRegistry, ToolContext,
 };
 use serde_json::json;
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpListener;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 struct Env {
@@ -315,14 +320,185 @@ fn external_page_change_is_still_caught_by_click_expect_recheck() {
     let now = hatch_core::time::now();
     let q = ApprovalQueue::new(&e.db);
     q.decide(&approval_id, true, "ok", &now).unwrap();
-    let err = execute_approved(&e.db, &e.exec, &approval_id, &now)
-        .expect_err("existing ClickExpect safety recheck must still reject drifted pages");
-    let msg = err.to_string();
-    assert!(
-        msg.contains("element_not_found")
-            || msg.contains("找不到该元素")
-            || msg.contains("发生了变化"),
-        "unexpected error: {msg}"
-    );
+    let outcome = execute_approved(&e.db, &e.exec, &approval_id, &now)
+        .expect("business execution failure returns Ok(ExecOutcome::Failed)");
+    match outcome {
+        ExecOutcome::Failed(msg) => {
+            assert!(
+                msg.contains("element_not_found")
+                    || msg.contains("找不到该元素")
+                    || msg.contains("发生了变化"),
+                "unexpected failure message: {msg}"
+            );
+        }
+        other => panic!("expected ExecOutcome::Failed, got: {other:?}"),
+    }
+    assert_eq!(q.get(&approval_id).unwrap().status, ApprovalStatus::Failed);
     assert!(e.site.submissions_to("/contact").is_empty());
+}
+
+/// Regression for P1 audit finding: a `browser_click` navigation approval that
+/// was queued *before* the form submit approval must NOT execute and navigate
+/// the session away while the form submit approval is still active.
+#[test]
+fn queued_navigate_click_is_blocked_while_submit_approval_is_pending() {
+    let Some(e) = env() else { return };
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let other_hits = Arc::new(AtomicUsize::new(0));
+    let submit_hits = Arc::new(AtomicUsize::new(0));
+    let oh = other_hits.clone();
+    let sh = submit_hits.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut reader = BufReader::new(&stream);
+            let mut req_line = String::new();
+            if reader.read_line(&mut req_line).is_err() {
+                continue;
+            }
+            let path = req_line.split_whitespace().nth(1).unwrap_or("/");
+            let body = match path {
+                "/other" => {
+                    oh.fetch_add(1, Ordering::SeqCst);
+                    "<!doctype html><html><body><h1>Other Page</h1></body></html>"
+                }
+                "/submit" => {
+                    sh.fetch_add(1, Ordering::SeqCst);
+                    "<!doctype html><html><body><h1>Submitted OK</h1></body></html>"
+                }
+                _ => {
+                    "<!doctype html><html><body><h1>Form</h1>\
+                     <a href='/other'>查看详情</a>\
+                     <form action='/submit' method='post'><button type='submit'>确认提交</button></form>\
+                     </body></html>"
+                }
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let mut s = stream;
+            let _ = s.write_all(resp.as_bytes());
+        }
+    });
+
+    let origin = "chat:queued-nav";
+    let base = format!("http://127.0.0.1:{port}");
+    let open = call(&e, origin, false, "browser_open", json!({"url": format!("{base}/form")}));
+    assert!(open.content.starts_with("已执行"), "{}", open.content);
+    let session = session_of(&open.content);
+    let link_ref = element(&open.content, "查看详情") as u32;
+    let submit_ref = element(&open.content, "确认提交");
+
+    // 1. Pre-queue a Navigate click approval on the same session.
+    let now = hatch_core::time::now();
+    let q = ApprovalQueue::new(&e.db);
+    let (link_el, link_page) = e.broker.describe(&e.db, &session, link_ref, None).unwrap();
+    let nav_payload = serde_json::to_value(ClickPayload {
+        session: session.clone(),
+        reference: link_ref,
+        kind: ClickKind::Navigate,
+        expect: ClickExpect {
+            page_url: link_page.url,
+            element: link_el,
+            form: vec![],
+        },
+        screenshot: None,
+    })
+    .unwrap();
+    let nav_id = q
+        .submit(
+            &NewApproval {
+                turn_id: String::new(),
+                idempotency_key: "prequeued-nav-click".into(),
+                kind: "browser_click".into(),
+                class: ActionClass::FetchWeb,
+                title: "浏览器打开链接：「查看详情」".into(),
+                preview: "nav".into(),
+                payload: nav_payload,
+                reasons: vec!["queued link".into()],
+                origin: origin.into(),
+                ttl: Duration::hours(2),
+            },
+            &now,
+        )
+        .unwrap()
+        .id()
+        .to_string();
+
+    // 2. Queue the form submit approval on the same session.
+    let submit = call(&e, origin, true, "browser_click", json!({"session": session, "ref": submit_ref}));
+    assert!(submit.content.starts_with("已提交审批"), "{}", submit.content);
+    let submit_id = submit.approval_id.unwrap();
+
+    // 3. Approve and attempt to execute the pre-queued Navigate click while Submit is Pending.
+    q.decide(&nav_id, true, "ok", &now).unwrap();
+    let nav_outcome = execute_approved(&e.db, &e.exec, &nav_id, &now)
+        .expect("blocked executor returns Ok(ExecOutcome::Failed)");
+    match nav_outcome {
+        ExecOutcome::Failed(msg) => {
+            assert!(
+                msg.contains("[browser_approval_pending]"),
+                "expected [browser_approval_pending], got: {msg}"
+            );
+        }
+        other => panic!("expected ExecOutcome::Failed for pre-queued navigate click, got: {other:?}"),
+    }
+    assert_eq!(q.get(&nav_id).unwrap().status, ApprovalStatus::Failed);
+    assert_eq!(other_hits.load(Ordering::SeqCst), 0, "must not navigate to /other");
+
+    // 4. Original submit approval still executes cleanly once.
+    q.decide(&submit_id, true, "ok", &now).unwrap();
+    let submit_outcome = execute_approved(&e.db, &e.exec, &submit_id, &now).unwrap();
+    assert!(matches!(submit_outcome, ExecOutcome::Executed(_)), "{submit_outcome:?}");
+    assert_eq!(q.get(&submit_id).unwrap().status, ApprovalStatus::Executed);
+    assert_eq!(submit_hits.load(Ordering::SeqCst), 1);
+}
+
+/// Regression for P2 audit finding: a naturally expired pending approval
+/// (past `expires_at` before `expire_due()` runs) must not keep the session locked.
+#[test]
+fn naturally_expired_pending_approval_unlocks_without_expire_due() {
+    let Some(e) = env() else { return };
+    let origin = "chat:natural-expiry";
+    let open = call(&e, origin, false, "browser_open", json!({"url": e.site.url("/contact")}));
+    let session = session_of(&open.content);
+
+    let past = hatch_core::time::now() - Duration::hours(3);
+    let q = ApprovalQueue::new(&e.db);
+    let expired_id = q
+        .submit(
+            &NewApproval {
+                turn_id: String::new(),
+                idempotency_key: "naturally-expired-submit".into(),
+                kind: "browser_click".into(),
+                class: ActionClass::BrowserSubmit,
+                title: "浏览器提交：「提交」".into(),
+                preview: "expired submit".into(),
+                payload: json!({"session": session, "ref": 1}),
+                reasons: vec!["submit".into()],
+                origin: origin.into(),
+                ttl: Duration::hours(1),
+            },
+            &past,
+        )
+        .unwrap()
+        .id()
+        .to_string();
+    // Status in DB is still Pending (expire_due has NOT run), yet expires_at < now.
+    assert_eq!(q.get(&expired_id).unwrap().status, ApprovalStatus::Pending);
+
+    let nav = call(
+        &e,
+        origin,
+        true,
+        "browser_open",
+        json!({"session": session, "url": e.site.url("/article")}),
+    );
+    assert!(
+        nav.content.starts_with("已执行"),
+        "naturally expired pending approval must not keep session locked, got: {}",
+        nav.content
+    );
 }

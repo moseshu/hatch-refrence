@@ -240,25 +240,37 @@ impl<'a> ApprovalQueue<'a> {
         rows.collect::<rusqlite::Result<Vec<_>>>().db()
     }
 
-    /// Return the earliest active (`pending` or `approved`, not yet executed)
-    /// browser submission approval targeting `session`, if any.
-    pub fn active_browser_submit_for_session(&self, session: &str) -> Result<Option<Approval>> {
-        self.db
-            .conn()
-            .query_row(
-                &format!(
-                    "SELECT {COLS} FROM approvals \
-                     WHERE kind = 'browser_click' \
-                       AND action_class = 'browser_submit' \
-                       AND status IN ('pending', 'approved') \
-                       AND json_extract(CASE WHEN json_valid(payload) THEN payload END, '$.session') = ?1 \
-                     ORDER BY created_at ASC, rowid ASC LIMIT 1"
-                ),
-                params![session],
-                row_to_approval,
-            )
-            .optional()
-            .db()
+    /// Return the earliest active browser submission approval targeting
+    /// `session`, if any.
+    ///
+    /// A `pending` approval is active only while `expires_at > now`, so a
+    /// naturally expired approval does not keep a session locked even before
+    /// `expire_due()` runs. An `approved` approval remains active until it
+    /// finishes execution or is invalidated.
+    pub fn active_browser_submit_for_session(
+        &self,
+        session: &str,
+        now: &Timestamp,
+    ) -> Result<Option<Approval>> {
+        let conn = self.db.conn();
+        let mut st = conn
+            .prepare(&format!(
+                "SELECT {COLS} FROM approvals \
+                 WHERE kind = 'browser_click' \
+                   AND action_class = 'browser_submit' \
+                   AND status IN ('pending', 'approved') \
+                   AND json_extract(CASE WHEN json_valid(payload) THEN payload END, '$.session') = ?1 \
+                 ORDER BY created_at ASC, rowid ASC"
+            ))
+            .db()?;
+        let rows = st.query_map(params![session], row_to_approval).db()?;
+        for row in rows {
+            let approval = row.db()?;
+            if approval.status == ApprovalStatus::Approved || approval.expires_at > *now {
+                return Ok(Some(approval));
+            }
+        }
+        Ok(None)
     }
 
     fn set_status(&self, id: &str, s: ApprovalStatus, note: &str, now: &Timestamp) -> Result<()> {
@@ -458,29 +470,36 @@ mod tests {
         let mut nav = browser_submit("nav-1", "bs_1");
         nav.class = ActionClass::FetchWeb;
         q.submit(&nav, &now).unwrap();
-        assert!(q.active_browser_submit_for_session("bs_1").unwrap().is_none());
+        assert!(q.active_browser_submit_for_session("bs_1", &now).unwrap().is_none());
 
         // Pending submit blocks only its own session.
         let a1 = q.submit(&browser_submit("sub-1", "bs_1"), &now).unwrap();
-        assert_eq!(q.active_browser_submit_for_session("bs_1").unwrap().unwrap().id, a1.id());
-        assert!(q.active_browser_submit_for_session("bs_2").unwrap().is_none());
+        assert_eq!(q.active_browser_submit_for_session("bs_1", &now).unwrap().unwrap().id, a1.id());
+        assert!(q.active_browser_submit_for_session("bs_2", &now).unwrap().is_none());
 
-        // Approved-but-not-yet-executed still blocks.
+        // Approved-but-not-yet-executed still blocks, even past expires_at.
         q.decide(a1.id(), true, "ok", &now).unwrap();
-        let active = q.active_browser_submit_for_session("bs_1").unwrap().unwrap();
+        let after_ttl = now + Duration::hours(3);
+        let active = q.active_browser_submit_for_session("bs_1", &after_ttl).unwrap().unwrap();
         assert_eq!(active.id, a1.id());
         assert_eq!(active.status, ApprovalStatus::Approved);
 
         // Executed unlocks.
         q.mark_executed(a1.id(), "done", &now).unwrap();
-        assert!(q.active_browser_submit_for_session("bs_1").unwrap().is_none());
+        assert!(q.active_browser_submit_for_session("bs_1", &now).unwrap().is_none());
 
         // Multiple pending submits: resolving one keeps locked until all resolve.
         let a2 = q.submit(&browser_submit("sub-2", "bs_1"), &now).unwrap();
         let a3 = q.submit(&browser_submit("sub-3", "bs_1"), &now).unwrap();
         q.decide(a2.id(), false, "no", &now).unwrap();
-        assert_eq!(q.active_browser_submit_for_session("bs_1").unwrap().unwrap().id, a3.id());
+        assert_eq!(q.active_browser_submit_for_session("bs_1", &now).unwrap().unwrap().id, a3.id());
         q.invalidate(a3.id(), "cancelled", &now).unwrap();
-        assert!(q.active_browser_submit_for_session("bs_1").unwrap().is_none());
+        assert!(q.active_browser_submit_for_session("bs_1", &now).unwrap().is_none());
+
+        // Naturally expired pending approval unlocks even before expire_due() runs.
+        let a4 = q.submit(&browser_submit("sub-4", "bs_exp"), &now).unwrap();
+        assert_eq!(q.active_browser_submit_for_session("bs_exp", &now).unwrap().unwrap().id, a4.id());
+        assert!(q.active_browser_submit_for_session("bs_exp", &after_ttl).unwrap().is_none());
+        assert_eq!(q.get(a4.id()).unwrap().status, ApprovalStatus::Pending);
     }
 }
