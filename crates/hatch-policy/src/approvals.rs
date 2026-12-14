@@ -240,6 +240,27 @@ impl<'a> ApprovalQueue<'a> {
         rows.collect::<rusqlite::Result<Vec<_>>>().db()
     }
 
+    /// Return the earliest active (`pending` or `approved`, not yet executed)
+    /// browser submission approval targeting `session`, if any.
+    pub fn active_browser_submit_for_session(&self, session: &str) -> Result<Option<Approval>> {
+        self.db
+            .conn()
+            .query_row(
+                &format!(
+                    "SELECT {COLS} FROM approvals \
+                     WHERE kind = 'browser_click' \
+                       AND action_class = 'browser_submit' \
+                       AND status IN ('pending', 'approved') \
+                       AND json_extract(CASE WHEN json_valid(payload) THEN payload END, '$.session') = ?1 \
+                     ORDER BY created_at ASC, rowid ASC LIMIT 1"
+                ),
+                params![session],
+                row_to_approval,
+            )
+            .optional()
+            .db()
+    }
+
     fn set_status(&self, id: &str, s: ApprovalStatus, note: &str, now: &Timestamp) -> Result<()> {
         self.db
             .conn()
@@ -413,5 +434,53 @@ mod tests {
         let d = q.submit(&new("inv-d"), &now).unwrap();
         q.decide(d.id(), false, "no", &now).unwrap();
         assert!(q.invalidate(d.id(), "too late", &now).is_err());
+    }
+
+    #[test]
+    fn active_browser_submit_tracks_pending_and_approved_window() {
+        let db = Db::open_in_memory().unwrap();
+        let q = ApprovalQueue::new(&db);
+        let now = hatch_core::time::now();
+        let browser_submit = |key: &str, session: &str| NewApproval {
+            turn_id: String::new(),
+            idempotency_key: key.into(),
+            kind: "browser_click".into(),
+            class: ActionClass::BrowserSubmit,
+            title: "浏览器提交：「提交」".into(),
+            preview: "submit".into(),
+            payload: json!({"session": session, "ref": 1}),
+            reasons: vec!["submit".into()],
+            origin: "chat:s1".into(),
+            ttl: Duration::hours(2),
+        };
+
+        // Non-submit approval on the same session does not block.
+        let mut nav = browser_submit("nav-1", "bs_1");
+        nav.class = ActionClass::FetchWeb;
+        q.submit(&nav, &now).unwrap();
+        assert!(q.active_browser_submit_for_session("bs_1").unwrap().is_none());
+
+        // Pending submit blocks only its own session.
+        let a1 = q.submit(&browser_submit("sub-1", "bs_1"), &now).unwrap();
+        assert_eq!(q.active_browser_submit_for_session("bs_1").unwrap().unwrap().id, a1.id());
+        assert!(q.active_browser_submit_for_session("bs_2").unwrap().is_none());
+
+        // Approved-but-not-yet-executed still blocks.
+        q.decide(a1.id(), true, "ok", &now).unwrap();
+        let active = q.active_browser_submit_for_session("bs_1").unwrap().unwrap();
+        assert_eq!(active.id, a1.id());
+        assert_eq!(active.status, ApprovalStatus::Approved);
+
+        // Executed unlocks.
+        q.mark_executed(a1.id(), "done", &now).unwrap();
+        assert!(q.active_browser_submit_for_session("bs_1").unwrap().is_none());
+
+        // Multiple pending submits: resolving one keeps locked until all resolve.
+        let a2 = q.submit(&browser_submit("sub-2", "bs_1"), &now).unwrap();
+        let a3 = q.submit(&browser_submit("sub-3", "bs_1"), &now).unwrap();
+        q.decide(a2.id(), false, "no", &now).unwrap();
+        assert_eq!(q.active_browser_submit_for_session("bs_1").unwrap().unwrap().id, a3.id());
+        q.invalidate(a3.id(), "cancelled", &now).unwrap();
+        assert!(q.active_browser_submit_for_session("bs_1").unwrap().is_none());
     }
 }

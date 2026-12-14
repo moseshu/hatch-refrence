@@ -4,7 +4,7 @@
 //! broker. A submission is re-verified against the approved page, element and
 //! form right before the click.
 
-use crate::builtin::browser::check_owner;
+use crate::builtin::browser::{check_owner, check_session_mutable};
 use crate::executors::{ActionExecutor, ExecContext};
 use hatch_browser::{Broker, ClickExpect, ClickKind};
 use hatch_core::{Error, Result};
@@ -51,6 +51,7 @@ impl ActionExecutor for BrowserOpenExecutor {
         let view = match &p.session {
             Some(s) => {
                 check_owner(s, ctx.db, ctx.origin)?;
+                check_session_mutable(s, ctx.db)?;
                 self.broker.navigate(ctx.db, s, &p.url, ctx.cancel)
             }
             None => self.broker.open(ctx.db, ctx.origin, &p.url, ctx.cancel),

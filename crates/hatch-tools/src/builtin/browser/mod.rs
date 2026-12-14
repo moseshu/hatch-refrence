@@ -17,7 +17,7 @@ pub mod look;
 use crate::tool::{arg_str, Registry, ToolContext};
 use hatch_browser::{Broker, BrowserError, PageView, SessionStore};
 use hatch_core::{Error, Result};
-use hatch_policy::{AttentionPolicy, Notifier, Priority};
+use hatch_policy::{ApprovalQueue, AttentionPolicy, Notifier, Priority};
 use serde_json::Value;
 use std::sync::Arc;
 
@@ -65,6 +65,10 @@ pub(crate) fn err(e: BrowserError) -> Error {
     Error::from(e)
 }
 
+/// Stable error tag returned when a browser session is protected by an active
+/// (`pending` or `approved`) browser submission approval.
+pub const BROWSER_APPROVAL_PENDING_TAG: &str = "[browser_approval_pending]";
+
 /// The `session` argument, checked to belong to this conversation.
 pub(crate) fn own_session<'v>(args: &'v Value, ctx: &ToolContext) -> Result<&'v str> {
     let id = arg_str(args, "session")?;
@@ -72,10 +76,31 @@ pub(crate) fn own_session<'v>(args: &'v Value, ctx: &ToolContext) -> Result<&'v 
     Ok(id)
 }
 
+/// The `session` argument, checked for ownership AND that no active browser
+/// submission approval is protecting this session's page state.
+pub(crate) fn own_mutable_session<'v>(args: &'v Value, ctx: &ToolContext) -> Result<&'v str> {
+    let id = own_session(args, ctx)?;
+    check_session_mutable(id, ctx.db)?;
+    Ok(id)
+}
+
 pub(crate) fn check_owner(id: &str, db: &hatch_store::Db, origin: &str) -> Result<()> {
     let rec = SessionStore::new(db).get(id).map_err(err)?;
     if rec.origin != origin {
         return Err(Error::Denied(format!("浏览器会话 {id} 属于另一个对话，不能在这里使用")));
+    }
+    Ok(())
+}
+
+/// Guard against mutating a browser session while it has a `pending` or
+/// `approved` (not yet executed) `browser_submit` approval in the database.
+pub(crate) fn check_session_mutable(id: &str, db: &hatch_store::Db) -> Result<()> {
+    if let Some(blocking) = ApprovalQueue::new(db).active_browser_submit_for_session(id)? {
+        return Err(Error::Denied(format!(
+            "{BROWSER_APPROVAL_PENDING_TAG} 当前浏览器会话 {id} 存在待审批的提交操作（{}，状态：{}）。请等待审批完成，或使用 approval_status 查询状态。如需浏览其他页面，请省略 session 参数使用新的浏览器会话。",
+            blocking.id,
+            blocking.status.as_str(),
+        )));
     }
     Ok(())
 }

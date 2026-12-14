@@ -3,7 +3,7 @@
 //! What a click *is* (navigation, page widget, submission, payment) is
 //! decided here by code from the element and the page — never by the model.
 
-use super::{err, notify_if_needed, own_session, ref_arg};
+use super::{err, notify_if_needed, own_mutable_session, ref_arg};
 use crate::browser_exec::ClickPayload;
 use crate::tool::{arg_str, PlannedAction, Tool, ToolContext, ToolOutput};
 use chrono::Duration;
@@ -38,7 +38,7 @@ fn kind_label(kind: ClickKind) -> &'static str {
 
 impl BrowserClick {
     fn inspect(&self, args: &Value, ctx: &ToolContext) -> Result<(String, u32, Element, Snapshot, ClickKind)> {
-        let id = own_session(args, ctx)?.to_string();
+        let id = own_mutable_session(args, ctx)?.to_string();
         let r = ref_arg(args)?;
         let (el, page) = self.broker.describe(ctx.db, &id, r, Some(&ctx.cancel)).map_err(err)?;
         let kind = classify_click(&el, &page);
@@ -168,7 +168,8 @@ impl Tool for BrowserType {
         ActionClass::BrowseLocal
     }
 
-    fn plan(&self, args: &Value, _ctx: &ToolContext) -> Result<PlannedAction> {
+    fn plan(&self, args: &Value, ctx: &ToolContext) -> Result<PlannedAction> {
+        let _ = own_mutable_session(args, ctx)?;
         let text = args.get("text").and_then(Value::as_str).unwrap_or("");
         let mut labels = Vec::new();
         if hatch_core::secrets::contains_secret(text) {
@@ -178,7 +179,7 @@ impl Tool for BrowserType {
     }
 
     fn call(&self, args: &Value, ctx: &ToolContext) -> Result<ToolOutput> {
-        let id = own_session(args, ctx)?;
+        let id = own_mutable_session(args, ctx)?;
         let text = args.get("text").and_then(Value::as_str).unwrap_or("");
         let el = self.broker.type_text(ctx.db, id, ref_arg(args)?, text, Some(&ctx.cancel)).map_err(err)?;
         Ok(ToolOutput::system(format!("Filled \"{}\"; current value: {} (not submitted yet)", el.display_name(), el.value)))
@@ -207,7 +208,7 @@ impl Tool for BrowserSelect {
     }
 
     fn call(&self, args: &Value, ctx: &ToolContext) -> Result<ToolOutput> {
-        let id = own_session(args, ctx)?;
+        let id = own_mutable_session(args, ctx)?;
         let chosen = self.broker.select(ctx.db, id, ref_arg(args)?, arg_str(args, "option")?, Some(&ctx.cancel)).map_err(err)?;
         Ok(ToolOutput::system(format!("Selected \"{chosen}\" (not submitted yet)")))
     }
