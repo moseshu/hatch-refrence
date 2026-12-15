@@ -75,7 +75,11 @@ impl ApprovalHandoff {
             if !self.remediating {
                 self.reads.clear();
             }
-            self.approvals.extend(report.approvals.iter().cloned());
+            for id in &report.approvals {
+                if !self.approvals.contains(id) {
+                    self.approvals.push(id.clone());
+                }
+            }
             task.0 = Some(self);
         }
     }
@@ -292,7 +296,10 @@ impl<'a> Agent<'a> {
             }
         }
         if !self.config.verification_remediation {
-            prior = None;
+            if let Some(saved) = &mut prior {
+                saved.remediating = false;
+                saved.keys.clear();
+            }
         }
         let RunOptions {
             mut on_delta,
@@ -812,12 +819,72 @@ impl<'a> Agent<'a> {
                     && self.config.depth == 0
                     && !completeness_checked
                     && (!executed_effects.is_empty()
+                        || !handoff.approvals.is_empty()
+                        || !report.approvals.is_empty()
                         || lookup_steps >= crate::completeness::MIN_LOOKUP_STEPS)
                     && remaining >= 3
                     && !wrapup
                 {
                     completeness_checked = true;
-                    let note = crate::completeness::completeness_note(input, &executed_effects);
+                    let mut self_check_effects = Vec::new();
+                    let mut seen_approvals = std::collections::HashSet::new();
+                    if !handoff.approvals.is_empty() || !report.approvals.is_empty() {
+                        let queue = ApprovalQueue::new(self.db);
+                        for id in handoff.approvals.iter().chain(report.approvals.iter()) {
+                            if !seen_approvals.insert(id.as_str()) {
+                                continue;
+                            }
+                            if let Ok(a) = queue.get(id) {
+                                let title_clean: String = hatch_core::secrets::redact(&a.title)
+                                    .split_whitespace()
+                                    .collect::<Vec<_>>()
+                                    .join(" ");
+                                let label = if title_clean.is_empty() {
+                                    a.kind.clone()
+                                } else {
+                                    let clipped = clip(&title_clean, 120);
+                                    let quoted = serde_json::to_string(&clipped)
+                                        .unwrap_or_else(|_| format!("\"{clipped}\""));
+                                    format!("{} 标题={quoted}", a.kind)
+                                };
+                                let summary = match a.status {
+                                    ApprovalStatus::Executed => format!(
+                                        "{label}（审批 {}：已批准并执行）",
+                                        a.id
+                                    ),
+                                    ApprovalStatus::Failed => format!(
+                                        "{label}（审批 {}：执行失败） (execution failed)",
+                                        a.id
+                                    ),
+                                    ApprovalStatus::Pending => format!(
+                                        "{label}（审批 {}：待审批，尚未执行）",
+                                        a.id
+                                    ),
+                                    ApprovalStatus::Approved => format!(
+                                        "{label}（审批 {}：已批准，等待执行）",
+                                        a.id
+                                    ),
+                                    ApprovalStatus::NeedsReview => format!(
+                                        "{label}（审批 {}：执行结果不明，需人工核对）",
+                                        a.id
+                                    ),
+                                    ApprovalStatus::Rejected
+                                    | ApprovalStatus::Expired
+                                    | ApprovalStatus::Invalidated => format!(
+                                        "{label}（审批 {}：未执行，状态 {}）",
+                                        a.id,
+                                        a.status.as_str()
+                                    ),
+                                };
+                                self_check_effects.push(summary);
+                            }
+                        }
+                    }
+                    self_check_effects.extend(executed_effects.iter().cloned());
+                    let note = crate::completeness::completeness_note(
+                        &handoff.goal,
+                        &self_check_effects,
+                    );
                     let _ = self
                         .db
                         .audit(&format!("chat:{session}"), "completeness_check", &note);
@@ -897,7 +964,7 @@ impl<'a> Agent<'a> {
                         }
                     }
                 }
-                if self.config.verification_remediation && decision.pending > 0 {
+                if decision.pending > 0 {
                     handoff.save(task, &report);
                 }
                 let text = decision.text.unwrap_or_else(|| candidate.clone());
@@ -1276,11 +1343,13 @@ impl<'a> Agent<'a> {
                     read_only,
                 ));
                 // Record dispatched side-effecting actions for the
-                // turn-end completeness check. Intercepted duplicates
-                // and blocked calls never ran, so they don't
-                // count as coverage.
+                // turn-end completeness check. Intercepted duplicates,
+                // blocked calls, and approval proposals never executed
+                // directly (approvals are summarized from trusted
+                // runtime records without raw call arguments).
                 if dup_of.is_none()
                     && !blocked
+                    && approvals.is_empty()
                     && executed_effects.len() < crate::completeness::MAX_RECORDED_EFFECTS
                     && self
                         .tools
@@ -1362,9 +1431,7 @@ impl<'a> Agent<'a> {
                             || self.config.yield_on_approval_kind == Some(approval.kind.as_str()))
                     {
                         report.stop = StopReason::AwaitingApproval;
-                        if self.config.verification_remediation {
-                            handoff.save(task, &report);
-                        }
+                        handoff.save(task, &report);
                         return Ok(report);
                     }
                 }

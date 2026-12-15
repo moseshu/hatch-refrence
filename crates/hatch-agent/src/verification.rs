@@ -385,7 +385,7 @@ pub(crate) fn check(
     superseded.extend(replaced);
     let mut blockers: Vec<crate::verification_remediation::Blocker> = Vec::new();
     use crate::verification_remediation::{Blocker, BlockerKind};
-    let mut pending = 0;
+    let mut pending_approvals: Vec<&Approval> = Vec::new();
     let mut semantic_evidence = Vec::new();
     let mut resumed_observations = Vec::new();
     for a in &approvals {
@@ -395,7 +395,7 @@ pub(crate) fn check(
             continue;
         }
         if matches!(a.status, ApprovalStatus::Pending | ApprovalStatus::Approved) {
-            pending += 1;
+            pending_approvals.push(a);
             continue;
         }
         if a.status == ApprovalStatus::NeedsReview {
@@ -570,6 +570,7 @@ pub(crate) fn check(
     }
     // Preserve execution order. Only observations after the last direct
     // write are eligible. A pending approval still prevents completion.
+    let pending = pending_approvals.len();
     let readbacks = eligible_readbacks(readbacks, input.reads_before_reminder);
     let recheck = (remediating || !direct_effects.is_empty())
         && !readbacks.is_empty()
@@ -754,11 +755,9 @@ pub(crate) fn check(
             pending,
         });
     }
-    if pending > 0 {
+    if !pending_approvals.is_empty() {
         return Ok(Decision {
-            text: Some(format!(
-                "已有 {pending} 项动作等待审批或执行，任务尚未完成；可在审批列表中查看。"
-            )),
+            text: Some(format_pending_approvals(&pending_approvals)),
             blocked: false,
             blockers,
             pending,
@@ -788,6 +787,65 @@ pub(crate) fn check(
         blockers,
         pending,
     })
+}
+
+const MAX_PENDING_APPROVAL_LINES: usize = 8;
+const MAX_PENDING_TITLE_CHARS: usize = 120;
+
+fn clip_inline(s: &str, max_chars: usize) -> String {
+    let normalized: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if normalized.chars().count() <= max_chars {
+        return normalized;
+    }
+    let mut out: String = normalized.chars().take(max_chars).collect();
+    out.push('…');
+    out
+}
+
+/// Build a concrete, runtime-trusted status message for unexecuted approvals
+/// without relying on the model's untrusted candidate text or leaking raw
+/// preview bodies (emails, web DOM text, form values, paths) into trusted
+/// session history.
+fn format_pending_approvals(pending: &[&Approval]) -> String {
+    let mut out = format!(
+        "已有 {} 项动作等待审批或执行，任务尚未完成：\n",
+        pending.len()
+    );
+    let mut has_pending = false;
+    for a in pending.iter().take(MAX_PENDING_APPROVAL_LINES) {
+        let status = match a.status {
+            ApprovalStatus::Pending => {
+                has_pending = true;
+                "待审批，尚未执行"
+            }
+            ApprovalStatus::Approved => "已批准，等待执行",
+            _ => a.status.as_str(),
+        };
+        let title_redacted = hatch_core::secrets::redact(&a.title);
+        let title = clip_inline(&title_redacted, MAX_PENDING_TITLE_CHARS);
+        let title_part = if title.is_empty() {
+            String::new()
+        } else {
+            let quoted = serde_json::to_string(&title).unwrap_or_else(|_| format!("\"{title}\""));
+            format!("；动作标题：{quoted}")
+        };
+        out.push_str(&format!(
+            "- 动作类型：{}{title_part}；审批编号：{}；状态：{status}\n",
+            a.kind, a.id
+        ));
+    }
+    if pending.len() > MAX_PENDING_APPROVAL_LINES {
+        out.push_str(&format!(
+            "- 另有 {} 项待审批或待执行动作，可在审批列表中查看。\n",
+            pending.len() - MAX_PENDING_APPROVAL_LINES
+        ));
+    }
+    if has_pending {
+        out.push_str("完整详情可在审批列表中查看；请批准或拒绝后再继续，批准前不会自动执行。");
+    } else {
+        out.push_str("已批准的动作尚未执行完成，完整详情与执行状态可在审批列表中查看。");
+    }
+    out
 }
 
 fn superseded_states<'a>(
@@ -1077,9 +1135,78 @@ fn semantic_grade(
 
 #[cfg(test)]
 mod tests {
-    use super::{eligible_prior_readbacks, eligible_readbacks, summarize_output};
+    use super::{
+        eligible_prior_readbacks, eligible_readbacks, format_pending_approvals, summarize_output,
+    };
     use crate::independent_grader::{GraderEvidence, PRE_WRITE_READ_PREFIX};
+    use hatch_policy::{ActionClass, Approval, ApprovalStatus};
     use std::time::{Duration, Instant};
+
+    fn sample_approval(
+        id: &str,
+        kind: &str,
+        title: &str,
+        preview: &str,
+        status: ApprovalStatus,
+    ) -> Approval {
+        let now = hatch_core::time::now();
+        Approval {
+            id: id.into(),
+            idempotency_key: format!("key-{id}"),
+            kind: kind.into(),
+            class: ActionClass::BrowserSubmit,
+            title: title.into(),
+            preview: preview.into(),
+            payload: serde_json::json!({}),
+            payload_hash: String::new(),
+            reasons: Vec::new(),
+            status,
+            origin: "chat:s".into(),
+            turn_id: "turn_1".into(),
+            created_at: now,
+            expires_at: now,
+            decided_at: None,
+            note: String::new(),
+        }
+    }
+
+    #[test]
+    fn pending_approval_report_includes_concrete_action_id_status_and_excludes_preview() {
+        let a1 = sample_approval(
+            "apr_submit_1",
+            "browser_click",
+            "浏览器提交：「正式提交报名」 token=sk-secret1234567890abcdef1234567890",
+            "PRIVATE_PREVIEW_BODY_AND_FORM_VALUE",
+            ApprovalStatus::Pending,
+        );
+        let msg = format_pending_approvals(&[&a1]);
+        assert!(msg.contains("已有 1 项动作等待审批或执行"), "{msg}");
+        assert!(msg.contains("浏览器提交：「正式提交报名」"), "{msg}");
+        assert!(msg.contains("browser_click"), "{msg}");
+        assert!(msg.contains("apr_submit_1"), "{msg}");
+        assert!(msg.contains("待审批，尚未执行"), "{msg}");
+        assert!(msg.contains("批准前不会自动执行"), "{msg}");
+        assert!(!msg.contains("sk-secret1234567890abcdef1234567890"), "{msg}");
+        assert!(!msg.contains("PRIVATE_PREVIEW_BODY_AND_FORM_VALUE"), "{msg}");
+
+        let a2 = sample_approval(
+            "apr_exec_2",
+            "write_file",
+            "",
+            "PRIVATE_FILE_CONTENT",
+            ApprovalStatus::Approved,
+        );
+        let approved_msg = format_pending_approvals(&[&a2]);
+        assert!(approved_msg.contains("write_file"), "{approved_msg}");
+        assert!(approved_msg.contains("apr_exec_2"), "{approved_msg}");
+        assert!(approved_msg.contains("已批准，等待执行"), "{approved_msg}");
+        assert!(
+            approved_msg.contains("已批准的动作尚未执行完成"),
+            "{approved_msg}"
+        );
+        assert!(!approved_msg.contains("动作标题："), "{approved_msg}");
+        assert!(!approved_msg.contains("PRIVATE_FILE_CONTENT"), "{approved_msg}");
+    }
 
     #[test]
     fn expired_or_already_graded_observations_cannot_trigger_a_grade() {
