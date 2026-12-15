@@ -502,3 +502,41 @@ fn naturally_expired_pending_approval_unlocks_without_expire_due() {
         nav.content
     );
 }
+
+#[test]
+fn executed_browser_submit_adds_result_page_recovery_hint_on_renavigation() {
+    let Some(e) = env() else { return };
+    let origin = "chat:post-submit-recovery";
+    let (session, approval_id, _, _) = queue_contact_submit(&e, origin);
+    let now = hatch_core::time::now();
+    let q = ApprovalQueue::new(&e.db);
+    q.decide(&approval_id, true, "ok", &now).unwrap();
+    let outcome = execute_approved(&e.db, &e.exec, &approval_id, &now).unwrap();
+    assert!(matches!(outcome, ExecOutcome::Executed(_)), "{outcome:?}");
+
+    // Navigating the same session away from the post-submit result page succeeds
+    // and includes a non-blocking recovery hint pointing back to approval_status / browser_back.
+    let nav = call(
+        &e,
+        origin,
+        true,
+        "browser_open",
+        json!({"session": session, "url": e.site.url("/contact")}),
+    );
+    assert!(nav.content.starts_with("已执行"), "{}", nav.content);
+    assert!(
+        nav.content.contains(&format!("approval_status(id=\"{approval_id}\")")),
+        "missing approval_status recovery hint: {}",
+        nav.content
+    );
+    assert!(nav.content.contains("browser_back"), "{}", nav.content);
+
+    // Calling approval_status recovers the full post-submit result page.
+    let status = call(&e, origin, true, "approval_status", json!({"id": approval_id}));
+    assert!(status.content.contains("已提交。提交后的页面："), "{}", status.content);
+
+    // A fresh session with no prior executed submit gets no recovery hint.
+    let fresh = call(&e, origin, false, "browser_open", json!({"url": e.site.url("/article")}));
+    assert!(fresh.content.starts_with("已执行"), "{}", fresh.content);
+    assert!(!fresh.content.contains("此前已执行浏览器提交审批"), "{}", fresh.content);
+}

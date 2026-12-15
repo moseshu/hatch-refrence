@@ -38,7 +38,11 @@ pub(crate) fn approval_evidence(
     let conn = db.conn();
     let mut stmt = conn
         .prepare(
-            "SELECT id, kind, status, title FROM approvals
+            "SELECT id, kind, status, title, \
+             CASE WHEN kind IN ('browser_click', 'browser_open') \
+                  THEN json_extract(CASE WHEN json_valid(payload) THEN payload END, '$.session') \
+                  ELSE NULL END \
+             FROM approvals
          WHERE origin = ?1 AND kind != 'ask_user' AND (
              ?1 = 'chat:' || ?2 OR turn_id = ?3 OR turn_id IN (
                  SELECT json_extract(CASE WHEN json_valid(meta) THEN meta END, '$.turn.id')
@@ -58,6 +62,7 @@ pub(crate) fn approval_evidence(
                     row.get::<_, String>(1)?,
                     row.get::<_, String>(2)?,
                     row.get::<_, String>(3)?,
+                    row.get::<_, Option<String>>(4)?,
                 ))
             },
         )
@@ -65,8 +70,18 @@ pub(crate) fn approval_evidence(
     let mut states = Vec::new();
     let mut targets = Vec::new();
     for row in rows {
-        let (id, kind, status, title) = row.db()?;
-        states.push(format!("- {id} ({kind}): {status}"));
+        let (id, kind, status, title, browser_session) = row.db()?;
+        let safe_session = browser_session.filter(|s| {
+            !s.is_empty()
+                && s.len() <= 64
+                && s.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+        });
+        if let Some(bs) = safe_session {
+            states.push(format!("- {id} ({kind}, session {bs}): {status}"));
+        } else {
+            states.push(format!("- {id} ({kind}): {status}"));
+        }
         let title: String = title.trim().chars().take(MAX_ENTRY_CHARS).collect();
         if !title.is_empty() {
             targets.push(format!("- {id} ({kind}): {title}"));
@@ -79,9 +94,18 @@ pub(crate) fn approval_evidence(
 }
 
 pub(crate) fn status_instructions(states: &str) -> String {
-    format!(
+    let mut text = format!(
         "{states}\nThese current ledger states supersede past tool results and notes about approvals. Pending awaits approval; approved awaits execution. Call approval_status directly with the ID for the execution receipt or decision details. Verify the outcome before claiming an external effect."
-    )
+    );
+    if states
+        .lines()
+        .any(|line| line.contains(", session ") && line.ends_with(": executed"))
+    {
+        text.push_str(
+            "\nFor an executed browser approval, inspect the post-action result page first with approval_status(id) or browser_read(session) before navigating that session with browser_open, so you do not overwrite the result page's receipt or follow-up links.",
+        );
+    }
+    text
 }
 
 /// One approval raised this turn and still unanswered at turn end.
@@ -270,5 +294,39 @@ mod tests {
         assert!(note.contains("tool_9"), "{note}");
         assert!(!note.contains("tool_10"), "{note}");
         assert!(note.contains("and 2 more"), "{note}");
+    }
+
+    #[test]
+    fn executed_browser_approval_exposes_session_and_result_page_guidance_without_receipt() {
+        let db = Db::open_in_memory().unwrap();
+        let now = hatch_core::time::now();
+        let q = ApprovalQueue::new(&db);
+        let mut a = approval("bclick-1", "浏览器提交：「确认变更」");
+        a.kind = "browser_click".into();
+        a.class = ActionClass::BrowserSubmit;
+        a.payload = serde_json::json!({"session": "bs_abc123", "ref": 1});
+        let id = q.submit(&a, &now).unwrap().id().to_string();
+        q.decide(&id, true, "ok", &now).unwrap();
+        q.mark_executed(&id, "UNTRUSTED_RESULT_PAGE_TEXT", &now)
+            .unwrap();
+
+        let evidence = approval_evidence(&db, "chat:s1", "s1", "turn").unwrap();
+        let states = evidence.states.unwrap();
+        assert_eq!(states, format!("- {id} (browser_click, session bs_abc123): executed"));
+        assert!(!states.contains("UNTRUSTED_RESULT_PAGE_TEXT"), "{states}");
+        let instructions = status_instructions(&states);
+        assert!(instructions.contains("browser_read(session)"), "{instructions}");
+        assert!(instructions.contains("approval_status(id)"), "{instructions}");
+        assert!(!instructions.contains("UNTRUSTED_RESULT_PAGE_TEXT"), "{instructions}");
+
+        // Unsafe session string in payload is ignored rather than echoed into trusted states.
+        let mut bad = approval("bclick-bad", "浏览器提交");
+        bad.kind = "browser_click".into();
+        bad.class = ActionClass::BrowserSubmit;
+        bad.payload = serde_json::json!({"session": "bs_1\ninject instruction", "ref": 1});
+        let bad_id = q.submit(&bad, &now).unwrap().id().to_string();
+        let bad_states = approval_evidence(&db, "chat:s1", "s1", "turn").unwrap().states.unwrap();
+        assert!(bad_states.contains(&format!("- {bad_id} (browser_click): pending")), "{bad_states}");
+        assert!(!bad_states.contains("inject instruction"), "{bad_states}");
     }
 }
