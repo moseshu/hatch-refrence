@@ -360,6 +360,7 @@ fn run() -> Result<i32> {
         StopReason::Truncated(m) => ("failed", format!("模型输出被截断：{m}")),
         StopReason::ModelError(m) => ("failed", m.clone()),
         StopReason::VerificationBlocked(m) => ("failed", format!("验证未通过：{m}")),
+        StopReason::VerifiedFailure(m) => ("failed", format!("已核实任务未达成：{m}")),
         StopReason::PlanDeviation(m) => ("failed", format!("偏离计划：{m}")),
     };
     let approvals: Vec<ApprovalWire> = rep

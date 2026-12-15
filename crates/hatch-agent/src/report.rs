@@ -9,6 +9,11 @@ pub enum StopReason {
     Answered,
     /// Candidate completion rejected by independent evidence or pending effects.
     VerificationBlocked(String),
+    /// The task failed, and independent verification confirmed the
+    /// delivered answer (`TurnReport::answer`) as an accurate,
+    /// evidence-backed report of that failure. Never a success. Holds the
+    /// grader's failure summary.
+    VerifiedFailure(String),
     StepLimit,
     AwaitingApproval,
     CallReserve,
@@ -110,6 +115,7 @@ impl TurnReport {
         let why = match &self.stop {
             StopReason::Answered => return "已回答。".into(),
             StopReason::VerificationBlocked(m) => return format!("（{m}）"),
+            StopReason::VerifiedFailure(m) => format!("独立核验确认任务未达成（{m}）"),
             StopReason::StepLimit => format!("达到单轮步数上限（{} 步），任务没有完成", self.steps),
             StopReason::AwaitingApproval => "已提交审批，等待结果后继续".into(),
             StopReason::CallReserve => "剩余调用已留给核验和汇报".into(),

@@ -39,7 +39,9 @@ pub(crate) fn turn_conclusion(
     blocked_msg: &str,
     missing_msg: &str,
 ) -> Result<String> {
-    if let StopReason::VerificationBlocked(reason) = &report.stop {
+    if let StopReason::VerificationBlocked(reason) | StopReason::VerifiedFailure(reason) =
+        &report.stop
+    {
         return Err(Error::Invalid(format!("{blocked_msg}：{reason}")));
     }
     captured

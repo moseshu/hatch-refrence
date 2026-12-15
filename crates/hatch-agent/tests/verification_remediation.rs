@@ -226,11 +226,13 @@ fn remediation_feeds_missing_evidence_and_rechecks() {
 #[test]
 fn unrelated_readback_or_invalid_grade_never_unlocks_a_direct_effect() {
     let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    for verdict in [
-        grade("fail", "read-1"),
-        grade("ambiguous", "read-1"),
-        grade("pass", "invented"),
-        ChatResponse::text("invalid"),
+    // An effect the grader fails, with the answer accepted on a post-action
+    // read, is a verified failure: delivered as a report, never a success.
+    for (verdict, verified_failure) in [
+        (grade("fail", "read-1"), true),
+        (grade("ambiguous", "read-1"), false),
+        (grade("pass", "invented"), false),
+        (ChatResponse::text("invalid"), false),
     ] {
         let h = harness();
         let model = Arc::new(ScriptedModel::ok("m", vec![
@@ -238,7 +240,11 @@ fn unrelated_readback_or_invalid_grade_never_unlocks_a_direct_effect() {
             ChatResponse::text("已确认。"), verdict,
         ]));
         let r = run(&h, model.clone(), config(true));
-        assert!(matches!(r.stop, StopReason::VerificationBlocked(_)));
+        if verified_failure {
+            assert!(matches!(r.stop, StopReason::VerifiedFailure(_)), "{:?}", r.stop);
+        } else {
+            assert!(matches!(r.stop, StopReason::VerificationBlocked(_)), "{:?}", r.stop);
+        }
         assert!(!r.verification.last().unwrap().accepted());
         assert_eq!(model.requests().len(), 5);
         assert_eq!(remediation_notes(&model), 1);
@@ -1221,6 +1227,163 @@ fn prior_readbacks_never_push_grader_payload_over_128kb_budget() {
         if post_flag == "tight" {
             // When remaining budget is below the floor, optional pre-read is dropped cleanly.
             assert!(!data["evidence"].as_array().unwrap().iter().any(|e| e["id"] == "pre-read-1"));
+        }
+    }
+}
+
+/// A verified failure is a persisted terminal state for a direct write: the
+/// effect is not recorded as a success (never Pass), yet a later, unrelated
+/// turn in the same conversation is not blocked by it, unlike an effect that
+/// was never verified.
+#[test]
+fn verified_failure_of_direct_effect_does_not_block_later_unrelated_turns() {
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    std::env::set_var("HATCH_VERIFICATION_MODE", "enforce");
+    std::env::remove_var("HATCH_SEMANTIC_VERIFICATION");
+    let h = harness();
+    let report = "周会没有建成：回读结果里没有这场会议。";
+    let model = Arc::new(ScriptedModel::ok("m", vec![
+        direct("1"),
+        readback("2"),
+        ChatResponse::text(report),
+        // Effect fails on exec-1 + read-1; the answer passes on read-1.
+        grade("fail", "read-1"),
+        ChatResponse::text("4"),
+    ]));
+    let router = Router::single(model.clone());
+    let agent = hatch_agent::Agent {
+        db: &h.db,
+        router: &router,
+        tools: &h.tools,
+        executors: &h.exec,
+        gate: &h.gate,
+        config: config(false),
+    };
+    let now = hatch_core::time::now();
+    let sid = hatch_agent::SessionStore::new(&h.db).create("t", &now).unwrap();
+
+    let t1 = agent.run_turn(&sid, "帮我建个周会并确认", &now).unwrap();
+    assert!(matches!(t1.stop, StopReason::VerifiedFailure(_)), "{:?} {:?}", t1.stop, t1.answer);
+    assert_eq!(t1.answer.as_deref(), Some(report));
+    let settled = hatch_plan::verification::VerificationStore::new(&h.db)
+        .reports(&format!("chat:{sid}"))
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.step_id.starts_with("direct:"))
+        .last()
+        .expect("direct effect conclusion persisted");
+    assert_eq!(
+        settled.verdict,
+        hatch_tools::verification::Verdict::Fail,
+        "a verified failure must never be persisted as a pass"
+    );
+    assert!(settled.checks.iter().any(|c| c.rule == "verified-failure-v1"));
+
+    let t2 = agent.run_turn(&sid, "2+2?", &now).unwrap();
+    assert_eq!(t2.stop, StopReason::Answered, "{:?}", t2.answer);
+    assert_eq!(t2.answer.as_deref(), Some("4"));
+}
+
+/// Mixed outcome inside one verified failure: the grader passes effect-1 and
+/// fails effect-2. The task is a `VerifiedFailure`, but each action keeps its
+/// own persisted verdict (by execution order), never a blanket Fail.
+#[test]
+fn verified_failure_persists_each_action_verdict_separately() {
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    std::env::set_var("HATCH_VERIFICATION_MODE", "enforce");
+    std::env::remove_var("HATCH_SEMANTIC_VERIFICATION");
+    let h = harness();
+    let model = Arc::new(ScriptedModel::ok("m", vec![
+        direct("1"),
+        ChatResponse::calls(vec![call("2", "direct_event", json!({"title": "月会"}))]),
+        readback("3"),
+        ChatResponse::text("周会已建，月会未建成。"),
+        sequence_grade(&["pass", "fail"], "pass", "read-1"),
+        ChatResponse::text("4"),
+    ]));
+    let router = Router::single(model);
+    let agent = hatch_agent::Agent {
+        db: &h.db,
+        router: &router,
+        tools: &h.tools,
+        executors: &h.exec,
+        gate: &h.gate,
+        config: config(false),
+    };
+    let now = hatch_core::time::now();
+    let sid = hatch_agent::SessionStore::new(&h.db).create("t", &now).unwrap();
+
+    let t1 = agent.run_turn(&sid, "建立周会和月会", &now).unwrap();
+    assert!(matches!(t1.stop, StopReason::VerifiedFailure(_)), "{:?} {:?}", t1.stop, t1.answer);
+
+    let owner = format!("chat:{sid}");
+    let store = hatch_plan::verification::VerificationStore::new(&h.db);
+    let conclusions: Vec<(hatch_tools::verification::Verdict, Vec<String>)> = store
+        .records(&owner)
+        .unwrap()
+        .into_iter()
+        .filter(|(key, _, _)| key.starts_with("direct:"))
+        .map(|(key, _, _)| {
+            let r = store.latest(&owner, 0, &key).unwrap().expect("conclusion persisted");
+            (r.verdict, r.checks.into_iter().map(|c| c.rule).collect())
+        })
+        .collect();
+    assert_eq!(conclusions.len(), 2, "{conclusions:?}");
+    // effect-1 (周会, exec-1) passed; effect-2 (月会, exec-2) failed.
+    assert_eq!(conclusions[0].0, hatch_tools::verification::Verdict::Pass, "{conclusions:?}");
+    assert!(conclusions[0].1.iter().any(|r| r == "remediation-semantic-v1"), "{conclusions:?}");
+    assert_eq!(conclusions[1].0, hatch_tools::verification::Verdict::Fail, "{conclusions:?}");
+    assert!(conclusions[1].1.iter().any(|r| r == "verified-failure-v1"), "{conclusions:?}");
+
+    // Both actions are settled, so a later unrelated turn is not blocked.
+    let t2 = agent.run_turn(&sid, "2+2?", &now).unwrap();
+    assert_eq!(t2.stop, StopReason::Answered, "{:?}", t2.answer);
+    assert_eq!(t2.answer.as_deref(), Some("4"));
+}
+
+/// Budget boundary: the answer step is the output-budget wrap-up (tools off,
+/// last reserved allowance) and the independent grade then decides. The
+/// verification outcome must win over the budget stop, so a verified failure
+/// or a block never reads as `Budget` (whose text callers may treat as a
+/// conclusion).
+#[test]
+fn verification_outcome_outranks_budget_wrapup_stop() {
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    std::env::set_var("HATCH_VERIFICATION_MODE", "enforce");
+    std::env::remove_var("HATCH_SEMANTIC_VERIFICATION");
+    let report = "周会没有建成：回读结果里没有这场会议。";
+    for (grade_response, verified_failure) in [
+        (grade("fail", "read-1"), true),
+        (grade("ambiguous", "read-1"), false),
+    ] {
+        let h = harness();
+        // Output limit 1200 reserves 400 for the wrap-up. 10 + 790 leaves
+        // exactly the reserve, so the answer step is the budget wrap-up.
+        let mut write = direct("1");
+        write.usage.completion_tokens = 10;
+        let mut read = readback("2");
+        read.usage.completion_tokens = 790;
+        let mut answer = ChatResponse::text(report);
+        answer.usage.completion_tokens = 50;
+        let model = Arc::new(ScriptedModel::ok("m", vec![write, read, answer, grade_response]));
+        let (r, _) = h.run(
+            Router::single(model.clone())
+                .with_default_max_tokens(800)
+                .with_max_output_tokens(1200),
+            config(false),
+            "帮我建个周会并确认",
+        );
+        let requests = model.requests();
+        assert_eq!(requests.len(), 4, "write, read, wrap-up answer, grade");
+        assert!(requests[2].tools.is_empty(), "answer step must be the budget wrap-up");
+        assert!(requests[3].json_mode, "independent grade runs after the wrap-up");
+        assert!(!matches!(r.stop, StopReason::Budget(_)), "{:?}", r.stop);
+        if verified_failure {
+            assert!(matches!(r.stop, StopReason::VerifiedFailure(_)), "{:?}", r.stop);
+            assert_eq!(r.answer.as_deref(), Some(report));
+        } else {
+            assert!(matches!(r.stop, StopReason::VerificationBlocked(_)), "{:?}", r.stop);
+            assert_ne!(r.answer.as_deref(), Some(report));
         }
     }
 }

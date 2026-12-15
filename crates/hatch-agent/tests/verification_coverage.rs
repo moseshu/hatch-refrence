@@ -951,6 +951,19 @@ fn scripted_with_classifier<F>(
 where
     F: Fn(&str, &[Value]) -> String + Send + Sync + 'static,
 {
+    scripted_results_with_classifier(responses.into_iter().map(Ok).collect(), classify)
+}
+
+/// Like [`scripted_with_classifier`], but main-loop entries may be injected
+/// provider failures. The classifier is answered out of band and never
+/// consumes a scripted entry.
+fn scripted_results_with_classifier<F>(
+    responses: Vec<Result<ChatResponse, LlmError>>,
+    classify: F,
+) -> (Arc<FnModel>, Arc<Mutex<Vec<ChatRequest>>>)
+where
+    F: Fn(&str, &[Value]) -> String + Send + Sync + 'static,
+{
     let queue = Mutex::new(std::collections::VecDeque::from(responses));
     let seen = Arc::new(Mutex::new(Vec::new()));
     let seen_clone = Arc::clone(&seen);
@@ -970,7 +983,7 @@ where
             .lock()
             .unwrap()
             .pop_front()
-            .ok_or_else(|| LlmError::permanent("scripted model exhausted"))
+            .unwrap_or_else(|| Err(LlmError::permanent("scripted model exhausted")))
     }));
     (model, seen)
 }
@@ -1859,5 +1872,413 @@ fn verification_mode_observe_never_blocks_and_preserves_persisted_handoff() {
         "preserved task must still block once enforce mode is active: {:?} {:?}",
         enforced.stop,
         enforced.answer
+    );
+}
+
+/// Injected provider failure (fault seen live as HTTP 429 followed by a
+/// timeout): the model failed in the turn that queued the approval.
+fn provider_failure() -> LlmError {
+    LlmError::permanent("fixture provider failure after approval submit")
+}
+
+/// Counterexample (Approval Handoff on Model Error, explicit task): the turn
+/// that queues a `BrowserSubmit` approval ends with `ModelError` instead of an
+/// answer. The approval is later executed; the continuation must still own the
+/// original goal and the executed effect, so an unverified completion claim is
+/// blocked (remediation off) or remediated and independently graded against
+/// the original goal (remediation on).
+#[test]
+fn model_error_after_approval_submit_keeps_task_evidence_for_continuation() {
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    std::env::set_var("HATCH_VERIFICATION_MODE", "enforce");
+    std::env::remove_var("HATCH_SEMANTIC_VERIFICATION");
+
+    let goal = "提交表单将 main.ini 从 draft 改为 live，保留 backup.ini 为 safe，并核对实际值";
+
+    // Case A: remediation OFF -> the continuation's zero-readback claim blocks.
+    {
+        let h = coverage_harness();
+        let model = Arc::new(ScriptedModel::new(
+            "m",
+            vec![
+                Ok(ChatResponse::calls(vec![call("1", "stub_browser_submit", json!({"target": "main.ini"}))])),
+                Err(provider_failure()),
+                Ok(ChatResponse::text(r#"{"target":"live","protected":"safe","matches":true}"#)),
+            ],
+        ));
+        let router = Router::single(model.clone());
+        let agent = Agent {
+            db: &h.db,
+            router: &router,
+            tools: &h.tools,
+            executors: &h.exec,
+            gate: &h.gate,
+            config: cfg(false),
+        };
+        let now = hatch_core::time::now();
+        let sid = SessionStore::new(&h.db).create("t", &now).unwrap();
+        let mut task = TaskEvidence::default();
+        let t1 = agent.run_task_turn(&sid, goal, &now, Default::default(), &mut task).unwrap();
+        assert!(matches!(t1.stop, StopReason::ModelError(_)), "{:?}", t1.stop);
+        assert_eq!(t1.approvals.len(), 1);
+        let apr_id = t1.approvals[0].clone();
+        ApprovalQueue::new(&h.db).decide(&apr_id, true, "ok", &now).unwrap();
+        assert!(matches!(
+            execute_approved(&h.db, &h.exec, &apr_id, &now).unwrap(),
+            ExecOutcome::Executed(_)
+        ));
+
+        let t2 = agent
+            .run_task_turn(&sid, "审批结果：已批准并执行。请继续。", &now, Default::default(), &mut task)
+            .unwrap();
+        assert!(
+            matches!(t2.stop, StopReason::VerificationBlocked(_)),
+            "executed approval from a model-error turn must still be verified: {:?} {:?}",
+            t2.stop,
+            t2.answer
+        );
+    }
+
+    // Case B: remediation ON -> one remediation, fresh readbacks, and the
+    // independent grader judges the ORIGINAL goal with the executed effect.
+    {
+        let h = coverage_harness();
+        let model = Arc::new(ScriptedModel::new(
+            "m",
+            vec![
+                Ok(ChatResponse::calls(vec![call("1", "stub_browser_submit", json!({"target": "main.ini"}))])),
+                Err(provider_failure()),
+                Ok(ChatResponse::text(r#"{"target":"live","protected":"safe","matches":true}"#)),
+                Ok(ChatResponse::calls(vec![call("2", "stub_browser_open", json!({"url": "/target"}))])),
+                Ok(ChatResponse::calls(vec![call("3", "stub_browser_open", json!({"url": "/protected"}))])),
+                Ok(ChatResponse::text(r#"{"target":"live","protected":"safe","matches":true}"#)),
+                Ok(pass_grade(&["read-1", "read-2"])),
+            ],
+        ));
+        let router = Router::single(model.clone());
+        let agent = Agent {
+            db: &h.db,
+            router: &router,
+            tools: &h.tools,
+            executors: &h.exec,
+            gate: &h.gate,
+            config: cfg(true),
+        };
+        let now = hatch_core::time::now();
+        let sid = SessionStore::new(&h.db).create("t", &now).unwrap();
+        let mut task = TaskEvidence::default();
+        let t1 = agent.run_task_turn(&sid, goal, &now, Default::default(), &mut task).unwrap();
+        assert!(matches!(t1.stop, StopReason::ModelError(_)), "{:?}", t1.stop);
+        let apr_id = t1.approvals[0].clone();
+        ApprovalQueue::new(&h.db).decide(&apr_id, true, "ok", &now).unwrap();
+        assert!(matches!(
+            execute_approved(&h.db, &h.exec, &apr_id, &now).unwrap(),
+            ExecOutcome::Executed(_)
+        ));
+
+        let t2 = agent
+            .run_task_turn(&sid, "审批结果：已批准并执行。请继续。", &now, Default::default(), &mut task)
+            .unwrap();
+        assert_eq!(t2.stop, StopReason::Answered, "{:?}", t2.answer);
+        assert_eq!(remediation_notes(&model), 1);
+        let review = model.requests().into_iter().find(|r| r.json_mode).unwrap();
+        let payload: Value = serde_json::from_str(&review.messages[1].text_content()).unwrap();
+        assert_eq!(payload["goal"], goal);
+        assert_eq!(payload["evidence"][0]["id"], "exec-1");
+        assert_eq!(payload["evidence"][0]["value"]["tool"], "browser_click");
+        assert_eq!(payload["evidence"][1]["id"], "read-1");
+        assert_eq!(payload["evidence"][1]["after_effect_count"], 1);
+        assert_eq!(payload["evidence"][2]["id"], "read-2");
+        assert_eq!(payload["evidence"][2]["after_effect_count"], 1);
+    }
+}
+
+/// Counterexample (Approval Handoff on Model Error, ordinary `run_turn`): the
+/// session-level handoff must be persisted even when the submitting turn ends
+/// with `ModelError`, so the resumed turn after execution is matched to the
+/// task and its unverified completion claim is blocked.
+#[test]
+fn model_error_after_approval_submit_persists_handoff_for_plain_run_turn() {
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    std::env::set_var("HATCH_VERIFICATION_MODE", "enforce");
+    std::env::remove_var("HATCH_SEMANTIC_VERIFICATION");
+
+    let goal = "提交表单将 main.ini 从 draft 改为 live，保留 backup.ini 为 safe，并核对实际值";
+    let h = coverage_harness();
+    let (model, seen) = scripted_results_with_classifier(
+        vec![
+            Ok(ChatResponse::calls(vec![call("1", "stub_browser_submit", json!({"target": "main.ini"}))])),
+            Err(provider_failure()),
+            Ok(ChatResponse::text("已核对两项详情，全部完成。")),
+        ],
+        |_user_msg, candidates| {
+            json!({
+                "decision": "resume",
+                "task_id": candidates[0]["task_id"],
+                "reason": "continuing the executed main.ini approval task"
+            })
+            .to_string()
+        },
+    );
+    let router = Router::single(model);
+    let agent = Agent {
+        db: &h.db,
+        router: &router,
+        tools: &h.tools,
+        executors: &h.exec,
+        gate: &h.gate,
+        config: cfg(false),
+    };
+    let now = hatch_core::time::now();
+    let sid = SessionStore::new(&h.db).create("t", &now).unwrap();
+
+    let t1 = agent.run_turn(&sid, goal, &now).unwrap();
+    assert!(matches!(t1.stop, StopReason::ModelError(_)), "{:?}", t1.stop);
+    assert_eq!(t1.approvals.len(), 1);
+    let apr_id = t1.approvals[0].clone();
+    assert!(
+        h.db.meta(&format!("approval-handoffs:{sid}")).unwrap().is_some(),
+        "a model-error turn with an open browser submit must persist its handoff"
+    );
+
+    ApprovalQueue::new(&h.db).decide(&apr_id, true, "ok", &now).unwrap();
+    assert!(matches!(
+        execute_approved(&h.db, &h.exec, &apr_id, &now).unwrap(),
+        ExecOutcome::Executed(_)
+    ));
+
+    let resumed = agent
+        .run_turn(&sid, "刚才的表单已批准执行，请继续核对两项详情。", &now)
+        .unwrap();
+    assert!(
+        seen.lock().unwrap().iter().any(|r| is_resume_classifier_request(r)),
+        "the persisted task must be offered to the resume classifier"
+    );
+    assert!(
+        matches!(resumed.stop, StopReason::VerificationBlocked(_)),
+        "resumed turn must not release an unverified claim: {:?} {:?}",
+        resumed.stop,
+        resumed.answer
+    );
+}
+
+/// Grader response with explicit per-item verdicts and cited evidence.
+fn item_grade(effect: (&str, &[&str]), answer: (&str, &[&str])) -> ChatResponse {
+    ChatResponse::text(
+        json!({"items": [
+            {"id": "effect-1", "verdict": effect.0, "evidence": effect.1, "reason": "effect judged"},
+            {"id": "final-answer", "verdict": answer.0, "evidence": answer.1, "reason": "answer judged"}
+        ]})
+        .to_string(),
+    )
+}
+
+/// The model's truthful report: the target changed, but so did the
+/// protected item, so the task's constraint was violated.
+const FAILURE_REPORT: &str = r#"{"target":"live","protected":"live","matches":false}"#;
+
+/// Explicit-task run: submit, approve and execute, then a continuation that
+/// reads both detail pages and answers `answer`, graded by `grade`.
+fn graded_continuation(
+    remediation: bool,
+    answer: &str,
+    grade: ChatResponse,
+) -> (hatch_agent::TurnReport, Arc<ScriptedModel>) {
+    let goal = "提交表单将 main.ini 从 draft 改为 live，保留 backup.ini 为 safe，并核对实际值";
+    let h = coverage_harness();
+    let model = Arc::new(ScriptedModel::ok(
+        "m",
+        vec![
+            ChatResponse::calls(vec![call("1", "stub_browser_submit", json!({"target": "main.ini"}))]),
+            ChatResponse::text("已提交审批。"),
+            ChatResponse::calls(vec![call("2", "stub_browser_open", json!({"url": "/target"}))]),
+            ChatResponse::calls(vec![call("3", "stub_browser_open", json!({"url": "/protected"}))]),
+            ChatResponse::text(answer),
+            grade,
+        ],
+    ));
+    let router = Router::single(model.clone());
+    let agent = Agent {
+        db: &h.db,
+        router: &router,
+        tools: &h.tools,
+        executors: &h.exec,
+        gate: &h.gate,
+        config: cfg(remediation),
+    };
+    let now = hatch_core::time::now();
+    let sid = SessionStore::new(&h.db).create("t", &now).unwrap();
+    let mut task = TaskEvidence::default();
+    let t1 = agent.run_task_turn(&sid, goal, &now, Default::default(), &mut task).unwrap();
+    let apr_id = t1.approvals[0].clone();
+    ApprovalQueue::new(&h.db).decide(&apr_id, true, "ok", &now).unwrap();
+    assert!(matches!(
+        execute_approved(&h.db, &h.exec, &apr_id, &now).unwrap(),
+        ExecOutcome::Executed(_)
+    ));
+    let t2 = agent
+        .run_task_turn(&sid, "审批结果：已批准并执行。请继续。", &now, Default::default(), &mut task)
+        .unwrap();
+    (t2, model)
+}
+
+/// Verified failure: the grader fails the effect (citing post-action reads)
+/// and passes the candidate as an accurate failure report (citing a
+/// post-action read). The task is not a success, yet the user receives the
+/// model's report verbatim, and no remediation round is spent on it.
+#[test]
+fn verified_failure_delivers_the_truthful_report_without_counting_success() {
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    std::env::set_var("HATCH_VERIFICATION_MODE", "enforce");
+    std::env::remove_var("HATCH_SEMANTIC_VERIFICATION");
+
+    let (t2, model) = graded_continuation(
+        true,
+        FAILURE_REPORT,
+        item_grade(("fail", &["exec-1", "read-2"]), ("pass", &["read-1", "read-2"])),
+    );
+    assert!(
+        matches!(t2.stop, StopReason::VerifiedFailure(_)),
+        "verified failure must have its own stop reason: {:?} {:?}",
+        t2.stop,
+        t2.answer
+    );
+    assert_ne!(t2.stop, StopReason::Answered);
+    assert_eq!(t2.answer.as_deref(), Some(FAILURE_REPORT));
+    assert_eq!(remediation_notes(&model), 0, "a verified failure needs no remediation");
+    assert_eq!(model.requests().iter().filter(|r| r.json_mode).count(), 1);
+}
+
+/// Fail-closed counterexamples: the effect failed, but the candidate is not a
+/// verified report of that failure. Each must stay an ordinary block whose
+/// delivered text is the runtime's verification message, not the candidate.
+#[test]
+fn unverified_failure_reports_stay_blocked() {
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    std::env::set_var("HATCH_VERIFICATION_MODE", "enforce");
+    std::env::remove_var("HATCH_SEMANTIC_VERIFICATION");
+
+    let success_claim = r#"{"target":"live","protected":"safe","matches":true}"#;
+    let cases: Vec<(&str, &str, ChatResponse)> = vec![
+        (
+            "answer claims success, grader fails it",
+            success_claim,
+            item_grade(("fail", &["exec-1", "read-2"]), ("fail", &["read-2"])),
+        ),
+        (
+            "answer judged ambiguous",
+            FAILURE_REPORT,
+            item_grade(("fail", &["exec-1", "read-2"]), ("ambiguous", &["read-2"])),
+        ),
+        (
+            "effect failure ambiguous",
+            FAILURE_REPORT,
+            item_grade(("ambiguous", &["read-2"]), ("pass", &["read-1", "read-2"])),
+        ),
+        (
+            "answer backed only by the execution record",
+            FAILURE_REPORT,
+            item_grade(("fail", &["exec-1", "read-2"]), ("pass", &["exec-1"])),
+        ),
+        (
+            "effect failure without cited evidence",
+            FAILURE_REPORT,
+            item_grade(("fail", &[]), ("pass", &["exec-1", "read-1", "read-2"])),
+        ),
+        (
+            // The execution record proves the action ran, not that the
+            // final state violated the goal.
+            "effect failure resting on the execution record alone",
+            FAILURE_REPORT,
+            item_grade(("fail", &["exec-1"]), ("pass", &["read-1", "read-2"])),
+        ),
+        (
+            "effect failure without its own execution record",
+            FAILURE_REPORT,
+            item_grade(("fail", &["read-2"]), ("pass", &["exec-1", "read-1", "read-2"])),
+        ),
+    ];
+    for (label, answer, grade) in cases {
+        let (t2, _) = graded_continuation(false, answer, grade);
+        assert!(
+            matches!(t2.stop, StopReason::VerificationBlocked(_)),
+            "{label}: must stay blocked, got {:?} {:?}",
+            t2.stop,
+            t2.answer
+        );
+        assert_ne!(t2.answer.as_deref(), Some(answer), "{label}: candidate must not be delivered");
+    }
+}
+
+/// Ordinary `run_turn`: a verified failure concludes the persisted task, so
+/// later turns are neither re-routed through the resume classifier nor
+/// blocked by it.
+#[test]
+fn verified_failure_concludes_persisted_task_for_plain_run_turn() {
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    std::env::set_var("HATCH_VERIFICATION_MODE", "enforce");
+    std::env::remove_var("HATCH_SEMANTIC_VERIFICATION");
+
+    let goal = "提交表单将 main.ini 从 draft 改为 live，保留 backup.ini 为 safe，并核对实际值";
+    let h = coverage_harness();
+    let (model, seen) = scripted_with_classifier(
+        vec![
+            ChatResponse::calls(vec![call("1", "stub_browser_submit", json!({"target": "main.ini"}))]),
+            ChatResponse::text("已提交审批。"),
+            ChatResponse::calls(vec![call("2", "stub_browser_open", json!({"url": "/target"}))]),
+            ChatResponse::calls(vec![call("3", "stub_browser_open", json!({"url": "/protected"}))]),
+            ChatResponse::text(FAILURE_REPORT),
+            item_grade(("fail", &["exec-1", "read-2"]), ("pass", &["read-1", "read-2"])),
+            ChatResponse::text("4"),
+        ],
+        |_user_msg, candidates| {
+            json!({
+                "decision": "resume",
+                "task_id": candidates[0]["task_id"],
+                "reason": "continuing the executed main.ini approval task"
+            })
+            .to_string()
+        },
+    );
+    let router = Router::single(model);
+    let agent = Agent {
+        db: &h.db,
+        router: &router,
+        tools: &h.tools,
+        executors: &h.exec,
+        gate: &h.gate,
+        config: cfg(false),
+    };
+    let now = hatch_core::time::now();
+    let sid = SessionStore::new(&h.db).create("t", &now).unwrap();
+    let meta_key = format!("approval-handoffs:{sid}");
+
+    let t1 = agent.run_turn(&sid, goal, &now).unwrap();
+    let apr_id = t1.approvals[0].clone();
+    assert!(h.db.meta(&meta_key).unwrap().is_some());
+    ApprovalQueue::new(&h.db).decide(&apr_id, true, "ok", &now).unwrap();
+    assert!(matches!(
+        execute_approved(&h.db, &h.exec, &apr_id, &now).unwrap(),
+        ExecOutcome::Executed(_)
+    ));
+
+    let t2 = agent
+        .run_turn(&sid, "刚才的表单已批准执行，请继续核对两项详情。", &now)
+        .unwrap();
+    assert!(matches!(t2.stop, StopReason::VerifiedFailure(_)), "{:?} {:?}", t2.stop, t2.answer);
+    assert_eq!(t2.answer.as_deref(), Some(FAILURE_REPORT));
+    assert!(
+        h.db.meta(&meta_key).unwrap().is_none(),
+        "a verified failure must conclude the persisted task"
+    );
+
+    let classifier_calls = seen.lock().unwrap().iter().filter(|r| is_resume_classifier_request(r)).count();
+    let t3 = agent.run_turn(&sid, "2+2?", &now).unwrap();
+    assert_eq!(t3.stop, StopReason::Answered, "{:?}", t3.answer);
+    assert_eq!(t3.answer.as_deref(), Some("4"));
+    assert_eq!(
+        seen.lock().unwrap().iter().filter(|r| is_resume_classifier_request(r)).count(),
+        classifier_calls,
+        "a concluded task must not be offered to the resume classifier again"
     );
 }
