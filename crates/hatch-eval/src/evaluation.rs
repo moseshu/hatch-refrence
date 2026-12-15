@@ -69,6 +69,7 @@ pub fn classify(round: &mut Round, report: &Value, metadata: Option<&Metadata>, 
                         "ModelError" => Some("model_error"),
                         "PlanDeviation" => Some("plan_deviation"),
                         "VerificationBlocked" => Some("verification_blocked"),
+                        "VerifiedFailure" => Some("verified_failure"),
                         _ => None,
                     })
             };

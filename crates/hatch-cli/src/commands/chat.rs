@@ -331,6 +331,14 @@ fn turn(
         | StopReason::VerificationBlocked(_) => {
             println!("{}", r.receipt())
         }
+        // The answer is a verified report of a failed task: show it (unless
+        // already streamed), then say plainly that the task did not succeed.
+        StopReason::VerifiedFailure(m) => {
+            if !stream {
+                println!("{}", r.answer.clone().unwrap_or_default());
+            }
+            println!("（独立核验确认任务未达成：{m}）");
+        }
         StopReason::Budget(_) if !stream => {
             if let Some(answer) = &r.answer {
                 println!("{answer}");

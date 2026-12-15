@@ -23,6 +23,45 @@ pub(crate) struct Decision {
     pub blockers: Vec<crate::verification_remediation::Blocker>,
     /// Approvals pending or approved-but-unexecuted at check time.
     pub pending: usize,
+    /// Set only together with `blocked`: the task's effects failed, and the
+    /// independent grader verified the candidate as an accurate,
+    /// evidence-backed report of that failure. The task is not successful,
+    /// but the candidate (not a generic block message) may be delivered.
+    /// Holds the grader's failure summary.
+    pub verified_failure: Option<String>,
+}
+
+/// Rubric id of the candidate-answer obligation in ordered-effect grading.
+const FINAL_ANSWER_ITEM: &str = "final-answer";
+
+/// Rule of the per-effect report persisted when independent semantic grading
+/// accepted the effect (verdict Pass).
+pub(crate) const SEMANTIC_PASS_RULE: &str = "remediation-semantic-v1";
+/// Rule of the per-effect report persisted when independent semantic grading
+/// verified the task's failure report (verdict Fail). A terminal state: the
+/// effect is not successful, but it is settled and must not re-block later,
+/// unrelated turns or be resumed for re-grading.
+pub(crate) const VERIFIED_FAILURE_RULE: &str = "verified-failure-v1";
+
+/// Whether `r` records a terminal semantic conclusion for its effect:
+/// verified success (Pass) or verified failure (Fail). Unverified effects
+/// and any other Fail stay open.
+pub(crate) fn semantically_concluded(r: &VerificationReport) -> bool {
+    let has = |rule: &str| r.checks.iter().any(|c| c.rule == rule);
+    (r.verdict == Verdict::Pass && has(SEMANTIC_PASS_RULE))
+        || (r.verdict == Verdict::Fail && has(VERIFIED_FAILURE_RULE))
+}
+
+/// Result of one independent semantic grade.
+struct SemanticGrade {
+    /// Block message when the grade was not accepted.
+    blocked: Option<String>,
+    /// Failure summary when the grade is a verified failure (see
+    /// [`is_verified_failure`]).
+    verified_failure: Option<String>,
+    /// Final per-item verdicts by rubric id (`effect-N`, `final-answer`),
+    /// after evidence validation. Empty when no grade was produced.
+    item_verdicts: HashMap<String, Verdict>,
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -83,14 +122,7 @@ fn fit_prior_readbacks(
         })
         .collect();
     let payload_bytes = |evidence: &[crate::independent_grader::GraderEvidence]| -> usize {
-        serde_json::json!({
-            "goal": goal,
-            "rubric": &rubric,
-            "evidence": evidence,
-            "candidate": candidate,
-        })
-        .to_string()
-        .len()
+        crate::independent_grader::payload_text(goal, &rubric, evidence, candidate).len()
     };
     let base_bytes = payload_bytes(required_evidence);
     let mut remaining = crate::independent_grader::MAX_PAYLOAD_BYTES.saturating_sub(base_bytes);
@@ -458,14 +490,10 @@ pub(crate) fn check(
             continue;
         }
         let mut latest = store.latest(&owner, 0, id)?;
-        if latest.as_ref().is_some_and(|r| {
-            r.verdict == Verdict::Pass
-                && r.checks
-                    .iter()
-                    .any(|c| c.rule == "remediation-semantic-v1")
-        }) {
-            // This approval already passed independent semantic verification
-            // (and historical acceptance does not expire with freshness).
+        if latest.as_ref().is_some_and(semantically_concluded) {
+            // Independent semantic grading already settled this approval
+            // (verified success or verified failure); historical
+            // conclusions do not expire with freshness.
             continue;
         }
         if !latest.as_ref().is_some_and(|r| r.accepted()) {
@@ -629,11 +657,13 @@ pub(crate) fn check(
         if key.starts_with("direct:") && record.mode == VerificationMode::Enforce {
             let in_task = direct_effects.iter().any(|d| d.key.as_deref() == Some(key.as_str()));
             let covered = in_task || remediation_keys.iter().any(|k| k == &key);
-            // An action whose semantic acceptance was persisted in an
-            // earlier turn stays accepted; it must not block later,
-            // unrelated tasks in the same conversation.
+            // An action settled in an earlier turn (accepted, or verified
+            // as failed together with an accurate failure report) must not
+            // block later, unrelated tasks in the same conversation.
             if record.phase == "verified"
-                && store.latest(&owner, 0, &key)?.is_some_and(|r| r.concluded_pass())
+                && store
+                    .latest(&owner, 0, &key)?
+                    .is_some_and(|r| r.concluded_pass() || semantically_concluded(&r))
             {
                 continue;
             }
@@ -763,6 +793,7 @@ pub(crate) fn check(
             }
         }
     }
+    let mut verified_failure: Option<String> = None;
     if recheck && blockers.is_empty() {
         let mut items: Vec<_> = ordered_effects.iter().enumerate().map(|(index, effect)| {
             let action = serde_json::json!({"tool": effect.tool, "arguments": effect.arguments});
@@ -778,7 +809,7 @@ pub(crate) fn check(
         // The answer is a separate obligation, never a persisted action.
         // It can assert outcomes beyond the actions that produced records.
         items.push(AcceptanceItem::Nl {
-            id: "final-answer".into(),
+            id: FINAL_ANSWER_ITEM.into(),
             expected: concat!(
                 "Independently evaluate the entire candidate against the original goal. ",
                 "Account for each requested outcome and every material factual claim, including ",
@@ -826,44 +857,80 @@ pub(crate) fn check(
             input.candidate,
         );
         evidence.extend(required_evidence);
-        match semantic_grade(agent, input, evidence, report, items, true, true)? {
-            Some(reason) => blockers.push(Blocker::new(BlockerKind::Semantic, reason)),
+        let graded = semantic_grade(agent, input, evidence, report, items, true, true)?;
+        let grade_step = report
+            .verification
+            .last()
+            .map(|r| r.step_id.clone())
+            .unwrap_or_default();
+        match graded.blocked {
+            Some(reason) => {
+                // Grading ran with no other blocker and nothing pending, so
+                // a verified failure is this decision's only blocker.
+                if let Some(failure) = graded.verified_failure {
+                    // The task failed, but each action keeps its own
+                    // verdict: `effect-N` grades `ordered_effects[N-1]`
+                    // (`exec-N`). A verified failure has only Pass/Fail
+                    // effect verdicts; any other leaves that action open.
+                    let mut passed: Vec<&String> = Vec::new();
+                    let mut failed: Vec<&String> = Vec::new();
+                    for (index, effect) in ordered_effects.iter().enumerate() {
+                        let Some(key) = effect.key.as_ref() else { continue };
+                        match graded.item_verdicts.get(&format!("effect-{}", index + 1)) {
+                            Some(Verdict::Pass) => passed.push(key),
+                            Some(Verdict::Fail) => failed.push(key),
+                            _ => {}
+                        }
+                    }
+                    conclude_effects(
+                        &store,
+                        &owner,
+                        &passed,
+                        Verdict::Pass,
+                        SEMANTIC_PASS_RULE,
+                        &format!("动作语义验收通过；所属任务已核实失败（{grade_step}）"),
+                    )?;
+                    conclude_effects(
+                        &store,
+                        &owner,
+                        &failed,
+                        Verdict::Fail,
+                        VERIFIED_FAILURE_RULE,
+                        &format!("已核实动作失败，失败报告经独立验收（{grade_step}）"),
+                    )?;
+                    verified_failure = Some(failure);
+                }
+                blockers.push(Blocker::new(BlockerKind::Semantic, reason));
+            }
             None => {
                 // Persist acceptance per action identity so later
                 // turns recognise these effects as verified instead
                 // of re-blocking on their executed records.
-                let grade_step = report.verification.last()
-                    .map(|r| r.step_id.clone()).unwrap_or_default();
-                for key in ordered_effects.iter().filter_map(|e| e.key.as_ref()) {
-                    if let Some(record) = store.get(&owner, 0, key)? {
-                        if matches!(record.phase.as_str(), "executed" | "verified") {
-                            let check = EvidenceCheck {
-                                verdict: Verdict::Pass,
-                                ..EvidenceCheck::unknown(
-                                    "remediation-semantic-v1",
-                                    format!("补救语义验收通过（{grade_step}）"),
-                                )
-                            };
-                            store.save(&VerificationReport {
-                                owner: owner.clone(),
-                                version: 0,
-                                step_id: key.clone(),
-                                contract_digest: digest(record.contract.as_bytes()),
-                                rules_digest: digest(RULESET.as_bytes()),
-                                mode: record.mode,
-                                attempt: record.attempts + 1,
-                                observed_at: to_rfc3339(&hatch_core::time::now()),
-                                verdict: Verdict::Pass,
-                                shadow_verdict: Some(Verdict::Pass),
-                                checks: vec![check],
-                            })?;
-                        }
-                    }
-                }
+                let keys: Vec<&String> =
+                    ordered_effects.iter().filter_map(|e| e.key.as_ref()).collect();
+                conclude_effects(
+                    &store,
+                    &owner,
+                    &keys,
+                    Verdict::Pass,
+                    SEMANTIC_PASS_RULE,
+                    &format!("补救语义验收通过（{grade_step}）"),
+                )?;
             }
         }
     }
     if !blockers.is_empty() {
+        // Keep the task blocked, but deliver the verified candidate. Set only
+        // by the grade above, whose blocker is then the only one.
+        if let Some(failure) = verified_failure {
+            return Ok(Decision {
+                text: None,
+                blocked: true,
+                blockers,
+                pending,
+                verified_failure: Some(failure),
+            });
+        }
         let details: Vec<&str> = blockers.iter().map(|b| b.detail.as_str()).collect();
         return Ok(Decision {
             text: Some(format!(
@@ -873,6 +940,7 @@ pub(crate) fn check(
             blocked: true,
             blockers,
             pending,
+            verified_failure: None,
         });
     }
     if !pending_approvals.is_empty() {
@@ -881,6 +949,7 @@ pub(crate) fn check(
             blocked: false,
             blockers,
             pending,
+            verified_failure: None,
         });
     }
     if !semantic_evidence.is_empty()
@@ -889,7 +958,8 @@ pub(crate) fn check(
         let items = rubric_items(agent, input.goal)?;
         let text = semantic_grade(
             agent, input, semantic_evidence, report, items, AcceptanceEnforce::configured()?.l3, false,
-        )?;
+        )?
+        .blocked;
         let blockers = match &text {
             Some(t) => vec![Blocker::new(BlockerKind::Semantic, t.clone())],
             None => Vec::new(),
@@ -899,6 +969,7 @@ pub(crate) fn check(
             text,
             blockers,
             pending,
+            verified_failure: None,
         });
     }
     Ok(Decision {
@@ -906,7 +977,94 @@ pub(crate) fn check(
         blocked: false,
         blockers,
         pending,
+        verified_failure: None,
     })
+}
+
+/// Persist one terminal semantic conclusion for each executed effect key.
+fn conclude_effects(
+    store: &VerificationStore<'_>,
+    owner: &str,
+    keys: &[&String],
+    verdict: Verdict,
+    rule: &str,
+    reason: &str,
+) -> Result<()> {
+    for key in keys {
+        if let Some(record) = store.get(owner, 0, key)? {
+            if matches!(record.phase.as_str(), "executed" | "verified") {
+                let check = EvidenceCheck {
+                    verdict: verdict.clone(),
+                    ..EvidenceCheck::unknown(rule, reason)
+                };
+                store.save(&VerificationReport {
+                    owner: owner.to_string(),
+                    version: 0,
+                    step_id: (*key).clone(),
+                    contract_digest: digest(record.contract.as_bytes()),
+                    rules_digest: digest(RULESET.as_bytes()),
+                    mode: record.mode,
+                    attempt: record.attempts + 1,
+                    observed_at: to_rfc3339(&hatch_core::time::now()),
+                    verdict: verdict.clone(),
+                    shadow_verdict: Some(verdict.clone()),
+                    checks: vec![check],
+                })?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A rejected ordered-effect grade that is nonetheless a trustworthy
+/// failure report: every rubric item has a definite verdict (no ambiguity);
+/// at least one effect item failed; every failed `effect-N` cites its own
+/// execution record `exec-N` (the action ran) AND at least one post-action
+/// observation (the final state shows the failure); and the candidate item
+/// passed while citing at least one post-action observation. Anything weaker
+/// (an ambiguous item, a failure resting on the execution record alone, an
+/// answer backed only by execution records or pre-write reads) stays an
+/// ordinary block.
+fn is_verified_failure(
+    items: &[AcceptanceItem],
+    checks: &[EvidenceCheck],
+    cited: &HashMap<String, Vec<String>>,
+    post_action_ids: &HashSet<String>,
+) -> bool {
+    let mut effect_failed = false;
+    let mut answer_backed = false;
+    for item in items {
+        let id = item.id();
+        let rule = format!("cross-step-v1:{id}");
+        let Some(check) = checks.iter().find(|c| c.rule == rule) else {
+            return false;
+        };
+        let evidence = cited.get(id).map(Vec::as_slice).unwrap_or(&[]);
+        if id == FINAL_ANSWER_ITEM {
+            if check.verdict != Verdict::Pass {
+                return false;
+            }
+            answer_backed = evidence.iter().any(|e| post_action_ids.contains(e));
+        } else {
+            match check.verdict {
+                Verdict::Pass => {}
+                Verdict::Fail => {
+                    let Some(suffix) = id.strip_prefix("effect-") else {
+                        return false;
+                    };
+                    let own_exec = format!("exec-{suffix}");
+                    let ran = evidence.iter().any(|e| e == &own_exec);
+                    let observed = evidence.iter().any(|e| post_action_ids.contains(e));
+                    if !(ran && observed) {
+                        return false;
+                    }
+                    effect_failed = true;
+                }
+                _ => return false,
+            }
+        }
+    }
+    effect_failed && answer_backed
 }
 
 fn minimal_approval_action(a: &Approval) -> serde_json::Value {
@@ -1166,7 +1324,7 @@ fn semantic_grade(
     items: Vec<AcceptanceItem>,
     enforced: bool,
     sequence: bool,
-) -> Result<Option<String>> {
+) -> Result<SemanticGrade> {
     let CheckInput {
         session,
         goal,
@@ -1178,7 +1336,11 @@ fn semantic_grade(
     use crate::independent_grader::{grade, grade_sequence, RubricItem};
     use hatch_tools::verification::Layer;
     if items.is_empty() {
-        return Ok(None);
+        return Ok(SemanticGrade {
+            blocked: None,
+            verified_failure: None,
+            item_verdicts: HashMap::new(),
+        });
     }
     let rubric: Vec<RubricItem> = items
         .iter()
@@ -1217,10 +1379,20 @@ fn semantic_grade(
     report.model_calls += 1;
     let evidence_ids: std::collections::HashSet<String> =
         evidence.iter().map(|e| e.id.clone()).collect();
+    let post_action_ids: HashSet<String> = evidence
+        .iter()
+        .filter(|e| crate::independent_grader::is_post_write_observation(e))
+        .map(|e| e.id.clone())
+        .collect();
+    // Evidence each item cited; empty when the grader call itself failed.
+    let mut cited: HashMap<String, Vec<String>> = HashMap::new();
     let grade = if sequence { grade_sequence } else { grade };
     let checks = match grade(agent.router, goal, &rubric, &evidence, candidate, cancel) {
         Ok((graded, usage)) => {
             crate::report::add_usage(&mut report.usage, &usage);
+            for g in &graded.items {
+                cited.insert(g.id.clone(), g.evidence.clone());
+            }
             let verdicts: Vec<NlItemVerdict> = graded
                 .items
                 .into_iter()
@@ -1264,16 +1436,36 @@ fn semantic_grade(
         checks,
     };
     store.save(&r)?;
-    let blocked = if r.accepted() {
-        None
+    let (blocked, verified_failure) = if r.accepted() {
+        (None, None)
     } else {
-        Some(format!(
-            "任务未通过独立语义验收：{}。请核对，不会自动重复已执行动作。",
-            r.reason()
-        ))
+        let verified = sequence
+            && enforced
+            && r.mode == VerificationMode::Enforce
+            && is_verified_failure(&items, &r.checks, &cited, &post_action_ids);
+        (
+            Some(format!(
+                "任务未通过独立语义验收：{}。请核对，不会自动重复已执行动作。",
+                r.reason()
+            )),
+            verified.then(|| r.reason()),
+        )
     };
+    let item_verdicts = r
+        .checks
+        .iter()
+        .filter_map(|c| {
+            c.rule
+                .strip_prefix("cross-step-v1:")
+                .map(|id| (id.to_string(), c.verdict.clone()))
+        })
+        .collect();
     report.verification.push(r);
-    Ok(blocked)
+    Ok(SemanticGrade {
+        blocked,
+        verified_failure,
+        item_verdicts,
+    })
 }
 
 

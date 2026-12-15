@@ -373,14 +373,13 @@ impl ApprovalHandoff {
                         any_open_or_unverified = true;
                     }
                     ApprovalStatus::Executed => {
+                        // Settled tasks (verified success or verified
+                        // failure) are never resumed for re-grading.
                         let latest = vstore.latest(&owner, 0, id)?;
-                        let verified = latest.is_some_and(|r| {
-                            r.verdict == hatch_tools::verification::Verdict::Pass
-                                && r.checks
-                                    .iter()
-                                    .any(|c| c.rule == "remediation-semantic-v1")
-                        });
-                        if !verified {
+                        let settled = latest
+                            .as_ref()
+                            .is_some_and(crate::verification::semantically_concluded);
+                        if !settled {
                             any_open_or_unverified = true;
                             executed_approvals.push(serde_json::json!({
                                 "id": a.id,
@@ -493,6 +492,21 @@ impl ApprovalHandoff {
         } else {
             self.persist_for_session(db)
         }
+    }
+
+    /// Keep this task's approval context when its turn stops before a final
+    /// answer (model error, budget, truncation, cancellation, step limit, plan
+    /// drift). An approval submitted earlier in the turn may still be decided
+    /// and executed; the next continuation must find it and demand the same
+    /// post-execution readback and independent grading as an answered turn.
+    fn save_unfinished(
+        mut self,
+        db: &Db,
+        task: Option<&mut TaskEvidence>,
+        report: &TurnReport,
+    ) -> Result<()> {
+        self.sync_executed_approvals(db, &report.approvals);
+        self.save(db, task, report)
     }
 }
 
@@ -837,6 +851,9 @@ impl<'a> Agent<'a> {
             sessions.append_turn_input(session, &turn_id, &user_msg, now)?
         };
         if cancel.is_cancelled() {
+            if let Some(saved) = prior {
+                saved.save_unfinished(self.db, task, &report)?;
+            }
             return self.finish_cancelled(&sessions, session, report, &cancel, now, &emit);
         }
         // P3: nightly synthesis — read once per turn, before the step
@@ -971,6 +988,7 @@ impl<'a> Agent<'a> {
             let step = start_step + attempt_step;
             if cancel.is_cancelled() {
                 report.steps = attempt_step + 1;
+                handoff.save_unfinished(self.db, task, &report)?;
                 return self.finish_cancelled(&sessions, session, report, &cancel, now, &emit);
             }
             if self.config.reserved_model_calls > 0
@@ -980,6 +998,7 @@ impl<'a> Agent<'a> {
                     .is_some_and(|left| left <= self.config.reserved_model_calls)
             {
                 report.stop = StopReason::CallReserve;
+                handoff.save_unfinished(self.db, task, &report)?;
                 return Ok(report);
             }
             report.steps = attempt_step + 1;
@@ -1165,6 +1184,7 @@ impl<'a> Agent<'a> {
             let resp = match result {
                 Ok(r) => {
                     if budget_wrapup && !r.tool_calls.is_empty() {
+                        handoff.save_unfinished(self.db, task, &report)?;
                         return Ok(crate::budget_wrapup::fallback(
                             self.db, &sessions, session, report, now, &emit, output_left == Some(0),
                         ));
@@ -1184,9 +1204,11 @@ impl<'a> Agent<'a> {
                     }
                 }
                 Err(e) if e.is_cancelled() => {
+                    handoff.save_unfinished(self.db, task, &report)?;
                     return self.finish_cancelled(&sessions, session, report, &cancel, now, &emit)
                 }
                 Err(e) if budget_wrapup && !e.is_rate_limited() && !e.is_context_overflow() => {
+                    handoff.save_unfinished(self.db, task, &report)?;
                     return Ok(crate::budget_wrapup::fallback(
                         self.db, &sessions, session, report, now, &emit, output_left == Some(0),
                     ));
@@ -1195,6 +1217,7 @@ impl<'a> Agent<'a> {
                     report.stop = StopReason::Budget(e.message);
                     emit(ProgressKind::Stopped, "调用预算用尽".into());
                     unanswered::annotate(self.db, &sessions, session, &report.approvals, now);
+                    handoff.save_unfinished(self.db, task, &report)?;
                     return Ok(report);
                 }
                 Err(e) if e.is_truncated() => {
@@ -1222,6 +1245,7 @@ impl<'a> Agent<'a> {
                     }
                     report.stop = StopReason::Truncated(e.message);
                     unanswered::annotate(self.db, &sessions, session, &report.approvals, now);
+                    handoff.save_unfinished(self.db, task, &report)?;
                     return Ok(report);
                 }
                 // An empty answer mid-turn earns a nudge and another step.
@@ -1248,6 +1272,7 @@ impl<'a> Agent<'a> {
                         format!("模型错误：{}", clip(&e.message, 80)),
                     );
                     unanswered::annotate(self.db, &sessions, session, &report.approvals, now);
+                    handoff.save_unfinished(self.db, task, &report)?;
                     return Ok(report);
                 }
             };
@@ -1369,7 +1394,12 @@ impl<'a> Agent<'a> {
                     },
                     &mut report,
                 )?;
-                if decision.blocked && self.config.verification_remediation {
+                // A verified failure is already an evidence-backed account
+                // of the outcome; another read-back round cannot change it.
+                if decision.blocked
+                    && decision.verified_failure.is_none()
+                    && self.config.verification_remediation
+                {
                     use crate::verification_remediation as vr;
                     let verdict = vr::evaluate(
                         &decision.blockers,
@@ -1425,13 +1455,22 @@ impl<'a> Agent<'a> {
                 if decision.pending > 0 {
                     handoff.save(self.db, task, &report)?;
                 } else if task.is_none() {
-                    if decision.blocked {
+                    // A verified failure concludes the task (as failed): it
+                    // must not be resumed and re-graded by later turns.
+                    if decision.blocked && decision.verified_failure.is_none() {
                         handoff.persist_for_session(self.db)?;
                     } else if verification_mode
                         == hatch_plan::verification::VerificationMode::Enforce
                     {
                         handoff.remove_persisted(self.db)?;
                     }
+                }
+                if let Some(failure) = &decision.verified_failure {
+                    let _ = self.db.audit(
+                        &format!("chat:{session}"),
+                        "verified_failure",
+                        &clip(failure, 500),
+                    );
                 }
                 let text = decision.text.unwrap_or_else(|| candidate.clone());
                 if let Some(sink) = on_delta.as_mut() {
@@ -1450,8 +1489,13 @@ impl<'a> Agent<'a> {
                 }
                 emit(ProgressKind::Answer, clip(&text, 80));
                 report.answer = Some(text.clone());
-                report.stop = if budget_wrapup {
+                // A verification outcome outranks the budget wrap-up: a
+                // verified failure or a block must never read as a budget
+                // stop whose text a caller could take as a conclusion.
+                report.stop = if budget_wrapup && !decision.blocked {
                     crate::budget_wrapup::stop(output_left == Some(0))
+                } else if let Some(failure) = decision.verified_failure {
+                    StopReason::VerifiedFailure(failure)
                 } else if decision.blocked {
                     StopReason::VerificationBlocked(text.clone())
                 } else {
@@ -1512,6 +1556,7 @@ impl<'a> Agent<'a> {
                             now,
                         )?;
                     }
+                    handoff.save_unfinished(self.db, task, &report)?;
                     return self.finish_cancelled(&sessions, session, report, &cancel, now, &emit);
                 }
                 emit(
@@ -1901,6 +1946,7 @@ impl<'a> Agent<'a> {
                         &d,
                         now,
                     )?;
+                    handoff.save_unfinished(self.db, task, &report)?;
                     return Ok(report);
                 }
             }
@@ -1926,6 +1972,7 @@ impl<'a> Agent<'a> {
             format!("达到步数上限 {}", self.config.max_steps),
         );
         unanswered::annotate(self.db, &sessions, session, &report.approvals, now);
+        handoff.save_unfinished(self.db, task, &report)?;
         Ok(report)
     }
 }

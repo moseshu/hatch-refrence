@@ -75,6 +75,7 @@ fn status_of(r: &std::result::Result<TurnReport, hatch_core::Error>) -> (RunStat
             StopReason::Truncated(m) => (RunStatus::Failed, format!("model output truncated: {m}")),
             StopReason::ModelError(m) => (RunStatus::Failed, format!("model error: {m}")),
             StopReason::VerificationBlocked(m) => (RunStatus::Failed, format!("verification failed: {m}")),
+            StopReason::VerifiedFailure(m) => (RunStatus::Failed, format!("verified failure: {m}")),
             StopReason::PlanDeviation(m) => (RunStatus::Failed, format!("drifted from the plan: {m}")),
         },
         Err(e) => (RunStatus::Failed, e.to_string()),
