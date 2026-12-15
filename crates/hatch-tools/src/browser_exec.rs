@@ -8,6 +8,7 @@ use crate::builtin::browser::{check_owner, check_session_mutable};
 use crate::executors::{ActionExecutor, ExecContext};
 use hatch_browser::{Broker, ClickExpect, ClickKind};
 use hatch_core::{Error, Result};
+use hatch_policy::ApprovalQueue;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::Arc;
@@ -57,7 +58,18 @@ impl ActionExecutor for BrowserOpenExecutor {
             None => self.broker.open(ctx.db, ctx.origin, &p.url, ctx.cancel),
         }
         .map_err(Error::from)?;
-        Ok(view.render())
+        let mut rendered = view.render();
+        if let Some(s) = &p.session {
+            if let Ok(Some(prev)) =
+                ApprovalQueue::new(ctx.db).latest_executed_browser_submit_for_session(ctx.origin, s)
+            {
+                rendered.push_str(&format!(
+                    "\n（提示：会话 {s} 此前已执行浏览器提交审批 {}；如需查看提交后的结果页及其中链接，可调用 approval_status(id=\"{}\") 或 browser_back。）",
+                    prev.id, prev.id
+                ));
+            }
+        }
+        Ok(rendered)
     }
 }
 

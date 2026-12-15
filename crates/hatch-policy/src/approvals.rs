@@ -273,6 +273,32 @@ impl<'a> ApprovalQueue<'a> {
         Ok(None)
     }
 
+    /// Return the latest executed browser submission approval targeting
+    /// `session` within `origin`, if any.
+    pub fn latest_executed_browser_submit_for_session(
+        &self,
+        origin: &str,
+        session: &str,
+    ) -> Result<Option<Approval>> {
+        self.db
+            .conn()
+            .query_row(
+                &format!(
+                    "SELECT {COLS} FROM approvals \
+                     WHERE origin = ?1 \
+                       AND kind = 'browser_click' \
+                       AND action_class = 'browser_submit' \
+                       AND status = 'executed' \
+                       AND json_extract(CASE WHEN json_valid(payload) THEN payload END, '$.session') = ?2 \
+                     ORDER BY COALESCE(decided_at, created_at) DESC, rowid DESC LIMIT 1"
+                ),
+                params![origin, session],
+                row_to_approval,
+            )
+            .optional()
+            .db()
+    }
+
     fn set_status(&self, id: &str, s: ApprovalStatus, note: &str, now: &Timestamp) -> Result<()> {
         self.db
             .conn()
@@ -501,5 +527,62 @@ mod tests {
         assert_eq!(q.active_browser_submit_for_session("bs_exp", &now).unwrap().unwrap().id, a4.id());
         assert!(q.active_browser_submit_for_session("bs_exp", &after_ttl).unwrap().is_none());
         assert_eq!(q.get(a4.id()).unwrap().status, ApprovalStatus::Pending);
+    }
+
+    #[test]
+    fn latest_executed_browser_submit_is_scoped_to_origin_and_session() {
+        let db = Db::open_in_memory().unwrap();
+        let q = ApprovalQueue::new(&db);
+        let now = hatch_core::time::now();
+        let make = |key: &str, origin: &str, session: &str| NewApproval {
+            turn_id: String::new(),
+            idempotency_key: key.into(),
+            kind: "browser_click".into(),
+            class: ActionClass::BrowserSubmit,
+            title: "浏览器提交：「提交」".into(),
+            preview: "submit".into(),
+            payload: json!({"session": session, "ref": 1}),
+            reasons: vec!["submit".into()],
+            origin: origin.into(),
+            ttl: Duration::hours(2),
+        };
+        let a1 = q.submit(&make("k1", "chat:s1", "bs_1"), &now).unwrap();
+        // Pending is not returned.
+        assert!(q
+            .latest_executed_browser_submit_for_session("chat:s1", "bs_1")
+            .unwrap()
+            .is_none());
+        q.decide(a1.id(), true, "ok", &now).unwrap();
+        q.mark_executed(a1.id(), "result-1", &now).unwrap();
+
+        // Wrong origin or wrong session is not returned.
+        assert!(q
+            .latest_executed_browser_submit_for_session("chat:s2", "bs_1")
+            .unwrap()
+            .is_none());
+        assert!(q
+            .latest_executed_browser_submit_for_session("chat:s1", "bs_2")
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            q.latest_executed_browser_submit_for_session("chat:s1", "bs_1")
+                .unwrap()
+                .unwrap()
+                .id,
+            a1.id()
+        );
+
+        // Newer executed submission supersedes older one.
+        let later = now + Duration::seconds(10);
+        let a2 = q.submit(&make("k2", "chat:s1", "bs_1"), &later).unwrap();
+        q.decide(a2.id(), true, "ok", &later).unwrap();
+        q.mark_executed(a2.id(), "result-2", &later).unwrap();
+        assert_eq!(
+            q.latest_executed_browser_submit_for_session("chat:s1", "bs_1")
+                .unwrap()
+                .unwrap()
+                .id,
+            a2.id()
+        );
     }
 }
