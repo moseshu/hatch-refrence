@@ -186,23 +186,43 @@ const MAX_NOTE_CHARS: usize = 2400;
 /// facts only — the goal and the missing-evidence list — and leaves
 /// the next step to the model: read back, continue, wait, or report
 /// honestly. No fixed phrases are prescribed for the final answer.
+///
+/// When an applied effect lacks a state readback, the note also says
+/// what counts as one: approval status and execution receipts only
+/// show that the action ran, and an observation from before the check
+/// cannot stand in for the fresh one the gate asks for. Without this a
+/// model tends to re-check the approval, resubmit the same answer and
+/// spend its single remediation attempt with no new evidence.
 pub fn remediation_note(goal: &str, blockers: &[Blocker]) -> String {
     const INSTRUCTIONS: &str = "Your previous answer was withheld because the work above lacks independent verification. Decide the next step yourself from the goal and the evidence: read back the current state to confirm results, finish any missing steps, wait for approval if an action is queued, or report plainly what cannot be completed. Do not repeat actions that already took effect, and follow normal approvals for anything new. When the evidence supports it, give the final answer.";
+    const READBACK: &str = "\nWhat counts as a readback: approval status, execution receipts and tool success messages show that an action ran, not the resulting state. Before answering, read again from its source every resource the action affected and every resource the request says must stay unchanged; reopen or reload a page rather than re-reading one already on screen. Observations made before this check do not count. Never resubmit, redo or undo an action that already took effect.";
+    let needs_readback = blockers
+        .iter()
+        .any(|b| matches!(b.kind, BlockerKind::Readback | BlockerKind::DirectEffect));
+    let guidance = if needs_readback {
+        format!("{INSTRUCTIONS}{READBACK}")
+    } else {
+        INSTRUCTIONS.to_string()
+    };
     let mut note = format!(
         "{NOTE_PREFIX}User request: \"{}\"\nMissing verification:\n",
         clip_chars(goal, 1200)
     );
-    for blocker in blockers {
+    const MORE: &str = "- More unverified items in tool history.\n";
+    for (index, blocker) in blockers.iter().enumerate() {
         let line = format!("- {}\n", clip_chars(&blocker.detail, 300));
-        if note.chars().count() + line.chars().count() + INSTRUCTIONS.chars().count()
+        // A line that is not the last must leave room for the
+        // truncation marker, in case the next one does not fit.
+        let marker = if index + 1 < blockers.len() { MORE.chars().count() } else { 0 };
+        if note.chars().count() + line.chars().count() + marker + guidance.chars().count()
             > MAX_NOTE_CHARS
         {
-            note.push_str("- More unverified items in tool history.\n");
+            note.push_str(MORE);
             break;
         }
         note.push_str(&line);
     }
-    note.push_str(INSTRUCTIONS);
+    note.push_str(&guidance);
     note
 }
 
@@ -381,6 +401,67 @@ mod tests {
         assert!(note.contains("browser_click 缺少独立验收证据"));
         assert!(note.contains("Do not repeat actions that already took effect"));
         assert!(note.chars().count() <= MAX_NOTE_CHARS);
+    }
+
+    #[test]
+    fn readback_note_demands_fresh_state_not_receipts() {
+        for kind in [BlockerKind::Readback, BlockerKind::DirectEffect] {
+            let note = remediation_note("把目标设为 live，保护项保持不变", &[Blocker::new(kind, "缺少回读")]);
+            for phrase in [
+                "approval status, execution receipts",
+                "every resource the request says must stay unchanged",
+                "reopen or reload a page",
+                "Observations made before this check do not count",
+                "Never resubmit, redo or undo",
+            ] {
+                assert!(note.contains(phrase), "{kind:?} missing {phrase:?}: {note}");
+            }
+            assert!(note.chars().count() <= MAX_NOTE_CHARS);
+        }
+        // A pure semantic rejection keeps the general note.
+        let semantic = remediation_note("goal", &[Blocker::new(BlockerKind::Semantic, "x")]);
+        assert!(!semantic.contains("What counts as a readback"));
+
+        // Many long blockers are clipped before the guidance, never the guidance itself.
+        let many: Vec<_> = (0..40)
+            .map(|i| Blocker::new(BlockerKind::Readback, format!("{i} {}", "x".repeat(290))))
+            .collect();
+        let note = remediation_note(&"目标".repeat(600), &many);
+        assert!(note.chars().count() <= MAX_NOTE_CHARS, "{}", note.chars().count());
+        assert!(note.contains("More unverified items"));
+        assert!(note.ends_with("Never resubmit, redo or undo an action that already took effect."));
+    }
+
+    #[test]
+    fn truncation_marker_never_pushes_note_over_the_limit() {
+        let goal = "g".repeat(1200);
+        for kind in [BlockerKind::Readback, BlockerKind::Semantic] {
+            for first in 1..=300 {
+                for second in [1, 150, 300] {
+                    let blockers = vec![
+                        Blocker::new(kind, "a".repeat(first)),
+                        Blocker::new(kind, "b".repeat(second)),
+                    ];
+                    let note = remediation_note(&goal, &blockers);
+                    let len = note.chars().count();
+                    assert!(len <= MAX_NOTE_CHARS, "{kind:?} {first}+{second}: {len}");
+                    // Every blocker is either listed or covered by the marker.
+                    assert!(
+                        note.contains(&"b".repeat(second)) || note.contains("More unverified items"),
+                        "{kind:?} {first}+{second}"
+                    );
+                }
+            }
+        }
+        // The reviewer's case: 1200-char goal, 171 + 300-char blockers.
+        let note = remediation_note(
+            &goal,
+            &[
+                Blocker::new(BlockerKind::Readback, "a".repeat(171)),
+                Blocker::new(BlockerKind::Readback, "b".repeat(300)),
+            ],
+        );
+        assert!(note.chars().count() <= MAX_NOTE_CHARS, "{}", note.chars().count());
     }
 
     #[test]
