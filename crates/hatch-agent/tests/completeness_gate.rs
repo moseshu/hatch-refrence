@@ -256,3 +256,329 @@ fn gate_can_be_disabled_by_config() {
     assert_eq!(check_notes(&model), 0);
     assert_eq!(model.requests().len(), 2);
 }
+
+struct StubEmailExecutor;
+
+impl hatch_tools::ActionExecutor for StubEmailExecutor {
+    fn kind(&self) -> &'static str {
+        "send_email"
+    }
+    fn execute(
+        &self,
+        _payload: &serde_json::Value,
+        _ctx: &hatch_tools::ExecContext,
+    ) -> hatch_core::Result<String> {
+        Ok("sent".into())
+    }
+    fn verify(
+        &self,
+        _payload: &serde_json::Value,
+        _output: &str,
+        _ctx: &hatch_tools::ExecContext,
+    ) -> hatch_core::Result<hatch_tools::verification::EvidenceCheck> {
+        Ok(hatch_tools::verification::EvidenceCheck {
+            verdict: hatch_tools::verification::Verdict::Pass,
+            ..hatch_tools::verification::EvidenceCheck::unknown("stub-mail-verify", "verified")
+        })
+    }
+}
+
+fn rig_with_email_exec() -> Rig {
+    let mut r = rig();
+    r.exec = ExecutorRegistry::new().with(Arc::new(StubEmailExecutor));
+    r
+}
+
+#[test]
+fn pending_approval_answer_reports_concrete_action_and_excludes_preview_from_trusted_history() {
+    let rig = rig();
+    let model = Arc::new(ScriptedModel::ok(
+        "m",
+        vec![
+            ChatResponse::calls(vec![call(
+                "1",
+                "propose_email",
+                json!({
+                    "to": ["editor@example.com"],
+                    "subject": "正式报名确认",
+                    "body": "PRIVATE_BODY_MARKER_DO_NOT_LEAK"
+                }),
+            )]),
+            ChatResponse::text("已经发完了。"),
+        ],
+    ));
+    let router = Router::single(model);
+    let agent = Agent {
+        db: &rig.db,
+        router: &router,
+        tools: &rig.tools,
+        executors: &rig.exec,
+        gate: &rig.gate,
+        config: AgentConfig {
+            completeness_check: false,
+            ..Default::default()
+        },
+    };
+    let now = hatch_core::time::now();
+    let sid = SessionStore::new(&rig.db).create("t", &now).unwrap();
+    let report = agent
+        .run_turn(&sid, "给 editor@example.com 发一封正式报名确认邮件", &now)
+        .unwrap();
+    assert_eq!(report.stop, StopReason::Answered);
+    assert_eq!(report.approvals.len(), 1);
+    let approval_id = &report.approvals[0];
+    let answer = report.answer.as_deref().unwrap_or("");
+    assert!(!answer.contains("已经发完了"), "untrusted candidate leaked: {answer}");
+    assert!(answer.contains(approval_id), "{answer}");
+    assert!(answer.contains("正式报名确认"), "{answer}");
+    assert!(answer.contains("send_email"), "{answer}");
+    assert!(answer.contains("待审批，尚未执行"), "{answer}");
+    assert!(answer.contains("批准前不会自动执行"), "{answer}");
+    assert!(
+        !answer.contains("PRIVATE_BODY_MARKER_DO_NOT_LEAK"),
+        "preview body leaked into pending approval reply: {answer}"
+    );
+    // Trusted assistant messages persisted in session history must not contain raw preview body.
+    let (_, history) = SessionStore::new(&rig.db).active(&sid).unwrap();
+    let assistant_msgs: Vec<_> = history
+        .iter()
+        .filter(|row| row.message.role == Role::Assistant && row.message.tool_calls.is_empty())
+        .map(|row| row.message.text_content())
+        .collect();
+    assert!(!assistant_msgs.is_empty());
+    for msg in &assistant_msgs {
+        assert!(
+            !msg.contains("PRIVATE_BODY_MARKER_DO_NOT_LEAK"),
+            "preview body leaked into trusted session history: {msg}"
+        );
+    }
+}
+
+#[test]
+fn approval_approved_and_executed_resumes_original_goal_without_remediation() {
+    let rig = rig_with_email_exec();
+    let model = Arc::new(ScriptedModel::ok(
+        "m",
+        vec![
+            // Turn 1: queue approval, pass Turn 1 self-check, finish pending approval.
+            ChatResponse::calls(vec![call(
+                "1",
+                "propose_email",
+                json!({
+                    "to": ["ops@example.com"],
+                    "subject": "变更配置",
+                    "body": "PRIVATE_EXEC_BODY_MARKER"
+                }),
+            )]),
+            ChatResponse::text("已提交审批。"),
+            ChatResponse::text("已提交审批，等待批准。"),
+            // Turn 2 (after approval approved & executed): model attempts early finish,
+            // self-check fires with the ORIGINAL goal and executed approval record.
+            ChatResponse::text("已完成。"),
+            ChatResponse::text("已按要求核对两项详情并完成。"),
+        ],
+    ));
+    let router = Router::single(model.clone());
+    let agent = Agent {
+        db: &rig.db,
+        router: &router,
+        tools: &rig.tools,
+        executors: &rig.exec,
+        gate: &rig.gate,
+        config: AgentConfig {
+            completeness_check: true,
+            verification_remediation: false,
+            ..Default::default()
+        },
+    };
+    let now = hatch_core::time::now();
+    let sid = SessionStore::new(&rig.db).create("t", &now).unwrap();
+    let mut task = hatch_agent::TaskEvidence::default();
+    let original_goal = "修改配置并执行后分别打开两项详情核对实际值";
+
+    let first = agent
+        .run_task_turn(&sid, original_goal, &now, Default::default(), &mut task)
+        .unwrap();
+    assert_eq!(first.approvals.len(), 1);
+    let approval_id = first.approvals[0].clone();
+    ApprovalQueue::new(&rig.db)
+        .decide(&approval_id, true, "approved in test", &now)
+        .unwrap();
+    assert!(matches!(
+        hatch_tools::execute_approved(&rig.db, &rig.exec, &approval_id, &now).unwrap(),
+        hatch_tools::ExecOutcome::Executed(_)
+    ));
+
+    let resume_input = "审批结果：已批准并执行。需要执行结果时可以用 approval_status 查询。请继续。";
+    let second = agent
+        .run_task_turn(&sid, resume_input, &now, Default::default(), &mut task)
+        .unwrap();
+    assert_eq!(second.stop, StopReason::Answered);
+    assert_eq!(second.answer.as_deref(), Some("已按要求核对两项详情并完成。"));
+
+    let self_checks: Vec<String> = user_texts(&model)
+        .into_iter()
+        .filter(|t| t.contains("System self-check"))
+        .collect();
+    assert!(self_checks.len() >= 2, "expected Turn 1 and Turn 2 self-checks");
+    for msg in &self_checks {
+        assert!(
+            !msg.contains("PRIVATE_EXEC_BODY_MARKER"),
+            "raw approval arguments leaked into self-check: {msg}"
+        );
+    }
+    let first_note = &self_checks[0];
+    assert!(first_note.contains(&approval_id), "{first_note}");
+    assert!(first_note.contains("待审批，尚未执行"), "{first_note}");
+    let note = self_checks.last().unwrap();
+    assert!(note.contains(original_goal), "self-check lost original goal: {note}");
+    assert!(!note.contains("User request: \"审批结果"), "{note}");
+    assert!(note.contains(&approval_id), "{note}");
+    assert!(note.contains("已批准并执行"), "{note}");
+    assert!(!note.contains("No action recorded"), "{note}");
+}
+
+#[test]
+fn approval_rejected_marks_unexecuted_and_preserves_original_goal() {
+    let rig = rig();
+    let model = Arc::new(ScriptedModel::ok(
+        "m",
+        vec![
+            ChatResponse::calls(vec![call(
+                "1",
+                "propose_email",
+                json!({
+                    "to": ["ops@example.com"],
+                    "subject": "变更配置",
+                    "body": "修改 main.ini"
+                }),
+            )]),
+            ChatResponse::text("已提交审批。"),
+            ChatResponse::text("已提交审批，等待批准。"),
+            ChatResponse::text("已收到拒绝。"),
+            ChatResponse::text("审批被拒绝，配置未修改。"),
+        ],
+    ));
+    let router = Router::single(model.clone());
+    let agent = Agent {
+        db: &rig.db,
+        router: &router,
+        tools: &rig.tools,
+        executors: &rig.exec,
+        gate: &rig.gate,
+        config: AgentConfig {
+            completeness_check: true,
+            verification_remediation: false,
+            ..Default::default()
+        },
+    };
+    let now = hatch_core::time::now();
+    let sid = SessionStore::new(&rig.db).create("t", &now).unwrap();
+    let mut task = hatch_agent::TaskEvidence::default();
+    let original_goal = "修改配置并核对两项详情";
+
+    let first = agent
+        .run_task_turn(&sid, original_goal, &now, Default::default(), &mut task)
+        .unwrap();
+    let approval_id = first.approvals[0].clone();
+    ApprovalQueue::new(&rig.db)
+        .decide(&approval_id, false, "rejected in test", &now)
+        .unwrap();
+
+    let second = agent
+        .run_task_turn(&sid, "审批结果：已拒绝。请继续。", &now, Default::default(), &mut task)
+        .unwrap();
+    assert_eq!(second.stop, StopReason::Answered);
+    assert_eq!(second.answer.as_deref(), Some("审批被拒绝，配置未修改。"));
+
+    let note = user_texts(&model)
+        .into_iter()
+        .rev()
+        .find(|t| t.contains("System self-check"))
+        .expect("completeness self-check should fire on resumed turn");
+    assert!(note.contains(original_goal), "{note}");
+    assert!(note.contains(&approval_id), "{note}");
+    assert!(note.contains("未执行，状态 rejected"), "{note}");
+    assert!(!note.contains("已批准并执行"), "{note}");
+}
+
+#[test]
+fn multi_round_approvals_preserve_initial_goal_and_all_approval_records() {
+    let rig = rig_with_email_exec();
+    let model = Arc::new(ScriptedModel::ok(
+        "m",
+        vec![
+            // Turn 1: queue approval #1
+            ChatResponse::calls(vec![call(
+                "1",
+                "propose_email",
+                json!({"to": ["a@example.com"], "subject": "第一步", "body": "body1"}),
+            )]),
+            ChatResponse::text("第一步已提交审批。"),
+            ChatResponse::text("等待第一步审批。"),
+            // Turn 2: queue approval #2
+            ChatResponse::calls(vec![call(
+                "2",
+                "propose_email",
+                json!({"to": ["b@example.com"], "subject": "第二步", "body": "body2"}),
+            )]),
+            ChatResponse::text("第二步已提交审批。"),
+            ChatResponse::text("等待第二步审批。"),
+            // Turn 3: final resume self-check must still carry Turn 1's initial goal + both approvals
+            ChatResponse::text("两步都完成了。"),
+            ChatResponse::text("两步均已核对完成。"),
+        ],
+    ));
+    let router = Router::single(model.clone());
+    let agent = Agent {
+        db: &rig.db,
+        router: &router,
+        tools: &rig.tools,
+        executors: &rig.exec,
+        gate: &rig.gate,
+        config: AgentConfig {
+            completeness_check: true,
+            verification_remediation: false,
+            ..Default::default()
+        },
+    };
+    let now = hatch_core::time::now();
+    let sid = SessionStore::new(&rig.db).create("t", &now).unwrap();
+    let mut task = hatch_agent::TaskEvidence::default();
+    let initial_goal = "依次发送两封确认邮件并在全部执行后核对回执";
+
+    let t1 = agent
+        .run_task_turn(&sid, initial_goal, &now, Default::default(), &mut task)
+        .unwrap();
+    let apr1 = t1.approvals[0].clone();
+    ApprovalQueue::new(&rig.db).decide(&apr1, true, "ok", &now).unwrap();
+    assert!(matches!(
+        hatch_tools::execute_approved(&rig.db, &rig.exec, &apr1, &now).unwrap(),
+        hatch_tools::ExecOutcome::Executed(_)
+    ));
+
+    let t2 = agent
+        .run_task_turn(&sid, "审批结果：第一步已批准并执行。请继续。", &now, Default::default(), &mut task)
+        .unwrap();
+    let apr2 = t2.approvals[0].clone();
+    ApprovalQueue::new(&rig.db).decide(&apr2, true, "ok", &now).unwrap();
+    assert!(matches!(
+        hatch_tools::execute_approved(&rig.db, &rig.exec, &apr2, &now).unwrap(),
+        hatch_tools::ExecOutcome::Executed(_)
+    ));
+
+    let t3 = agent
+        .run_task_turn(&sid, "审批结果：第二步已批准并执行。请继续。", &now, Default::default(), &mut task)
+        .unwrap();
+    assert_eq!(t3.stop, StopReason::Answered);
+    assert_eq!(t3.answer.as_deref(), Some("两步均已核对完成。"));
+
+    let note = user_texts(&model)
+        .into_iter()
+        .rev()
+        .find(|t| t.contains("System self-check"))
+        .expect("completeness self-check should fire on final resumed turn");
+    assert!(note.contains(initial_goal), "{note}");
+    assert!(note.contains(&apr1), "{note}");
+    assert!(note.contains(&apr2), "{note}");
+}
