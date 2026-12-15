@@ -25,11 +25,18 @@ pub(crate) struct Decision {
     pub pending: usize,
 }
 
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) struct DirectEffect {
     pub key: Option<String>,
     pub tool: String,
     pub arguments: serde_json::Value,
     pub output: String,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub(crate) enum TaskEffect {
+    Direct(DirectEffect),
+    Approval(String),
 }
 
 /// Everything the turn-end verification needs besides the agent and
@@ -40,7 +47,7 @@ pub(crate) struct CheckInput<'a> {
     pub goal: &'a str,
     pub task_approvals: &'a [String],
     pub candidate: &'a str,
-    pub direct_effects: &'a [DirectEffect],
+    pub task_effects: &'a [TaskEffect],
     pub reads_before_reminder: usize,
     pub remediating: bool,
     pub remediation_keys: &'a [String],
@@ -324,7 +331,7 @@ pub(crate) fn check(
     let CheckInput {
         session,
         turn_id,
-        direct_effects,
+        task_effects,
         remediating,
         remediation_keys,
         prior_readbacks,
@@ -333,6 +340,13 @@ pub(crate) fn check(
         cancel,
         ..
     } = *input;
+    let direct_effects: Vec<&DirectEffect> = task_effects
+        .iter()
+        .filter_map(|e| match e {
+            TaskEffect::Direct(d) => Some(d),
+            TaskEffect::Approval(_) => None,
+        })
+        .collect();
     let owner = format!("chat:{session}");
     let store = VerificationStore::new(agent.db);
     // Keep historical evidence for effects that ran or may have run. Only
@@ -386,6 +400,8 @@ pub(crate) fn check(
     let mut blockers: Vec<crate::verification_remediation::Blocker> = Vec::new();
     use crate::verification_remediation::{Blocker, BlockerKind};
     let mut pending_approvals: Vec<&Approval> = Vec::new();
+    let mut unverified_approvals: HashMap<String, ReconsideredEffect> = HashMap::new();
+    let mut unverified_approval_order: Vec<String> = Vec::new();
     let mut semantic_evidence = Vec::new();
     let mut resumed_observations = Vec::new();
     for a in &approvals {
@@ -442,6 +458,16 @@ pub(crate) fn check(
             continue;
         }
         let mut latest = store.latest(&owner, 0, id)?;
+        if latest.as_ref().is_some_and(|r| {
+            r.verdict == Verdict::Pass
+                && r.checks
+                    .iter()
+                    .any(|c| c.rule == "remediation-semantic-v1")
+        }) {
+            // This approval already passed independent semantic verification
+            // (and historical acceptance does not expire with freshness).
+            continue;
+        }
         if !latest.as_ref().is_some_and(|r| r.accepted()) {
             for attempt in record.attempts + 1..=MAX_OBSERVATIONS {
                 cancel.check()?;
@@ -511,6 +537,30 @@ pub(crate) fn check(
                     },
                 ));
             }
+            if r.verdict == Verdict::NotApplicable
+                && a.class == hatch_policy::ActionClass::BrowserSubmit
+                && a.payload_intact()
+                && mode == VerificationMode::Enforce
+                && (report.approvals.contains(id) || input.task_approvals.contains(id))
+            {
+                // External browser submissions have no deterministic L1
+                // independent readback executor; route them through the same
+                // post-action readback + semantic verification gate as direct
+                // state-changing effects until a Pass report is persisted.
+                // Never pass raw `a.payload` (may contain form values, URLs,
+                // or screenshot paths) into the grader rubric.
+                unverified_approval_order.push(id.clone());
+                unverified_approvals.insert(
+                    id.clone(),
+                    ReconsideredEffect {
+                        tool: a.kind.clone(),
+                        arguments: minimal_approval_action(a),
+                        status: "executed".into(),
+                        output: record.output.clone(),
+                        key: Some(id.clone()),
+                    },
+                );
+            }
             if r.verdict == Verdict::Pass && a.payload_intact()
                 && (report.approvals.contains(id) || input.task_approvals.contains(id))
             {
@@ -568,16 +618,13 @@ pub(crate) fn check(
             blockers.push(Blocker::new(BlockerKind::MissingReport, format!("审批 {id} 没有验证报告")));
         }
     }
-    // Preserve execution order. Only observations after the last direct
-    // write are eligible. A pending approval still prevents completion.
+    // Preserve execution order. Only observations after the last write
+    // (`after_effect_count == total_executed`) are eligible final readbacks.
+    // A pending approval still prevents completion.
     let pending = pending_approvals.len();
-    let readbacks = eligible_readbacks(readbacks, input.reads_before_reminder);
-    let recheck = (remediating || !direct_effects.is_empty())
-        && !readbacks.is_empty()
-        && pending == 0
-        && agent.router.remaining_calls().is_none_or(|n| n > agent.config.reserved_model_calls)
-        && VerificationMode::configured()? == VerificationMode::Enforce;
-    let mut reconsidered: Vec<ReconsideredEffect> = Vec::new();
+    let has_unverified_approval = !unverified_approvals.is_empty();
+    let enforce = VerificationMode::configured()? == VerificationMode::Enforce;
+    let mut historical_direct: Vec<ReconsideredEffect> = Vec::new();
     for (key, _, record) in store.records(&owner)? {
         if key.starts_with("direct:") && record.mode == VerificationMode::Enforce {
             let in_task = direct_effects.iter().any(|d| d.key.as_deref() == Some(key.as_str()));
@@ -590,15 +637,16 @@ pub(crate) fn check(
             {
                 continue;
             }
-            if recheck && matches!(record.phase.as_str(), "executed" | "verified") && covered {
-                // Task actions (including unrecorded actions) are appended
-                // together below, in the order the agent executed them.
+            if matches!(record.phase.as_str(), "executed" | "verified") && covered {
                 if in_task {
+                    continue;
+                }
+                if pending > 0 {
                     continue;
                 }
                 let contract: serde_json::Value =
                     serde_json::from_str(&record.contract).unwrap_or(serde_json::Value::Null);
-                reconsidered.push(ReconsideredEffect {
+                historical_direct.push(ReconsideredEffect {
                     tool: contract
                         .get("tool")
                         .and_then(|v| v.as_str())
@@ -621,28 +669,102 @@ pub(crate) fn check(
             ));
         }
     }
-    if !recheck && VerificationMode::configured()? == VerificationMode::Enforce {
-        blockers.extend(direct_effects.iter().map(|d| {
-            Blocker::with_key(
-                BlockerKind::DirectEffect,
-                format!("{} 缺少独立验收证据", d.tool),
-                d.key.clone(),
-            )
-        }));
-    }
-    if recheck && blockers.is_empty() {
-        let historical_count = reconsidered.len();
-        for d in direct_effects {
-            reconsidered.push(ReconsideredEffect {
+    // Assemble all task effects in their true execution order:
+    // historical direct effects first, then task_effects (interleaving direct
+    // writes and executed approvals in execution order), then any remaining
+    // unverified approvals not yet present in task_effects.
+    let historical_direct_count = historical_direct.len();
+    let mut ordered_effects: Vec<ReconsideredEffect> = historical_direct;
+    let mut placed_approvals: HashSet<String> = HashSet::new();
+    for effect in task_effects {
+        match effect {
+            TaskEffect::Direct(d) => ordered_effects.push(ReconsideredEffect {
                 tool: d.tool.clone(),
                 arguments: d.arguments.clone(),
                 status: "executed".into(),
                 output: d.output.clone(),
                 key: d.key.clone(),
-            });
+            }),
+            TaskEffect::Approval(id) => {
+                if let Some(u) = unverified_approvals.remove(id) {
+                    placed_approvals.insert(id.clone());
+                    ordered_effects.push(u);
+                }
+            }
         }
-        let total_executed = reconsidered.len();
-        let mut items: Vec<_> = reconsidered.iter().enumerate().map(|(index, effect)| {
+    }
+    for id in &unverified_approval_order {
+        if !placed_approvals.contains(id) {
+            if let Some(u) = unverified_approvals.remove(id) {
+                ordered_effects.push(u);
+            }
+        }
+    }
+    let total_executed = ordered_effects.len();
+
+    // Partition readbacks strictly by `after_effect_count == total_executed` so
+    // an observation captured before the latest write can never count as final
+    // post-write evidence, even across remediation + approval boundaries.
+    let raw_readbacks = eligible_readbacks(readbacks, input.reads_before_reminder);
+    let mut final_readbacks = Vec::new();
+    let mut demoted_readbacks = Vec::new();
+    for mut obs in raw_readbacks {
+        if let Some(count) = &mut obs.after_effect_count {
+            *count += historical_direct_count;
+            if *count < total_executed {
+                if !obs
+                    .source
+                    .starts_with(crate::independent_grader::PRE_WRITE_READ_PREFIX)
+                {
+                    obs.source = format!(
+                        "{}{}",
+                        crate::independent_grader::PRE_WRITE_READ_PREFIX,
+                        obs.source
+                    );
+                }
+                demoted_readbacks.push(obs);
+                continue;
+            }
+        }
+        final_readbacks.push(obs);
+    }
+    for (index, obs) in final_readbacks.iter_mut().enumerate() {
+        obs.id = format!("read-{}", index + 1);
+    }
+
+    let recheck = (remediating || !direct_effects.is_empty() || has_unverified_approval || historical_direct_count > 0)
+        && !final_readbacks.is_empty()
+        && pending == 0
+        && agent.router.remaining_calls().is_none_or(|n| n > agent.config.reserved_model_calls)
+        && enforce;
+
+    if !recheck && pending == 0 && enforce {
+        for effect in &ordered_effects {
+            let is_direct = effect
+                .key
+                .as_deref()
+                .is_none_or(|k| k.starts_with("direct:"));
+            if is_direct {
+                blockers.push(Blocker::with_key(
+                    BlockerKind::DirectEffect,
+                    format!("{} 缺少独立验收证据", effect.tool),
+                    effect.key.clone(),
+                ));
+            } else {
+                blockers.push(Blocker::with_key(
+                    BlockerKind::Readback,
+                    format!(
+                        "{} 审批 {} 缺少执行后独立回读验收证据",
+                        effect.tool,
+                        effect.key.as_deref().unwrap_or("")
+                    ),
+                    effect.key.clone(),
+                ));
+            }
+        }
+    }
+    if recheck && blockers.is_empty() {
+        let mut items: Vec<_> = ordered_effects.iter().enumerate().map(|(index, effect)| {
             let action = serde_json::json!({"tool": effect.tool, "arguments": effect.arguments});
             AcceptanceItem::Nl {
                 id: format!("effect-{}", index + 1),
@@ -672,11 +794,15 @@ pub(crate) fn check(
         let mut prior = eligible_prior_readbacks(prior_readbacks);
         for obs in &mut prior {
             if let Some(count) = &mut obs.after_effect_count {
-                *count += historical_count;
+                *count += historical_direct_count;
             }
         }
+        prior.extend(demoted_readbacks);
+        for (index, obs) in prior.iter_mut().enumerate() {
+            obs.id = format!("pre-read-{}", index + 1);
+        }
         let mut required_evidence = Vec::new();
-        for (index, effect) in reconsidered.iter().enumerate() {
+        for (index, effect) in ordered_effects.iter().enumerate() {
             required_evidence.push(crate::independent_grader::GraderEvidence {
                 id: format!("exec-{}", index + 1),
                 source: crate::independent_grader::EXECUTION_RECORD_SOURCE.into(),
@@ -690,13 +816,7 @@ pub(crate) fn check(
                 }),
             });
         }
-        let mut post_reads = readbacks;
-        for obs in &mut post_reads {
-            if let Some(count) = &mut obs.after_effect_count {
-                *count += historical_count;
-            }
-        }
-        required_evidence.extend(post_reads);
+        required_evidence.extend(final_readbacks);
         required_evidence.extend(resumed_observations);
         let mut evidence = fit_prior_readbacks(
             prior,
@@ -714,7 +834,7 @@ pub(crate) fn check(
                 // of re-blocking on their executed records.
                 let grade_step = report.verification.last()
                     .map(|r| r.step_id.clone()).unwrap_or_default();
-                for key in reconsidered.iter().filter_map(|e| e.key.as_ref()) {
+                for key in ordered_effects.iter().filter_map(|e| e.key.as_ref()) {
                     if let Some(record) = store.get(&owner, 0, key)? {
                         if matches!(record.phase.as_str(), "executed" | "verified") {
                             let check = EvidenceCheck {
@@ -787,6 +907,30 @@ pub(crate) fn check(
         blockers,
         pending,
     })
+}
+
+fn minimal_approval_action(a: &Approval) -> serde_json::Value {
+    let mut obj = serde_json::Map::new();
+    obj.insert("approval_id".into(), serde_json::json!(a.id));
+    obj.insert("kind".into(), serde_json::json!(a.kind));
+    let title = clip_inline(&hatch_core::secrets::redact(&a.title), MAX_PENDING_TITLE_CHARS);
+    if !title.is_empty() {
+        obj.insert("title".into(), serde_json::json!(title));
+    }
+    if let Some(session) = a
+        .payload
+        .get("session")
+        .and_then(|v| v.as_str())
+        .filter(|s| {
+            !s.is_empty()
+                && s.len() <= 64
+                && s.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+        })
+    {
+        obj.insert("session".into(), serde_json::json!(session));
+    }
+    serde_json::Value::Object(obj)
 }
 
 const MAX_PENDING_APPROVAL_LINES: usize = 8;

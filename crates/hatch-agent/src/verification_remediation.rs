@@ -163,9 +163,12 @@ pub fn evaluate(blockers: &[Blocker], trigger: &Trigger) -> Decision {
         return Decision::Skip(SkipReason::InsufficientSteps);
     }
     if let Some(left) = trigger.remaining_calls {
-        // Allow a read, a final answer and, for direct actions, an isolated grade.
-        let direct = blockers.iter().any(|b| b.kind == BlockerKind::DirectEffect);
-        let required = if direct { 3 } else { 2 };
+        // Allow a read, a final answer and, for effects needing semantic verification, an isolated grade.
+        let needs_grade = blockers.iter().any(|b| {
+            matches!(b.kind, BlockerKind::DirectEffect | BlockerKind::Semantic)
+                || (b.kind == BlockerKind::Readback && b.key.is_some())
+        });
+        let required = if needs_grade { 3 } else { 2 };
         if left.saturating_sub(trigger.reserved_calls) < required {
             return Decision::Skip(SkipReason::InsufficientCalls);
         }
@@ -378,5 +381,49 @@ mod tests {
         assert!(note.contains("browser_click 缺少独立验收证据"));
         assert!(note.contains("Do not repeat actions that already took effect"));
         assert!(note.chars().count() <= MAX_NOTE_CHARS);
+    }
+
+    #[test]
+    fn semantic_and_keyed_readback_blockers_reserve_three_calls_for_regrade() {
+        let semantic = vec![Blocker::new(BlockerKind::Semantic, "missing detail check")];
+        let keyed_readback = vec![Blocker::with_key(
+            BlockerKind::Readback,
+            "browser_click 缺少回读",
+            Some("apr_1".into()),
+        )];
+        let plain_readback = vec![Blocker::new(BlockerKind::Readback, "l1 failed")];
+
+        for b in [&semantic, &keyed_readback] {
+            assert_eq!(
+                evaluate(
+                    b,
+                    &Trigger {
+                        remaining_calls: Some(2),
+                        ..trigger()
+                    }
+                ),
+                Decision::Skip(SkipReason::InsufficientCalls)
+            );
+            assert_eq!(
+                evaluate(
+                    b,
+                    &Trigger {
+                        remaining_calls: Some(3),
+                        ..trigger()
+                    }
+                ),
+                Decision::Remediate
+            );
+        }
+        assert_eq!(
+            evaluate(
+                &plain_readback,
+                &Trigger {
+                    remaining_calls: Some(2),
+                    ..trigger()
+                }
+            ),
+            Decision::Remediate
+        );
     }
 }

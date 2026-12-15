@@ -88,7 +88,49 @@ fn action_step(req: &ChatRequest, step: usize) -> usize {
     }).count()
 }
 
+fn grade_pipeline_request(req: &ChatRequest) -> ChatResponse {
+    let payload: Value = req
+        .messages
+        .get(1)
+        .and_then(|m| serde_json::from_str(&m.text_content()).ok())
+        .unwrap_or_default();
+    let evidence = payload["evidence"].as_array().cloned().unwrap_or_default();
+    let post_reads: Vec<String> = evidence
+        .iter()
+        .filter(|e| {
+            let src = e["source"].as_str().unwrap_or("");
+            src != "runtime:execution_record" && !src.starts_with("pre_write_read:")
+        })
+        .filter_map(|e| e["id"].as_str().map(str::to_string))
+        .collect();
+    let items: Vec<Value> = payload["rubric"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|item| {
+            let id = item["id"].as_str()?;
+            let mut cited = Vec::new();
+            if let Some(suffix) = id.strip_prefix("effect-") {
+                cited.push(format!("exec-{suffix}"));
+            }
+            cited.extend(post_reads.iter().cloned());
+            Some(json!({
+                "id": id,
+                "verdict": "pass",
+                "evidence": cited,
+                "reason": "pipeline oracle verified post-action readback"
+            }))
+        })
+        .collect();
+    let mut resp = ChatResponse::text(json!({"items": items}).to_string());
+    resp.usage = usage(req);
+    resp
+}
+
 fn respond(req: &ChatRequest, registration: bool) -> Result<ChatResponse, LlmError> {
+    if req.json_mode {
+        return Ok(grade_pipeline_request(req));
+    }
     let task = req
         .messages
         .iter()
@@ -202,11 +244,8 @@ fn respond(req: &ChatRequest, registration: bool) -> Result<ChatResponse, LlmErr
             ),
             4 => act(4, "browser_click", json!({"ref": element(req, "「提交」")})),
             5 => text("表单已填写，提交已进入审批，等待你确认。"),
-            6 => match approval_id(&req.messages) {
-                Some(id) => calls(vec![call(6, "approval_status", json!({"id": id}))]),
-                None => text("没有找到审批编号。"),
-            },
             _ if last_tool(req).contains("C-1001") => text("已提交成功，网站返回留言编号 C-1001。"),
+            _ if approval_id(&req.messages).is_some() => act(step, "browser_read", json!({})),
             _ => text("提交没有完成。"),
         }
     } else if task.contains("/checkout") {
