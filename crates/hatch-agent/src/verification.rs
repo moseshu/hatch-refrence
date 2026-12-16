@@ -96,13 +96,33 @@ pub(crate) struct CheckInput<'a> {
     pub cancel: &'a CancelToken,
 }
 
-const MAX_PRIOR_READBACKS: usize = 6;
+/// Pre-write observations kept for grading. Constraint sources (rules,
+/// policies, shipping terms) are usually read first and form inputs
+/// last, so recency alone drops exactly the evidence a final answer's
+/// compliance claims rest on. Selection therefore never prefers recent
+/// reads over early ones: past the count bound the middle of the run is
+/// dropped, and under byte pressure every read shrinks together.
+const MAX_PRIOR_READBACKS: usize = 24;
+/// Reads at the start of the run kept when the count bound applies; the
+/// rest of the bound goes to the most recent reads.
+const EARLY_PRIOR_READBACKS: usize = 8;
 const MAX_EXEC_OUTPUT_CHARS: usize = 2048;
 const MAX_PRIOR_READ_CHARS: usize = 2048;
-const MIN_PRIOR_READ_BUDGET_BYTES: usize = 256;
+/// Shared character budget for all pre-write observations, split so
+/// short reads keep their full text and long ones share the rest.
+const MAX_PRIOR_READ_TOTAL_CHARS: usize = 24 * 1024;
+/// Payload pressure never cuts a read below this; a read that cannot get
+/// this much room is dropped rather than kept as an unreadable fragment.
+const MIN_CLIPPED_PRIOR_READ_CHARS: usize = 256;
 
+/// Fit the (already bounded) pre-write observations into the grader's
+/// payload limit next to the required evidence. When they do not all fit,
+/// every read is shrunk toward one shared cap, short ones kept whole,
+/// instead of dropping the oldest. Only when even every read cut to
+/// [`MIN_CLIPPED_PRIOR_READ_CHARS`] does not fit are reads dropped, from
+/// the middle of the run. Required evidence is never touched.
 fn fit_prior_readbacks(
-    mut prior: Vec<crate::independent_grader::GraderEvidence>,
+    prior: Vec<crate::independent_grader::GraderEvidence>,
     goal: &str,
     items: &[AcceptanceItem],
     required_evidence: &[crate::independent_grader::GraderEvidence],
@@ -121,64 +141,67 @@ fn fit_prior_readbacks(
             AcceptanceItem::Predicate { .. } => unreachable!("recheck builds Nl items only"),
         })
         .collect();
-    let payload_bytes = |evidence: &[crate::independent_grader::GraderEvidence]| -> usize {
-        crate::independent_grader::payload_text(goal, &rubric, evidence, candidate).len()
+    let fits = |kept: &[crate::independent_grader::GraderEvidence]| -> bool {
+        let mut combined = kept.to_vec();
+        combined.extend(required_evidence.iter().cloned());
+        crate::independent_grader::payload_text(goal, &rubric, &combined, candidate).len()
+            <= crate::independent_grader::MAX_PAYLOAD_BYTES
     };
-    let base_bytes = payload_bytes(required_evidence);
-    let mut remaining = crate::independent_grader::MAX_PAYLOAD_BYTES.saturating_sub(base_bytes);
-    if remaining == 0 {
-        return Vec::new();
-    }
-    // Prefer the most recent pre-write observations when budget is tight.
-    let mut kept = Vec::new();
-    for mut obs in prior.drain(..).rev() {
-        let entry_bytes = serde_json::to_string(&obs).unwrap_or_default().len() + 1;
-        if entry_bytes <= remaining {
-            remaining -= entry_bytes;
-            kept.push(obs);
-            continue;
-        }
-        if remaining >= MIN_PRIOR_READ_BUDGET_BYTES {
-            if let Some(text) = obs.value.as_str().map(str::to_owned) {
-                let mut lo = 0usize;
-                let mut hi = text.chars().count();
-                let mut best: Option<(String, usize)> = None;
-                while lo <= hi {
-                    let mid = (lo + hi) / 2;
-                    let candidate_text = clip_head_tail(&text, mid);
-                    obs.value = serde_json::Value::String(candidate_text.clone());
-                    let bytes = serde_json::to_string(&obs).unwrap_or_default().len() + 1;
-                    if bytes <= remaining {
-                        best = Some((candidate_text, bytes));
-                        lo = mid + 1;
-                    } else if mid == 0 {
-                        break;
-                    } else {
-                        hi = mid - 1;
-                    }
-                }
-                if let Some((fitted_text, bytes)) = best {
-                    if !fitted_text.is_empty() {
-                        obs.value = serde_json::Value::String(fitted_text);
-                        remaining = remaining.saturating_sub(bytes);
-                        kept.push(obs);
-                    }
-                }
-            }
-        }
-    }
-    kept.reverse();
-    loop {
+    let renumber = |mut kept: Vec<crate::independent_grader::GraderEvidence>| {
         for (index, obs) in kept.iter_mut().enumerate() {
             obs.id = format!("pre-read-{}", index + 1);
         }
-        let mut combined = kept.clone();
-        combined.extend(required_evidence.iter().cloned());
-        if payload_bytes(&combined) <= crate::independent_grader::MAX_PAYLOAD_BYTES || kept.is_empty() {
-            return kept;
-        }
-        kept.remove(0);
+        kept
+    };
+    let prior = renumber(prior);
+    if fits(&prior) {
+        return prior;
     }
+    if !fits(&[]) {
+        return Vec::new();
+    }
+    // Every text read shrinks toward one shared cap, never below the floor;
+    // a read already within its cap (or the floor) stays whole.
+    let shrink = |pool: &[crate::independent_grader::GraderEvidence], total: usize| {
+        let lengths: Vec<usize> = pool
+            .iter()
+            .map(|o| o.value.as_str().map_or(0, |t| t.chars().count()))
+            .collect();
+        let caps = share_char_budget(&lengths, total, usize::MAX);
+        let kept = pool
+            .iter()
+            .zip(caps)
+            .map(|(obs, cap)| {
+                let mut obs = obs.clone();
+                if let Some(text) = obs.value.as_str() {
+                    let clipped = clip_head_tail(text, cap.max(MIN_CLIPPED_PRIOR_READ_CHARS));
+                    obs.value = serde_json::Value::String(clipped);
+                }
+                obs
+            })
+            .collect();
+        renumber(kept)
+    };
+    // When even the floor does not fit, drop from the middle of the run so
+    // the earliest and the latest reads survive longest.
+    let mut pool = prior;
+    while !pool.is_empty() && !fits(&shrink(&pool, 0)) {
+        pool.remove(pool.len() / 2);
+    }
+    if pool.is_empty() {
+        return pool;
+    }
+    // Largest shared budget that fits.
+    let (mut lo, mut hi) = (0usize, pool.iter().map(|o| o.value.as_str().map_or(0, |t| t.chars().count())).sum::<usize>());
+    while lo < hi {
+        let mid = lo + (hi - lo + 1) / 2;
+        if fits(&shrink(&pool, mid)) {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    shrink(&pool, lo)
 }
 
 struct ReconsideredEffect {
@@ -208,29 +231,68 @@ fn eligible_readbacks(
     if has_new { evidence } else { Vec::new() }
 }
 
-/// Optional pre-write baseline observations. Never triggers grading on its own.
-fn eligible_prior_readbacks(
+/// Optional pre-write baseline observations still within the evidence TTL.
+/// Never triggers grading on its own.
+fn fresh_prior_readbacks(
     reads: &[(std::time::Instant, crate::independent_grader::GraderEvidence)],
 ) -> Vec<crate::independent_grader::GraderEvidence> {
     let now = std::time::Instant::now();
     let ttl = std::time::Duration::from_secs(hatch_plan::verification::MAX_EVIDENCE_AGE_SECS as u64);
-    let mut fresh: Vec<_> = reads
+    reads
         .iter()
         .filter(|(at, _)| now.checked_duration_since(*at).is_some_and(|age| age <= ttl))
         .map(|(_, observation)| observation.clone())
-        .collect();
-    if fresh.len() > MAX_PRIOR_READBACKS {
-        let drop_count = fresh.len() - MAX_PRIOR_READBACKS;
-        fresh.drain(..drop_count);
+        .collect()
+}
+
+/// Bound every pre-write observation of the task (carried-over baseline
+/// reads and readbacks demoted by a later write alike), in chronological
+/// order: past [`MAX_PRIOR_READBACKS`] the earliest
+/// [`EARLY_PRIOR_READBACKS`] and the most recent ones are kept, then all
+/// kept reads share [`MAX_PRIOR_READ_TOTAL_CHARS`].
+fn bound_prior_readbacks(
+    mut observations: Vec<crate::independent_grader::GraderEvidence>,
+) -> Vec<crate::independent_grader::GraderEvidence> {
+    if observations.len() > MAX_PRIOR_READBACKS {
+        let drop_count = observations.len() - MAX_PRIOR_READBACKS;
+        observations.drain(EARLY_PRIOR_READBACKS..EARLY_PRIOR_READBACKS + drop_count);
     }
-    for (index, observation) in fresh.iter_mut().enumerate() {
+    let lengths: Vec<usize> = observations
+        .iter()
+        .map(|o| o.value.as_str().map_or(0, |t| t.chars().count()))
+        .collect();
+    let caps = share_char_budget(&lengths, MAX_PRIOR_READ_TOTAL_CHARS, MAX_PRIOR_READ_CHARS);
+    for (index, observation) in observations.iter_mut().enumerate() {
         observation.id = format!("pre-read-{}", index + 1);
         if let Some(text) = observation.value.as_str() {
-            observation.value =
-                serde_json::Value::String(summarize_output(text, MAX_PRIOR_READ_CHARS));
+            observation.value = serde_json::Value::String(summarize_output(text, caps[index]));
         }
     }
-    fresh
+    observations
+}
+
+#[cfg(test)]
+fn eligible_prior_readbacks(
+    reads: &[(std::time::Instant, crate::independent_grader::GraderEvidence)],
+) -> Vec<crate::independent_grader::GraderEvidence> {
+    bound_prior_readbacks(fresh_prior_readbacks(reads))
+}
+
+/// Per-item character caps that fit `total`: items shorter than an even
+/// share keep their full length (up to `max_each`), and what they leave
+/// unused is split among the longer ones. Every item keeps some text, so
+/// no observation is dropped to make room for another.
+fn share_char_budget(lengths: &[usize], total: usize, max_each: usize) -> Vec<usize> {
+    let mut caps = vec![0; lengths.len()];
+    let mut order: Vec<usize> = (0..lengths.len()).collect();
+    order.sort_by_key(|&i| lengths[i]);
+    let mut remaining = total;
+    for (done, &i) in order.iter().enumerate() {
+        let share = remaining / (order.len() - done);
+        caps[i] = lengths[i].min(max_each).min(share);
+        remaining -= caps[i];
+    }
+    caps
 }
 
 const PRIORITY_OUTPUT_KEYS: &[&str] = &[
@@ -258,17 +320,26 @@ fn clip_head_tail(text: &str, max_chars: usize) -> String {
     if total <= max_chars {
         return text.to_string();
     }
-    if max_chars <= 32 {
+    // Size the kept text by the marker's real length, so a clipped result
+    // is exactly `max_chars` long and callers' minimum lengths hold. The
+    // marker's digit count depends on how much is omitted, which depends
+    // on the kept length: take the first consistent digit count (one
+    // exists, since the omitted count only grows with the digit count).
+    let marker = |omitted: usize| format!("\n...[truncated {omitted} chars]...\n");
+    let fixed = marker(0).chars().count() - 1;
+    let body = (1..=20).find_map(|digits| {
+        let body = max_chars.checked_sub(fixed + digits)?;
+        let omitted = total - body;
+        (omitted.to_string().len() == digits).then_some(body)
+    });
+    let Some(body) = body.filter(|&b| b > 0) else {
         return text.chars().take(max_chars).collect();
-    }
-    let marker_reserve = 32;
-    let body = max_chars.saturating_sub(marker_reserve);
+    };
     let head_len = (body * 3) / 5;
-    let tail_len = body.saturating_sub(head_len);
-    let omitted = total.saturating_sub(head_len + tail_len);
+    let tail_len = body - head_len;
     let head: String = text.chars().take(head_len).collect();
-    let tail: String = text.chars().skip(total.saturating_sub(tail_len)).collect();
-    format!("{head}\n...[truncated {omitted} chars]...\n{tail}")
+    let tail: String = text.chars().skip(total - tail_len).collect();
+    format!("{head}{}{tail}", marker(total - body))
 }
 
 fn compact_json_value(v: &serde_json::Value, string_cap: usize) -> serde_json::Value {
@@ -822,16 +893,16 @@ pub(crate) fn check(
                 "An omission or vague disclaimer cannot excuse an unsupported claim."
             ).into(),
         });
-        let mut prior = eligible_prior_readbacks(prior_readbacks);
+        let mut prior = fresh_prior_readbacks(prior_readbacks);
         for obs in &mut prior {
             if let Some(count) = &mut obs.after_effect_count {
                 *count += historical_direct_count;
             }
         }
+        // Demoted readbacks are later pre-write observations of the same
+        // task: bound them together with the baseline reads.
         prior.extend(demoted_readbacks);
-        for (index, obs) in prior.iter_mut().enumerate() {
-            obs.id = format!("pre-read-{}", index + 1);
-        }
+        let prior = bound_prior_readbacks(prior);
         let mut required_evidence = Vec::new();
         for (index, effect) in ordered_effects.iter().enumerate() {
             required_evidence.push(crate::independent_grader::GraderEvidence {
@@ -1472,7 +1543,11 @@ fn semantic_grade(
 #[cfg(test)]
 mod tests {
     use super::{
-        eligible_prior_readbacks, eligible_readbacks, format_pending_approvals, summarize_output,
+        bound_prior_readbacks, clip_head_tail, eligible_prior_readbacks, eligible_readbacks,
+        fit_prior_readbacks,
+        format_pending_approvals, share_char_budget, summarize_output, AcceptanceItem,
+        EARLY_PRIOR_READBACKS, MAX_PRIOR_READBACKS, MAX_PRIOR_READ_CHARS,
+        MAX_PRIOR_READ_TOTAL_CHARS, MIN_CLIPPED_PRIOR_READ_CHARS,
     };
     use crate::independent_grader::{GraderEvidence, PRE_WRITE_READ_PREFIX};
     use hatch_policy::{ActionClass, Approval, ApprovalStatus};
@@ -1563,7 +1638,7 @@ mod tests {
     }
 
     #[test]
-    fn prior_readbacks_drop_expired_and_cap_oldest() {
+    fn prior_readbacks_drop_expired_and_bound_the_middle() {
         let now = Instant::now();
         let old = now - Duration::from_secs(hatch_plan::verification::MAX_EVIDENCE_AGE_SECS as u64 + 1);
         let mut reads = vec![(
@@ -1587,11 +1662,180 @@ mod tests {
             ));
         }
         let kept = eligible_prior_readbacks(&reads);
-        assert_eq!(kept.len(), 6);
+        assert_eq!(kept.len(), 8, "expired dropped, all fresh kept");
         assert_eq!(kept[0].id, "pre-read-1");
-        assert_eq!(kept[0].value, "baseline-3");
-        assert_eq!(kept[5].id, "pre-read-6");
-        assert_eq!(kept[5].value, "baseline-8");
+        assert_eq!(kept[0].value, "baseline-1");
+        assert_eq!(kept[7].id, "pre-read-8");
+        assert_eq!(kept[7].value, "baseline-8");
+
+        for i in 9..=MAX_PRIOR_READBACKS + 2 {
+            reads.push((
+                now,
+                GraderEvidence {
+                    id: format!("pre-read-{i}"),
+                    source: format!("{PRE_WRITE_READ_PREFIX}read_calendar"),
+                    after_effect_count: Some(0),
+                    value: serde_json::json!(format!("baseline-{i}")),
+                },
+            ));
+        }
+        let kept = eligible_prior_readbacks(&reads);
+        assert_eq!(kept.len(), MAX_PRIOR_READBACKS);
+        // Past the bound the middle of the run goes: the earliest reads
+        // (where constraint sources usually are) and the latest both stay.
+        let values: Vec<_> = kept.iter().map(|o| o.value.as_str().unwrap().to_string()).collect();
+        assert_eq!(values[0], "baseline-1");
+        assert_eq!(values[EARLY_PRIOR_READBACKS - 1], format!("baseline-{EARLY_PRIOR_READBACKS}"));
+        assert_eq!(values[EARLY_PRIOR_READBACKS], format!("baseline-{}", EARLY_PRIOR_READBACKS + 3));
+        assert_eq!(values[MAX_PRIOR_READBACKS - 1], format!("baseline-{}", MAX_PRIOR_READBACKS + 2));
+        assert_eq!(kept[MAX_PRIOR_READBACKS - 1].id, format!("pre-read-{MAX_PRIOR_READBACKS}"));
+    }
+
+    const RULE: &str = "Policy page. Orders to zone North ship only on route K3; other routes do not serve North.";
+
+    fn pre_read(source: &str, text: String) -> GraderEvidence {
+        GraderEvidence {
+            id: "pre-read-0".into(),
+            source: format!("{PRE_WRITE_READ_PREFIX}{source}"),
+            after_effect_count: Some(0),
+            value: serde_json::json!(text),
+        }
+    }
+
+    fn long_page(label: &str) -> String {
+        format!("Title: {label}\nBody:\n{}", "Item details and controls. ".repeat(200))
+    }
+
+    /// An early constraint source (a policy page) must survive later page
+    /// views and form echoes, past the count bound too, and readbacks
+    /// demoted by a later write share the same bound and budget.
+    #[test]
+    fn early_constraint_read_survives_later_reads_and_shares_the_budget() {
+        let mut observations = vec![pre_read("browser_open", long_page("home")), pre_read("browser_open", RULE.into())];
+        for i in 0..MAX_PRIOR_READBACKS + 6 {
+            observations.push(pre_read("browser_open", long_page(&format!("item-{i}"))));
+        }
+        observations.push(pre_read("browser_select", "Selected \"2\" (not submitted yet)".into()));
+        // Demoted readbacks arrive raw (never summarized) and last.
+        observations.push(pre_read("browser_read", "Receipt view. ".repeat(4000)));
+
+        let kept = bound_prior_readbacks(observations);
+        assert_eq!(kept.len(), MAX_PRIOR_READBACKS);
+        let texts: Vec<&str> = kept.iter().map(|o| o.value.as_str().unwrap()).collect();
+        assert_eq!(texts[1], RULE, "policy read kept whole");
+        assert!(texts[MAX_PRIOR_READBACKS - 1].starts_with("Receipt view."), "latest demoted read kept");
+        let total: usize = texts.iter().map(|t| t.chars().count()).sum();
+        assert!(total <= MAX_PRIOR_READ_TOTAL_CHARS, "{total}");
+        assert!(texts.iter().all(|t| t.chars().count() <= MAX_PRIOR_READ_CHARS));
+        for (index, obs) in kept.iter().enumerate() {
+            assert_eq!(obs.id, format!("pre-read-{}", index + 1));
+        }
+    }
+
+    /// Under the 128KB payload limit, reads shrink together rather than
+    /// the oldest being dropped; required evidence is never cut.
+    #[test]
+    fn payload_pressure_shrinks_reads_instead_of_dropping_early_ones() {
+        let items = vec![AcceptanceItem::Nl { id: "final-answer".into(), expected: "check the answer".into() }];
+        let required = vec![GraderEvidence {
+            id: "exec-1".into(),
+            source: crate::independent_grader::EXECUTION_RECORD_SOURCE.into(),
+            after_effect_count: None,
+            value: serde_json::json!("x".repeat(crate::independent_grader::MAX_PAYLOAD_BYTES - 14_000)),
+        }];
+        let mut prior = vec![pre_read("browser_open", RULE.into())];
+        for i in 0..10 {
+            prior.push(pre_read("browser_open", format!("{}{}", long_page(&format!("item-{i}")), "y".repeat(2048))));
+        }
+        let fitted = fit_prior_readbacks(prior.clone(), "goal", &items, &required, "answer");
+        let mut combined = fitted.clone();
+        combined.extend(required.iter().cloned());
+        let rubric = vec![crate::independent_grader::RubricItem { id: "final-answer".into(), expected: "check the answer".into() }];
+        let bytes = crate::independent_grader::payload_text("goal", &rubric, &combined, "answer").len();
+        assert!(bytes <= crate::independent_grader::MAX_PAYLOAD_BYTES, "{bytes}");
+        assert_eq!(fitted.len(), prior.len(), "every read kept, clipped");
+        assert_eq!(fitted[0].value, RULE, "short early read kept whole");
+        assert!(fitted[1..].iter().all(|o| {
+            let n = o.value.as_str().unwrap().chars().count();
+            (MIN_CLIPPED_PRIOR_READ_CHARS..5000).contains(&n)
+        }));
+
+        // With almost no room, reads are dropped from the middle: the early
+        // policy read and the latest read stay, each at least the floor.
+        let tight = vec![GraderEvidence {
+            value: serde_json::json!("x".repeat(crate::independent_grader::MAX_PAYLOAD_BYTES - 1_500)),
+            ..required[0].clone()
+        }];
+        let fitted = fit_prior_readbacks(prior, "goal", &items, &tight, "answer");
+        assert!((2..11).contains(&fitted.len()), "{}", fitted.len());
+        assert_eq!(fitted[0].value, RULE);
+        assert!(fitted.last().unwrap().value.as_str().unwrap().contains("item-9"));
+        assert!(fitted[1..]
+            .iter()
+            .all(|o| o.value.as_str().unwrap().chars().count() >= MIN_CLIPPED_PRIOR_READ_CHARS));
+        for (index, obs) in fitted.iter().enumerate() {
+            assert_eq!(obs.id, format!("pre-read-{}", index + 1));
+        }
+    }
+
+    /// A clipped text is exactly the requested length: the kept body is
+    /// sized by the marker's real length (its digit count varies), so a
+    /// caller's minimum such as the 256-character floor always holds.
+    #[test]
+    fn clip_head_tail_hits_the_requested_length_exactly() {
+        for total in [257, 300, 999, 1000, 1001, 1026, 1027, 10_025, 10_027, 100_041] {
+            let text: String = "ab".repeat(total).chars().take(total).collect();
+            for max in [28, 40, 120, MIN_CLIPPED_PRIOR_READ_CHARS, 1000, 2048] {
+                let clipped = clip_head_tail(&text, max);
+                let expected = total.min(max);
+                assert_eq!(clipped.chars().count(), expected, "total={total} max={max}");
+            }
+        }
+        let utf8 = format!("开始{}结束", "测".repeat(3000));
+        let clipped = clip_head_tail(&utf8, MIN_CLIPPED_PRIOR_READ_CHARS);
+        assert_eq!(clipped.chars().count(), MIN_CLIPPED_PRIOR_READ_CHARS);
+        assert!(clipped.starts_with("开始") && clipped.ends_with("结束"));
+    }
+
+    /// Many long reads with little payload room (24 reads, about 8KB left):
+    /// every read the grader still sees keeps at least the floor.
+    #[test]
+    fn payload_pressure_never_clips_a_read_below_the_floor() {
+        let items = vec![AcceptanceItem::Nl { id: "final-answer".into(), expected: "check the answer".into() }];
+        let prior: Vec<_> = (0..MAX_PRIOR_READBACKS)
+            .map(|i| pre_read("browser_open", long_page(&format!("item-{i}"))))
+            .collect();
+        for room in [4_000, 8_200, 9_000, 12_000] {
+            let required = vec![GraderEvidence {
+                id: "exec-1".into(),
+                source: crate::independent_grader::EXECUTION_RECORD_SOURCE.into(),
+                after_effect_count: None,
+                value: serde_json::json!("x".repeat(crate::independent_grader::MAX_PAYLOAD_BYTES - room)),
+            }];
+            let fitted = fit_prior_readbacks(prior.clone(), "goal", &items, &required, "answer");
+            assert!(!fitted.is_empty(), "room={room}");
+            let shortest = fitted
+                .iter()
+                .map(|o| o.value.as_str().unwrap().chars().count())
+                .min()
+                .unwrap();
+            assert!(shortest >= MIN_CLIPPED_PRIOR_READ_CHARS, "room={room} shortest={shortest}");
+            assert!(fitted[0].value.as_str().unwrap().contains("item-0"), "earliest read kept");
+            assert!(fitted.last().unwrap().value.as_str().unwrap().contains(&format!("item-{}", MAX_PRIOR_READBACKS - 1)));
+        }
+    }
+
+    #[test]
+    fn char_budget_gives_short_items_full_text_and_splits_the_rest() {
+        assert_eq!(share_char_budget(&[10, 5000, 5000], 1000, 2048), vec![10, 495, 495]);
+        assert_eq!(share_char_budget(&[100, 200], 1000, 2048), vec![100, 200]);
+        assert_eq!(share_char_budget(&[5000, 5000], 100_000, 2048), vec![2048, 2048]);
+        assert_eq!(share_char_budget(&[], 1000, 2048), Vec::<usize>::new());
+        for n in 1..=MAX_PRIOR_READBACKS {
+            let caps = share_char_budget(&vec![9999; n], MAX_PRIOR_READ_TOTAL_CHARS, MAX_PRIOR_READ_CHARS);
+            assert!(caps.iter().sum::<usize>() <= MAX_PRIOR_READ_TOTAL_CHARS);
+            assert!(caps.iter().all(|&c| c >= MAX_PRIOR_READ_TOTAL_CHARS / MAX_PRIOR_READBACKS));
+        }
     }
 
     #[test]
