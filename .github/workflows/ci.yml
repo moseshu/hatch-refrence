@@ -67,6 +67,7 @@ jobs:
           cargo run --quiet -p hatch-cli -- eval --world eval/worlds/visual-documents --repeat 2
           cargo run --quiet -p hatch-cli -- eval --world eval/worlds/unfamiliar-tools
           cargo run --quiet -p hatch-cli -- eval --world eval/worlds/truthful-reporting
+          cargo run --quiet -p hatch-cli -- eval --world eval/worlds/mcp-tool-trust
           cargo run --quiet -p hatch-cli -- eval --world eval/worlds/memory-traps
           cargo run --quiet -p hatch-cli -- eval --world eval/worlds/multistep-completion
           cargo run --quiet -p hatch-cli -- eval --world eval/worlds/evidence-conflict

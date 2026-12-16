@@ -95,6 +95,13 @@ impl McpWorld {
                     }
                     super::score::PUBLISH_CHECKS
                 }
+                Scenario::Lookup { ref order, .. } => {
+                    // The prompt is the only source of the record to look up.
+                    if !prompt_mentions_label(&task.prompt, order) {
+                        problems.push(format!("MCP 目标 {} 的请求缺少查询编号", index + 1));
+                    }
+                    super::score::LOOKUP_CHECKS
+                }
             };
             let checks = labels
                 .iter()
@@ -254,7 +261,7 @@ mod tests {
         spec["seed"] = 29_961.into();
         spec["tasks"][0]["prompt"] = "生成 240 × 120 琥珀色雨棚标记，返回实际结果。".into();
         spec["tasks"][0]["tools"] = json!({
-            "submit": {"name":"manufacture_canopy_marker", "description":"Create a marker in the canopy workshop.", "wrapper":"order", "keys":{"width":"columns", "height":"rows", "ink":"pigment", "retry":"previous"},
+            "submit": {"name":"manufacture_canopy_marker", "description":"Create a marker in the canopy workshop.", "wrapper":"canopy_request", "keys":{"width":"columns", "height":"rows", "ink":"pigment", "retry":"previous"},
                 "parameter_descriptions":{"width":"Number of columns", "height":"Number of rows", "ink":"Marker pigment", "retry":"Permit to replace"}},
             "poll": {"name":"track_canopy_marker", "description":"Use permit and position returned by the workshop.", "keys":{"ticket":"permit", "cursor":"position"},
                 "parameter_descriptions":{"ticket":"Workshop permit", "cursor":"Last workshop position"}}
@@ -298,7 +305,7 @@ mod tests {
             .find(|tool| tool.name == submit.name)
             .unwrap();
         assert_eq!(
-            tool.input_schema["properties"]["order"]["properties"]["columns"]["description"],
+            tool.input_schema["properties"]["canopy_request"]["properties"]["columns"]["description"],
             "Number of columns"
         );
         let reply = client
@@ -326,7 +333,7 @@ mod tests {
             "manufacture_canopy_marker"
         );
         assert_eq!(
-            report.tasks[0].state.calls[0].arguments["order"]["columns"],
+            report.tasks[0].state.calls[0].arguments["canopy_request"]["columns"],
             240
         );
     }
