@@ -9,6 +9,21 @@ use hatch_eval::weblive::{run_web_eval, WebWorld, WlMode};
 use serde_json::json;
 use std::path::{Path, PathBuf};
 
+pub fn outcomes(path: &Path, out: Option<&Path>) -> Result<()> {
+    let batch = serde_json::from_value(read_json(path)?)?;
+    let text = scorecard::reliability::render(&batch)?;
+    if let Some(path) = out {
+        use std::io::Write;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)?
+            .write_all(text.as_bytes())?;
+    }
+    print!("{text}");
+    Ok(())
+}
+
 pub fn scorecard(runs: &[PathBuf], out: Option<&Path>, by_model: bool) -> Result<()> {
     let manifests = runs
         .iter()

@@ -1,6 +1,7 @@
 //! Stable task identities and required checks for the cross-world scorecard.
 
 pub mod publication;
+pub mod reliability;
 pub mod transfer;
 
 use crate::report::Usage;
@@ -592,7 +593,19 @@ pub fn render(runs: &[Run]) -> Result<String> {
         render_abilities(&mut text, &surface_abilities, None);
     }
     text.push_str("\n每道题在每项能力只计一次。「离目标差」按可判定题数计算，表层变体单列。当前模式下没有适用检查规则的任务计入「无检查任务」。未标注和缺失检查按轮计，世界级检查也纳入核对。能力表按轮统计已记录但证据不足的任务检查。世界级检查按标签归入各能力，按轮统计通过、失败、证据不足和缺失。费用未计价。模型请求尝试含重试，关联用量按涉及该能力的整轮计，同一轮可关联多项能力。工具步骤、搜索和提问按模型提出的调用计。\n");
+    append_reliability(&mut text, runs);
     Ok(text)
+}
+
+fn append_reliability(text: &mut String, runs: &[Run]) {
+    for (i, run) in runs.iter().enumerate() {
+        if let Some(meta) = &run.metadata {
+            let line = reliability::checks(meta, &run.mode, run.scorable_rounds(), run.requested_rounds());
+            if !line.is_empty() {
+                text.push_str(&format!("\n运行 {} · {line}", i + 1));
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -699,6 +712,7 @@ pub fn render_by_model(runs: &[Run]) -> Result<String> {
             text.push_str(&metrics.render());
         }
     }
+    append_reliability(&mut text, runs);
     Ok(text)
 }
 

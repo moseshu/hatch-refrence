@@ -87,6 +87,12 @@ pub(super) fn run(
         count - not_passed,
     );
     if !parent.heldout {
+        if let Some(meta) = &metadata {
+            let rounds: Vec<_> = observations.iter().flatten().cloned().collect();
+            markdown.push_str(&hatch_eval::scorecard::reliability::checks(
+                meta, mode, &rounds, count as usize,
+            ));
+        }
         if let Some(metrics) = hatch_eval::scorecard::publication::aggregate(
             observations.iter().flatten().filter_map(|round| round.publication.as_ref()),
         ) {
