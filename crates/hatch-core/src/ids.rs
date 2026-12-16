@@ -22,6 +22,11 @@ pub fn digest(parts: &[&str]) -> String {
     hex::encode(h.finalize())
 }
 
+/// Full hex SHA-256 digest of raw bytes.
+pub fn digest_bytes(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
 /// Deterministic id: `prefix_<16 hex chars>`.
 pub fn stable_id(prefix: &str, parts: &[&str]) -> String {
     format!("{prefix}_{}", &digest(parts)[..16])

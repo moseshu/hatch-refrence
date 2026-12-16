@@ -92,7 +92,9 @@ pub fn is_world(dir: &Path) -> bool {
 }
 
 pub fn run(dir: &Path, mode: CpMode<'_>) -> Result<ReadbackReport> {
-    let cases: Vec<Case> = serde_json::from_slice(&std::fs::read(dir.join(FIXTURE))?)?;
+    // Declared before any work; isolation verifies it against the probes.
+    crate::isolation::expect(&[])?;
+    let cases: Vec<Case> = serde_json::from_str(&crate::isolation::read_text(dir.join(FIXTURE))?)?;
     if cases.is_empty() {
         return Err(Error::Invalid("readback baseline has no cases".into()));
     }

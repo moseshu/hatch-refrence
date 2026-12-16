@@ -77,7 +77,7 @@ impl CompactionWorld {
 
     pub fn load(dir: &Path) -> Result<CompactionWorld> {
         let read = |name: &str| -> Result<String> {
-            std::fs::read_to_string(dir.join(name))
+            crate::isolation::read_text(dir.join(name))
                 .map_err(|e| Error::NotFound(format!("{}: {e}", dir.join(name).display())))
         };
         let transcript: Vec<TranscriptMessage> =

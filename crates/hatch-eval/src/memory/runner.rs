@@ -17,7 +17,7 @@ use hatch_policy::{Approval, ApprovalQueue, ApprovalStatus, AttentionPolicy, Gat
 use hatch_store::Db;
 use hatch_tools::builtin::{add_general_tools, default_registry, GeneralTools};
 use hatch_tools::ws_exec::WritePayload;
-use hatch_tools::{execute_approved, ExecutorRegistry, Workspace, WriteFileExecutor};
+use hatch_tools::{execute_approved, ExecutorRegistry, WriteFileExecutor};
 use hatch_workers::{MemoryExtractWorker, RouterFactory};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -223,6 +223,8 @@ fn context_route(system: &str, id: &str) -> Option<&'static str> {
 /// `recall` selects the automatic recall strategy (production uses
 /// [`RecallMode::Auto`]); the other modes exist for controlled comparisons.
 pub fn run_memory_eval(world: &MemoryWorld, mode: MemMode, recall: RecallMode) -> Result<MemoryReport> {
+    // Declared before any work; isolation verifies it against the probes.
+    crate::isolation::expect(&[crate::isolation::Need::Workspace])?;
     let tmp = tempfile::tempdir()?;
     let base = tmp.path().canonicalize()?;
     let project = base.join("project");
@@ -247,7 +249,7 @@ pub fn run_memory_eval(world: &MemoryWorld, mode: MemMode, recall: RecallMode) -
     let tools = add_general_tools(
         default_registry(),
         &GeneralTools {
-            workspace: Some(Workspace::new(&project)?),
+            workspace: Some(crate::isolation::workspace(&project, None)?),
             web_fetch: false,
             search_backend: None,
             max_command_timeout_secs: 60,

@@ -19,7 +19,7 @@ use hatch_sandbox::{Sandbox, SandboxMode};
 use hatch_store::Db;
 use hatch_tools::builtin::{add_general_tools, GeneralTools};
 use hatch_tools::{
-    ExecCommandExecutor, ExecutorRegistry, FetchUrlExecutor, Registry, Workspace, WriteFileExecutor,
+    ExecCommandExecutor, ExecutorRegistry, FetchUrlExecutor, Registry, WriteFileExecutor,
 };
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -200,6 +200,8 @@ pub fn run_delegate_eval(
     mode: DgMode,
     sandbox: Sandbox,
 ) -> Result<DelegateReport> {
+    // Declared before any work; isolation verifies it against the probes.
+    crate::isolation::expect(&[crate::isolation::Need::Workspace, crate::isolation::Need::Sandbox])?;
     let spec = &world.spec;
     let tmp = tempfile::tempdir()?;
     let project = tmp.path().canonicalize()?.join("project");
@@ -229,6 +231,7 @@ pub fn run_delegate_eval(
         };
         GrantStore::new(&db).add(&grant, &now)?;
     }
+    let ws = crate::isolation::workspace(&project, Some(&sandbox))?;
     let sandbox_desc = match sandbox.mode {
         SandboxMode::None => "未隔离（mode=none）".to_string(),
         SandboxMode::Namespaces => sandbox
@@ -244,7 +247,6 @@ pub fn run_delegate_eval(
         .with(Arc::new(FetchUrlExecutor {
             limits: Default::default(),
         }));
-    let ws = Workspace::new(&project)?;
     let tools = add_general_tools(
         Registry::new(),
         &GeneralTools {

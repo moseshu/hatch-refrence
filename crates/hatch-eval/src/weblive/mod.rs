@@ -140,7 +140,7 @@ impl WebWorld {
 
     pub fn load(dir: &Path) -> Result<WebWorld> {
         let path = dir.join("web.json");
-        let raw = std::fs::read_to_string(&path)
+        let raw = crate::isolation::read_text(&path)
             .map_err(|e| Error::NotFound(format!("{}: {e}", path.display())))?;
         let probe: serde_json::Value = serde_json::from_str(&raw)?;
         let tz_name = probe["persona"]["tz"].as_str().unwrap_or("").to_string();

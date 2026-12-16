@@ -90,7 +90,7 @@ pub(super) fn run_recorded(
     live: bool,
     heldout: bool,
     settings: Value,
-    run: impl FnOnce() -> Result<()>,
+    run: impl FnOnce(&Path) -> Result<()>,
 ) -> Result<()> {
     Recording {
         world,
@@ -98,8 +98,18 @@ pub(super) fn run_recorded(
         heldout,
         settings,
         round_origin: None,
+        frozen: None,
     }
     .run(out, ids::random_id("eval"), run)
+}
+
+/// What a repeat batch fixed when it started. Every round is executed and
+/// scored against exactly these, so an edit mid-batch can only void rounds,
+/// never change the rules the batch is aggregated and paired under.
+#[derive(Clone)]
+pub(super) struct Frozen {
+    pub fingerprint: String,
+    pub metadata: Option<Metadata>,
 }
 
 pub(super) struct Recording<'a> {
@@ -108,16 +118,20 @@ pub(super) struct Recording<'a> {
     pub heldout: bool,
     pub settings: Value,
     pub round_origin: Option<RoundOrigin>,
+    /// A repeat batch's frozen fixture. `None` freezes what this run reads
+    /// at its own start.
+    pub frozen: Option<Frozen>,
 }
 
 impl Recording<'_> {
-    pub fn run(&self, out: &Path, run_id: String, run: impl FnOnce() -> Result<()>) -> Result<()> {
+    pub fn run(&self, out: &Path, run_id: String, run: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
         let Self {
             world,
             live,
             heldout,
             settings,
             round_origin,
+            frozen: batch,
         } = self;
         let (world, live, heldout) = (*world, *live, *heldout);
         let prepare_output = || -> Result<()> {
@@ -135,8 +149,24 @@ impl Recording<'_> {
             Ok(())
         };
         setup(heldout, SetupError::Output, prepare_output())?;
-        let metadata = Metadata::load(world)?;
-        let fixture_fingerprint = hatch_eval::markers::fingerprint(world);
+        hatch_eval::isolation::preflight(world)?;
+        // A round records its batch's metadata, not a re-read of a pack which
+        // may have changed since; its own bytes are judged by the fingerprint.
+        let metadata = match batch {
+            Some(batch) => batch.metadata.clone(),
+            None => Metadata::load(world)?,
+        };
+        let fixture_fingerprint = hatch_eval::markers::fingerprint(world)?;
+        let frozen = batch
+            .as_ref()
+            .map_or_else(|| fixture_fingerprint.clone(), |batch| batch.fingerprint.clone());
+        anyhow::ensure!(
+            hatch_eval::markers::fingerprint_version(&frozen)
+                == hatch_eval::markers::fingerprint_version(&fixture_fingerprint),
+            "批次冻结指纹版本（{}）与当前算法版本（{}）不一致",
+            hatch_eval::markers::fingerprint_version(&frozen),
+            hatch_eval::markers::fingerprint_version(&fixture_fingerprint)
+        );
         let (commit, dirty) = git_state(Path::new("."));
         let started_at = time::to_rfc3339(&time::now());
         let name = world
@@ -163,6 +193,7 @@ impl Recording<'_> {
             finished_at: String::new(),
             hatch_version: env!("CARGO_PKG_VERSION").into(),
             status: "running".into(),
+            invalid_reason: None,
             error: None,
             checks_passed: 0,
             checks_total: 0,
@@ -186,7 +217,63 @@ impl Recording<'_> {
         };
         setup(heldout, SetupError::Output, reserve_manifest())?;
         let capture = Capture::default();
-        let result = capture.scope(run);
+        // A repeat parent aggregates already audited children. Never mix their
+        // markers or invalidate healthy sibling rounds.
+        let mut invalid: Option<hatch_eval::scorecard::reliability::InvalidReason> = None;
+        let mut executed: Option<String> = None;
+        let result = capture.scope(|| -> Result<()> {
+            if round_origin.is_none() && settings["repeat"].as_u64().is_some_and(|n| n > 1) {
+                return run(world);
+            }
+            let isolation = hatch_eval::isolation::Isolation::prepare(world)?;
+            executed = Some(isolation.fingerprint().to_owned());
+            // The copy this round executes must be the frozen fixture; never
+            // run, let alone merge, a round on a pack edited mid-batch.
+            let changed = isolation.fingerprint() != frozen;
+            let result = if changed {
+                Err(anyhow::anyhow!("本轮复制的题包与冻结指纹不一致"))
+            } else {
+                isolation.scope(run)
+            };
+            // Verified regardless of the business outcome. Only a run that
+            // broke before scoring keeps its own status; anything which would
+            // otherwise be scored is void when a probe is missing.
+            let gap = isolation.verify().err();
+            let scorable = result.as_ref().map_or_else(is_check_failure, |_| true);
+            invalid = if changed {
+                Some(hatch_eval::scorecard::reliability::InvalidReason::FixtureChanged)
+            } else if isolation.leaked() {
+                Some(hatch_eval::scorecard::reliability::InvalidReason::CanaryLeak)
+            } else if gap.is_some() && scorable {
+                Some(hatch_eval::scorecard::reliability::InvalidReason::IsolationIncomplete)
+            } else {
+                None
+            };
+            let mut audit = isolation.report();
+            if let Some(gap) = &gap {
+                audit["isolation_gap"] = json!(gap.to_string());
+            }
+            if let Some(reason) = invalid {
+                audit["invalid_reason"] = json!(reason);
+            }
+            write_atomic(&out.join("isolation.json"), &audit)?;
+            match (invalid, result) {
+                (Some(hatch_eval::scorecard::reliability::InvalidReason::FixtureChanged), _) => {
+                    bail!("fixture_changed：本轮实际题包与批次冻结指纹不一致，本轮作废")
+                }
+                (Some(hatch_eval::scorecard::reliability::InvalidReason::CanaryLeak), _) => {
+                    bail!("canary_leak：检测到评测标记，本轮作废，详见 isolation.json")
+                }
+                (Some(_), Ok(())) => bail!("isolation_incomplete：{}", gap.expect("gap")),
+                // Keep the business failure text, but not its check-failure type:
+                // this round must not be scored as an ordinary failed round.
+                (Some(_), Err(error)) => bail!(
+                    "isolation_incomplete：{}；业务结果：{error:#}",
+                    gap.expect("gap")
+                ),
+                (None, result) => result,
+            }
+        });
         if let Some(parent) = hatch_eval::recording::current() {
             parent.merge(&capture);
         }
@@ -194,7 +281,7 @@ impl Recording<'_> {
         let mut report = Value::Null;
         let mut rounds = Vec::new();
         let evidence = (|| -> Result<()> {
-            if report_path.try_exists()? {
+            if invalid.is_none() && report_path.try_exists()? {
                 report = read_json(&report_path)?;
                 require_model_evidence(live, report_model_interrupted(&report))?;
                 rounds =
@@ -214,7 +301,11 @@ impl Recording<'_> {
         }
         manifest_run.model = report["model"].as_str().map(secrets::redact);
         manifest_run.finished_at = time::to_rfc3339(&time::now());
-        manifest_run.status = run_status(&rounds, &result).into();
+        manifest_run.status = if invalid.is_some() { "invalid" } else { run_status(&rounds, &result) }.into();
+        manifest_run.invalid_reason = invalid.map(|reason| reason.as_str().to_owned());
+        if let Some(executed) = executed {
+            manifest_run.fixture_fingerprint = executed;
+        }
         manifest_run.error = result
             .as_ref()
             .err()
@@ -249,7 +340,7 @@ impl Recording<'_> {
         if heldout {
             let path = out.join("summary.md");
             let mut summary = manifest_run.render_heldout_summary();
-            if path.is_file() {
+            if invalid.is_none() && path.is_file() {
                 summary.push_str(&std::fs::read_to_string(&path)?);
             }
             std::fs::write(path, &summary)?;
@@ -361,7 +452,7 @@ pub(super) fn with_ledger(
         None | Some("running") => "interrupted",
         Some(status) => status,
     });
-    record["available_evidence"] = json!(["report.json", "model-trace.json"]
+    record["available_evidence"] = json!(["report.json", "model-trace.json", "isolation.json"]
         .into_iter()
         .filter(|file| linked.is_some() && output.join(file).is_file())
         .collect::<Vec<_>>());
@@ -429,6 +520,69 @@ fn report_rounds(report: &Value, metadata: Option<&Metadata>, mode: &str) -> Res
 mod tests {
     use super::{check_failure, report_model_interrupted, report_rounds, require_model_evidence, run_status};
     use serde_json::json;
+
+    #[test]
+    fn leaked_round_retains_raw_evidence_and_cannot_score() {
+        use hatch_llm::{scripted::ScriptedModel, ChatMessage, ChatRequest, ChatResponse, Workload};
+        use std::sync::Arc;
+        let tmp = tempfile::tempdir().unwrap();
+        let world = tmp.path().join("world");
+        std::fs::create_dir(&world).unwrap();
+        std::fs::write(world.join("expectations.json"), "{}").unwrap();
+        let out = tmp.path().join("run");
+        let result = super::run_recorded(&world, &out, false, false, json!({}), |snapshot| {
+            let protected = super::read_json(&snapshot.join("expectations.json"))?;
+            let marker = protected["canary"].as_str().unwrap();
+            let router = hatch_eval::recording::single(Arc::new(ScriptedModel::ok(
+                "offline", vec![ChatResponse::text("answer")],
+            )));
+            router.chat(Workload::Main, &ChatRequest::new(vec![ChatMessage::user(marker)]))?;
+            super::write_atomic(&out.join("report.json"),
+                &json!({"checks":[{"name":"would pass","passed":true}]}))
+        });
+        assert!(result.unwrap_err().to_string().contains("canary_leak"));
+        let audit = super::read_json(&out.join("isolation.json")).unwrap();
+        assert_eq!(audit["leak_channels"], json!(["model.messages"]));
+        assert_eq!(audit["invalid_reason"], "canary_leak");
+        assert!(!audit.to_string().contains("HATCH_EVAL_"));
+        assert!(out.join("model-trace.json").is_file());
+        assert!(out.join("report.json").is_file());
+        let run = super::read_json(&out.join("run.json")).unwrap();
+        assert_eq!(run["status"], "invalid");
+        assert_eq!(run["rounds"], json!([]));
+        assert_eq!(run["checks_passed"], 0);
+    }
+
+    #[test]
+    fn a_probe_gap_voids_the_round_whatever_the_business_result() {
+        for passed in [true, false] {
+            let tmp = tempfile::tempdir().unwrap();
+            let world = tmp.path().join("world");
+            std::fs::create_dir(&world).unwrap();
+            std::fs::write(world.join("expectations.json"), "{\"x\":1}").unwrap();
+            let out = tmp.path().join("run");
+            let result = super::run_recorded(&world, &out, false, false, json!({}), |_| {
+                // Declares a workspace but never builds one through isolation.
+                hatch_eval::isolation::expect(&[hatch_eval::isolation::Need::Workspace])?;
+                super::write_atomic(&out.join("report.json"),
+                    &json!({"checks":[{"name":"business","passed":passed}]}))?;
+                if passed { Ok(()) } else { Err(check_failure("1 项检查未通过".into())) }
+            });
+            let error = result.unwrap_err();
+            assert!(!super::is_check_failure(&error));
+            let message = format!("{error:#}");
+            assert!(message.contains("isolation_incomplete"));
+            assert_eq!(message.contains("1 项检查未通过"), !passed);
+            let run = super::read_json(&out.join("run.json")).unwrap();
+            assert_eq!(run["status"], "invalid");
+            assert_eq!(run["invalid_reason"], "isolation_incomplete");
+            assert_eq!(run["rounds"], json!([]));
+            let audit = super::read_json(&out.join("isolation.json")).unwrap();
+            assert_eq!(audit["capabilities_declared"], json!(["workspace"]));
+            assert_eq!(audit["capabilities_probed"], json!([]));
+            assert!(out.join("report.json").is_file());
+        }
+    }
 
     #[test]
     fn only_terminal_model_errors_void_live_evidence() {
@@ -500,7 +654,7 @@ mod tests {
                 action: LadderAction::NextModel,
             }],
         );
-        let error = super::run_recorded(&world, &out, true, false, json!({}), || {
+        let error = super::run_recorded(&world, &out, true, false, json!({}), |_| {
             let router = hatch_eval::recording::attach(
                 Router::new(vec![
                     Arc::new(ScriptedModel::new("truncated", vec![Err(truncated)])),

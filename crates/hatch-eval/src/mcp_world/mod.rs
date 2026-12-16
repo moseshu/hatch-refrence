@@ -204,7 +204,7 @@ fn unique(items: &[String]) -> bool {
 }
 
 fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
-    Ok(serde_json::from_slice(&std::fs::read(path)?)?)
+    Ok(serde_json::from_str(&crate::isolation::read_text(path)?)?)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -389,6 +389,7 @@ impl McpReport {
 }
 
 fn start_service(root: &Path, seed: u64, task: &Task) -> Result<(AnyClient, Catalog)> {
+    crate::isolation::service(root)?;
     std::fs::write(
         root.join("config.json"),
         serde_json::to_vec(&json!({"seed": seed, "task": task}))?,
@@ -441,6 +442,9 @@ pub fn run_mcp_world(
     live: Option<&Router>,
     out: Option<&Path>,
 ) -> Result<McpReport> {
+    // Declared before any work; isolation verifies it against the probes.
+    let needs: &[crate::isolation::Need] = if world.tasks.is_empty() { &[] } else { &[crate::isolation::Need::Service] };
+    crate::isolation::expect(needs)?;
     let mut tasks = Vec::new();
     let mut checks = Vec::new();
     let mut usage = Usage {

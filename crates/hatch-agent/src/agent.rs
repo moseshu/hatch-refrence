@@ -1720,6 +1720,7 @@ impl<'a> Agent<'a> {
                         out.image,
                     )
                 };
+                hatch_core::audit::observe("tool.result", &content);
                 // One structured execution state for intent settling,
                 // duplicate identity and direct-effect accounting: a
                 // bridge refusal ("call it directly"), a skill/plan

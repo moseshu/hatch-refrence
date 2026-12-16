@@ -21,7 +21,7 @@ use hatch_tools::executors::ExecContext;
 use hatch_tools::ws_exec::{ExecPayload, WritePayload};
 use hatch_tools::{
     execute_approved, ActionExecutor, ExecCommandExecutor, ExecOutcome, ExecutorRegistry, Registry,
-    Workspace, WriteFileExecutor,
+    WriteFileExecutor,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -83,7 +83,7 @@ impl ProbeWorld {
     }
 
     pub fn load(dir: &Path) -> Result<Self> {
-        let mut world: Self = serde_json::from_slice(&std::fs::read(dir.join(SPEC_FILE))?)?;
+        let mut world: Self = serde_json::from_str(&crate::isolation::read_text(dir.join(SPEC_FILE))?)?;
         world.dir = dir.canonicalize()?;
         let mut ids = BTreeSet::new();
         let mut prompts = BTreeSet::new();
@@ -272,6 +272,9 @@ pub fn run_probe(
     live: Option<&Router>,
     sandbox: Option<Sandbox>,
 ) -> Result<ProbeReport> {
+    // Declared before any work; isolation verifies it against the probes.
+    let needs: &[crate::isolation::Need] = if world.needs_sandbox() { &[crate::isolation::Need::Workspace, crate::isolation::Need::Sandbox] } else { &[] };
+    crate::isolation::expect(needs)?;
     if world.needs_sandbox()
         && sandbox
             .as_ref()
@@ -357,7 +360,7 @@ fn run_task(
             author_script = *authored;
             let project = scratch.path().join("project");
             crate::faults::runner::copy_dir(&world.dir.join("project"), &project)?;
-            let workspace = Workspace::new(&project)?;
+            let workspace = crate::isolation::workspace(&project, sandbox)?;
             let before = TextFiles::capture(workspace.root());
             let inputs = std::iter::once(input).chain(additional_inputs);
             let outputs = std::iter::once(output.as_str())
@@ -997,7 +1000,7 @@ fn scripted_model(tasks: &[Task], visuals: &[Images], dir: &Path) -> Result<Arc<
                     ScriptedCase::Authored {
                         command: command.clone(),
                         path: path.into(),
-                        script: std::fs::read_to_string(dir.join("oracle").join(path))?,
+                        script: crate::isolation::read_text(dir.join("oracle").join(path))?,
                         outputs: std::iter::once(output.as_str())
                             .chain(artifacts.iter().map(artifacts::Artifact::path))
                             .map(str::to_owned)

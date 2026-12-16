@@ -142,7 +142,7 @@ pub struct World {
 }
 
 fn read(dir: &Path, f: &str) -> Result<String> {
-    std::fs::read_to_string(dir.join(f))
+    crate::isolation::read_text(dir.join(f))
         .map_err(|e| Error::Config(format!("{}: {e}", dir.join(f).display())))
 }
 

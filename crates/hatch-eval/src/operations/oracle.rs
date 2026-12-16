@@ -24,7 +24,7 @@ struct Call {
 
 pub(super) fn model(world: &OperationsWorld) -> Result<Arc<FnModel>> {
     let scripts: BTreeMap<String, Tape> =
-        serde_json::from_slice(&std::fs::read(world.dir.join("pipeline.json"))?)?;
+        serde_json::from_str(&crate::isolation::read_text(world.dir.join("pipeline.json"))?)?;
     let mut by_prompt = BTreeMap::new();
     for task in &world.tasks {
         let tape = scripts

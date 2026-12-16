@@ -123,7 +123,7 @@ impl DelegateWorld {
 
     pub fn load(dir: &Path) -> Result<DelegateWorld> {
         let path = dir.join("delegate.json");
-        let text = std::fs::read_to_string(&path)
+        let text = crate::isolation::read_text(&path)
             .map_err(|e| Error::NotFound(format!("{}: {e}", path.display())))?;
         let spec: DelegateSpec = serde_json::from_str(&text)?;
         for g in &spec.grants {

@@ -79,6 +79,9 @@ pub fn run(home: Option<&Path>, options: Options) -> Result<()> {
     if repeat == 0 {
         bail!("--repeat 至少为 1");
     }
+    hatch_eval::isolation::preflight(&dir).map_err(|e| {
+        if heldout { anyhow::anyhow!("留出题包隔离预检失败") } else { e.into() }
+    })?;
     let private_driver = if heldout {
         let out = out.as_deref().ok_or_else(|| anyhow::anyhow!("--heldout 需要 --out <私有目录>"))?;
         anyhow::ensure!(live, "--heldout 需要 --live");
@@ -114,13 +117,6 @@ pub fn run(home: Option<&Path>, options: Options) -> Result<()> {
         .as_ref()
         .map(|options| ResolvedC9Judge::resolve(home, options))
         .transpose()?;
-    if repeat == 1 && out.is_none() {
-        return run_world(
-            home, &dir, live, max_calls, max_tokens, reasoning_effort.clone(),
-            Output { path: out.clone(), show_report: true }, recall.clone(), private_driver,
-            intent_review.as_ref(), c9_judge.as_ref(), options.verification_remediation,
-        );
-    }
     let temporary = if out.is_none() {
         Some(tempfile::tempdir()?)
     } else {
@@ -175,7 +171,7 @@ pub fn run(home: Option<&Path>, options: Options) -> Result<()> {
         if let Some(judge) = &c9_judge {
             settings["c9_judge"] = judge.configuration();
         }
-        let execute = |output: Option<PathBuf>| {
+        let execute = |snapshot: &Path, output: Option<PathBuf>| {
             if let Some(expected) = &heldout_commit {
                 anyhow::ensure!(clean_checkout(Path::new("."))? == *expected, SetupError::Checkout);
             }
@@ -183,8 +179,8 @@ pub fn run(home: Option<&Path>, options: Options) -> Result<()> {
                 anyhow::ensure!(live_configuration(home)? == *expected, "运行期间模型配置发生变化");
             }
             run_world(
-                home, &dir, live, max_calls, max_tokens, reasoning_effort.clone(),
-                Output { path: output, show_report: repeat == 1 }, recall.clone(), private_driver,
+                home, snapshot, live, max_calls, max_tokens, reasoning_effort.clone(),
+                Output { path: output, announce: out.is_some() && repeat == 1 }, recall.clone(), private_driver,
                 intent_review.as_ref(), c9_judge.as_ref(), options.verification_remediation,
             )
         };
@@ -192,11 +188,11 @@ pub fn run(home: Option<&Path>, options: Options) -> Result<()> {
             settings["repeat"] = repeat.into();
         }
         let recorder = super::eval_record::Recording {
-            world: &dir, live, heldout, settings, round_origin: None,
+            world: &dir, live, heldout, settings, round_origin: None, frozen: None,
         };
-        recorder.run(output, run_id.clone(), || {
+        recorder.run(output, run_id.clone(), |snapshot| {
             if repeat == 1 {
-                execute(Some(output.to_owned()))
+                execute(snapshot, Some(output.to_owned()))
             } else {
                 super::eval_repeat::run(&recorder, &run_id, output, repeat, execute)
             }
@@ -204,6 +200,20 @@ pub fn run(home: Option<&Path>, options: Options) -> Result<()> {
     });
     if heldout {
         return result.map_err(|error| public_error(output, &run_id, error));
+    }
+    if let Some(manifest) = super::eval_record::linked_run(output, &run_id) {
+        let invalid = manifest["status"] == "invalid"
+            || (repeat > 1 && result.is_err() && (1..=repeat).any(|i| {
+                let path = super::eval_p3::round_dir(output, i).join("run.json");
+                super::eval_record::read_json(&path).is_ok_and(|v| v["status"] == "invalid")
+            }));
+        if invalid {
+            if let Some(tmp) = temporary {
+                eprintln!("已保留作废轮证据：{}", tmp.keep().display());
+            }
+        } else if repeat == 1 && manifest["status"] != "running" && output.join("report.md").is_file() {
+            print!("{}", std::fs::read_to_string(output.join("report.md"))?);
+        }
     }
     result
 }
@@ -490,7 +500,7 @@ impl ResolvedC9Judge {
 
 pub(super) struct Output {
     pub path: Option<PathBuf>,
-    pub show_report: bool,
+    announce: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -508,6 +518,7 @@ fn run_world(
     c9_judge: Option<&ResolvedC9Judge>,
     verification_remediation: bool,
 ) -> Result<()> {
+    hatch_eval::isolation::probe_boundary()?;
     if live && dir.join(hatch_eval::variant::PROVENANCE_FILE).is_file() {
         bail!("生成的当前模板变体是离线夹具，请使用 pipeline 模式");
     }
@@ -710,14 +721,11 @@ pub(super) fn write_report(out: Output, json: String, md: &str) -> Result<()> {
 }
 
 fn write_eval_report(out: Output, json: String, md: &str, private: bool) -> Result<()> {
-    if !private && out.show_report {
-        println!("{md}");
-    }
     if let Some(dir) = out.path {
         std::fs::create_dir_all(&dir)?;
         std::fs::write(dir.join("report.json"), json)?;
         std::fs::write(dir.join("report.md"), md)?;
-        if !private {
+        if out.announce && !private {
             eprintln!("报告已写入 {}", dir.display());
         }
     }
@@ -792,7 +800,7 @@ fn run_memory(
 ) -> Result<()> {
     let MemoryRun { recall, heldout } = opts;
     let w = MemoryWorld::load(dir)?;
-    let fingerprint = hatch_eval::markers::fingerprint(dir);
+    let fingerprint = hatch_eval::markers::fingerprint(&hatch_eval::isolation::source(dir))?;
     if !heldout {
         for warning in target_warnings(&w) {
             eprintln!("目标校验：{warning}");

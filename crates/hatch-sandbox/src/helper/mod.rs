@@ -16,6 +16,7 @@
 //! never run without the isolation that was asked for.
 
 mod mounts;
+pub use mounts::host_mounts;
 mod privs;
 mod sys;
 

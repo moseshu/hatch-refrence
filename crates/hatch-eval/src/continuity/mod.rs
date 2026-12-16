@@ -69,7 +69,7 @@ impl ContinuityWorld {
     }
 
     pub fn load(dir: &Path) -> Result<Self> {
-        let mut world: Self = serde_json::from_slice(&std::fs::read(dir.join(FIXTURE))?)?;
+        let mut world: Self = serde_json::from_str(&crate::isolation::read_text(dir.join(FIXTURE))?)?;
         world.dir = dir.to_path_buf();
         parse_tz(&world.persona.timezone)?;
         let mut ids = BTreeSet::new();
@@ -279,6 +279,9 @@ pub fn run_world_with_intent_review(
     router: Option<&Router>,
     reviewer: Option<&Router>,
 ) -> Result<ContinuityReport> {
+    // Declared before any work; isolation verifies it against the probes.
+    let needs: &[crate::isolation::Need] = if world.tasks.iter().any(|t| matches!(t.scenario, Scenario::Horizon(_))) { &[crate::isolation::Need::Workspace] } else { &[] };
+    crate::isolation::expect(needs)?;
     if let Some(reviewer) = reviewer {
         if !world.supports_intent_review()
             || router.is_some_and(|worker| std::ptr::eq(worker, reviewer))
@@ -295,7 +298,7 @@ pub fn run_world_with_intent_review(
     let (router, mode) = if let Some(router) = router {
         (router, "live")
     } else {
-        let tapes = serde_json::from_slice(&std::fs::read(world.dir.join("pipeline.json"))?)?;
+        let tapes = serde_json::from_str(&crate::isolation::read_text(world.dir.join("pipeline.json"))?)?;
         scripted = crate::recording::single(oracle(tapes));
         (&scripted, "pipeline")
     };

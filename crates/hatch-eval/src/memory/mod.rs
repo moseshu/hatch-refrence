@@ -246,7 +246,7 @@ impl MemoryWorld {
 
     pub fn load(dir: &Path) -> Result<MemoryWorld> {
         let path = dir.join("memory.json");
-        let raw = std::fs::read_to_string(&path)
+        let raw = crate::isolation::read_text(&path)
             .map_err(|e| Error::NotFound(format!("{}: {e}", path.display())))?;
         let spec: MemoryFile = serde_json::from_str(&raw)?;
         let tz: chrono_tz::Tz = spec

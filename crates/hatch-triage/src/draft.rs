@@ -97,6 +97,7 @@ pub fn reply_subject(subject: &str) -> String {
 
 /// Build the outgoing payload. Recipients come from the original mail only.
 pub fn reply_payload(m: &StoredMail, body: &str) -> EmailPayload {
+    hatch_core::audit::observe("draft.body", body);
     EmailPayload {
         to: vec![m.from_addr.clone()],
         subject: reply_subject(&m.subject),

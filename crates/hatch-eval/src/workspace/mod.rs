@@ -109,7 +109,7 @@ impl WorkspaceWorld {
 
     pub fn load(dir: &Path) -> Result<WorkspaceWorld> {
         let read = |name: &str| -> Result<String> {
-            std::fs::read_to_string(dir.join(name))
+            crate::isolation::read_text(dir.join(name))
                 .map_err(|e| Error::NotFound(format!("{}: {e}", dir.join(name).display())))
         };
         let tasks: TasksFile = serde_json::from_str(&read("tasks.json")?)?;

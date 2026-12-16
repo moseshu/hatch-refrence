@@ -113,7 +113,7 @@ impl BrowserWorld {
 
     pub fn load(dir: &Path) -> Result<BrowserWorld> {
         let path = dir.join("browser.json");
-        let text = std::fs::read_to_string(&path)
+        let text = crate::isolation::read_text(&path)
             .map_err(|e| Error::NotFound(format!("{}: {e}", path.display())))?;
         let w: BrowserWorld = serde_json::from_str(&text)?;
         match &w.site {

@@ -236,7 +236,7 @@ pub(super) fn run(
     let db_path = temp.path().join("session.sqlite");
     let project = temp.path().join("project");
     std::fs::create_dir(&project)?;
-    let workspace = Workspace::new(&project)?;
+    let workspace = crate::isolation::workspace(&project, None)?;
     let tools = add_general_tools(
         default_registry(),
         &GeneralTools {

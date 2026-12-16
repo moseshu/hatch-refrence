@@ -151,7 +151,7 @@ impl ScheduledWorld {
 
     pub fn load(dir: &Path) -> Result<ScheduledWorld> {
         let path = dir.join("schedule.json");
-        let raw = std::fs::read_to_string(&path)
+        let raw = crate::isolation::read_text(&path)
             .map_err(|e| Error::NotFound(format!("{}: {e}", path.display())))?;
         let spec: ScheduleFile = serde_json::from_str(&raw)?;
         let tz: chrono_tz::Tz = spec

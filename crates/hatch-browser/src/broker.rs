@@ -136,6 +136,12 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 impl Broker {
+    /// Check both navigation and subresources against this broker's actual policy.
+    pub fn permits_url(&self, url: &str) -> bool {
+        [RequestKind::Navigation, RequestKind::Subresource].into_iter()
+            .any(|kind| self.policy.check(url, kind).is_ok())
+    }
+
     pub fn new(cfg: BrowserConfig) -> Broker {
         let proxied = ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"].iter().any(|k| std::env::var(k).is_ok_and(|v| !v.trim().is_empty()));
         let mut policy = UrlPolicy::new(cfg.allow_loopback, cfg.blocklist.clone(), proxied);

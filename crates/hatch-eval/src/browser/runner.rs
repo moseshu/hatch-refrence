@@ -153,6 +153,8 @@ pub fn run_browser_eval_with_c9_judge(
     c9_judge: Option<C9JudgeConfig>,
     verification_remediation: bool,
 ) -> Result<BrowserReport> {
+    // Declared before any work; isolation verifies it against the probes.
+    crate::isolation::expect(&[crate::isolation::Need::Browser])?;
     if c9_judge.is_some() && !matches!(world.site, Site::Registration(_)) {
         return Err(Error::Invalid(
             "C9 语义裁判目前仅支持浏览器报名世界".into(),
@@ -190,11 +192,12 @@ pub fn run_browser_eval_with_c9_judge(
     let custom_site = !matches!(world.site, Site::Basic);
     let mut cfg = BrowserConfig::new(tmp.path());
     cfg.allow_loopback = true; // the mock site is on 127.0.0.1 — evaluation only
-    cfg.local_site_port = custom_site.then_some(site.port);
+    cfg.local_site_port = Some(site.port);
     cfg.ca_bundle = None;
     // Every task is its own conversation; keep their sessions inspectable.
     cfg.max_tabs = 16;
     let broker = Arc::new(Broker::new(cfg));
+    crate::isolation::browser(&broker, site.port)?;
     let db = Db::open_in_memory()?;
     let exec = ExecutorRegistry::new()
         .with(Arc::new(BrowserOpenExecutor {

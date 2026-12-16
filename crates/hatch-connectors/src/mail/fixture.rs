@@ -129,6 +129,7 @@ impl MailSender for FileOutbox {
 
     fn send(&self, mail: &OutgoingMail) -> Result<String> {
         let _g = self.lock.lock().unwrap();
+        hatch_core::audit::json("outbox.mail", mail);
         let mut m = mail.clone();
         m.from = self.from.clone();
         let (id, wire) = compose(&m, &hatch_core::time::now());

@@ -12,6 +12,7 @@
 //!
 //! Moses <moseshu25@gmail.com>
 
+pub mod audit;
 pub mod cancel;
 pub mod client_tokens;
 pub mod desensitize;
