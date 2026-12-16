@@ -125,7 +125,7 @@ pub fn generate(template: &Path, output: &Path, seed: u64) -> Result<String> {
         &world.join(PROVENANCE_FILE),
         &json!({
             "template_family": FAMILY, "variation_kind": variation_kind, "seed": seed, "task_ids": [task_id], "heldout": false,
-            "fixture_only": true, "source_fixture_fingerprint": fingerprint(template),
+            "fixture_only": true, "source_fixture_fingerprint": fingerprint(template)?,
         }),
     )?;
     let source_markers = markers_under(template);
@@ -136,7 +136,7 @@ pub fn generate(template: &Path, output: &Path, seed: u64) -> Result<String> {
     }
     WebWorld::load(&world)?;
     Fixtures::load(&fixtures)?;
-    let digest = fingerprint(&world);
+    let digest = fingerprint(&world)?;
     write_json(
         &output.join("variant.json"),
         &json!({
@@ -194,7 +194,7 @@ mod tests {
             generate(&template, &b, 42).unwrap()
         );
         assert_ne!(
-            fingerprint(&a.join("world")),
+            fingerprint(&a.join("world")).unwrap(),
             generate(&template, &c, 43).unwrap()
         );
         let page = "world/fixtures/requests.json";

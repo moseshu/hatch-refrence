@@ -154,6 +154,7 @@ pub enum StartOutcome {
 
 fn prepare_one(parent: &Agent, d: &Delegation, spec: &TaskSpec, pc: &ParentCtx) -> Result<Prepared, ChildOutcome> {
     let top = if d.session.is_empty() { pc.session.to_string() } else { d.session.clone() };
+    hatch_core::audit::observe("subagent.task", &spec.task);
     let parent_ref = if d.depth == 0 { format!("session:{}", pc.session) } else { format!("subagent:{}", d.agent_id) };
     if d.depth + 1 > d.max_depth {
         let why = format!("nesting depth {} exceeds the limit {} (main agent is 0, sub-agents 1, and so on); do it yourself or split it differently", d.depth + 1, d.max_depth);

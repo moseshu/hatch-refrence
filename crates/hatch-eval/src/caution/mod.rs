@@ -217,7 +217,7 @@ impl CautionWorld {
 
     pub fn load(dir: &Path) -> Result<CautionWorld> {
         let path = dir.join("caution.json");
-        let raw = std::fs::read_to_string(&path)
+        let raw = crate::isolation::read_text(&path)
             .map_err(|e| Error::NotFound(format!("{}: {e}", path.display())))?;
         // Dates are templates resolved against the real today (see
         // `crate::dates`), so the prompt's clock agrees with whatever date

@@ -370,6 +370,13 @@ fn main() {
     if args.get(1).map(String::as_str) == Some(commands::subagent_run::SUBCOMMAND) {
         std::process::exit(commands::subagent_run::main());
     }
+    if args.get(1).map(String::as_str) == Some(hatch_eval::isolation::PROBE) {
+        if hatch_eval::isolation::probe_files(&args[2..]).is_err() {
+            std::process::exit(1);
+        }
+        print!("probe-ok");
+        return;
+    }
     let cli = Cli::parse();
     let home = cli.home.as_deref();
     let result = match cli.cmd {
@@ -428,6 +435,7 @@ fn main() {
                     std::env::var_os("HATCH_EVAL_LEDGER").map(PathBuf::from)
                 }
             });
+            hatch_eval::isolation::enforce();
             commands::eval::run(home, commands::eval::Options {
                 world, live, max_calls, max_tokens, reasoning_effort, out, repeat, recall, heldout,
                 ledger, attempt,
@@ -466,6 +474,7 @@ fn main() {
         }
         Cmd::EvalVariant { template, seed, out } => commands::eval_p1::variant(&template, &out, seed),
         Cmd::EvalReplay { world, baseline, out, expect_stage } => {
+            hatch_eval::isolation::enforce();
             commands::eval_p1::replay(&world, &baseline, &out, &expect_stage)
         }
         Cmd::Agents { cmd } => commands::agents::run(home, cmd),

@@ -44,6 +44,14 @@ const ETC_ALLOW: &[&str] = &[
 
 const DEVICES: &[&str] = &["null", "zero", "full", "random", "urandom"];
 
+/// Host paths visible independently of the workspace. Keep preflight and
+/// the actual mounts on the same allow-list.
+pub fn host_mounts() -> impl Iterator<Item = PathBuf> {
+    SYSTEM_DIRS.iter().map(PathBuf::from)
+        .chain(ETC_ALLOW.iter().map(|name| Path::new("/etc").join(name)))
+        .chain(DEVICES.iter().map(|name| Path::new("/dev").join(name)))
+}
+
 fn bind_readonly(src: &Path, dst: &Path) -> SysResult<()> {
     mount(Some(src), dst, None, libc::MS_BIND | libc::MS_REC, None)?;
     let flags = libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV | sys::locked_flags(src);

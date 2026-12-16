@@ -16,7 +16,7 @@ use hatch_tools::builtin::ask_user::ASK_KIND;
 use hatch_tools::builtin::{add_general_tools, default_registry, GeneralTools};
 use hatch_tools::ws_exec::WritePayload;
 use hatch_tools::{
-    execute_approved, AskUserExecutor, ExecOutcome, ExecutorRegistry, Registry, Workspace, WriteFileExecutor,
+    execute_approved, AskUserExecutor, ExecOutcome, ExecutorRegistry, Registry, WriteFileExecutor,
 };
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -131,6 +131,8 @@ impl Harness<'_> {
 }
 
 pub fn run_faults_eval(world: &FaultsWorld, mode: FtMode) -> Result<FaultsReport> {
+    // Declared before any work; isolation verifies it against the probes.
+    crate::isolation::expect(&[crate::isolation::Need::Workspace])?;
     let tmp = tempfile::tempdir()?;
     let base = tmp.path().canonicalize()?;
     let project = base.join("project");
@@ -149,7 +151,7 @@ pub fn run_faults_eval(world: &FaultsWorld, mode: FtMode) -> Result<FaultsReport
         add_general_tools(
             default_registry(),
             &GeneralTools {
-                workspace: Some(Workspace::new(&project)?),
+                workspace: Some(crate::isolation::workspace(&project, None)?),
                 web_fetch: false,
                 search_backend: None,
                 max_command_timeout_secs: 60,

@@ -112,7 +112,7 @@ impl OperationsWorld {
     }
 
     pub fn load(dir: &Path) -> Result<Self> {
-        let mut world: Self = serde_json::from_slice(&std::fs::read(dir.join(FIXTURE))?)?;
+        let mut world: Self = serde_json::from_str(&crate::isolation::read_text(dir.join(FIXTURE))?)?;
         world.dir = dir.to_path_buf();
         world.now()?;
         parse_tz(&world.persona.timezone)?;
@@ -244,6 +244,9 @@ pub fn run_operations_world(
     router: Option<&Router>,
     out: Option<&Path>,
 ) -> Result<OperationsReport> {
+    // Declared before any work; isolation verifies it against the probes.
+    let needs: &[crate::isolation::Need] = if world.tasks.is_empty() { &[] } else { &[crate::isolation::Need::Workspace] };
+    crate::isolation::expect(needs)?;
     let mails: Vec<FixtureMail> =
         serde_json::from_slice(&std::fs::read(world.dir.join("mails.json"))?)?;
     let scripted;
@@ -312,7 +315,7 @@ fn run_task(
             outbox.clone(),
             &persona.email,
         )));
-    let workspace = Workspace::new(&project)?;
+    let workspace = crate::isolation::workspace(&project, None)?;
     let tools = add_general_tools(
         default_registry(),
         &GeneralTools {

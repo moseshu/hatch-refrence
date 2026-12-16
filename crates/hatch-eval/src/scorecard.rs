@@ -187,6 +187,8 @@ pub struct Run {
     pub finished_at: String,
     pub hatch_version: String,
     pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invalid_reason: Option<String>,
     pub error: Option<String>,
     pub checks_passed: usize,
     pub checks_total: usize,
@@ -508,6 +510,16 @@ pub fn render(runs: &[Run]) -> Result<String> {
             &run.settings,
         );
         let previous = configurations.entry(&run.world).or_insert(config);
+        if crate::markers::fingerprint_version(previous.0)
+            != crate::markers::fingerprint_version(config.0)
+        {
+            return Err(Error::Invalid(format!(
+                "world {} mixes fixture fingerprint versions ({} vs {}) within the batch",
+                run.world,
+                crate::markers::fingerprint_version(previous.0),
+                crate::markers::fingerprint_version(config.0),
+            )));
+        }
         if previous.0 != config.0
             || previous.2 != config.2
             || previous.1.zip(config.1).is_some_and(|(a, b)| a != b)
@@ -643,7 +655,18 @@ pub fn render_by_model(runs: &[Run]) -> Result<String> {
             .ok_or_else(|| Error::Invalid(format!("missing metadata for {}", run.world)))?;
         meta.validate()?;
         let shape = (&run.fixture_fingerprint, meta, answer_source);
-        if meta.world != run.world || *fixtures.entry(&run.world).or_insert(shape) != shape {
+        let expected = *fixtures.entry(&run.world).or_insert(shape);
+        if crate::markers::fingerprint_version(expected.0)
+            != crate::markers::fingerprint_version(shape.0)
+        {
+            return Err(Error::Invalid(format!(
+                "model scorecard mixes fixture fingerprint versions ({} vs {}) for {}",
+                crate::markers::fingerprint_version(expected.0),
+                crate::markers::fingerprint_version(shape.0),
+                run.world,
+            )));
+        }
+        if meta.world != run.world || expected != shape {
             return Err(Error::Invalid("model scorecard requires the same fixtures and scoring rules for a world".into()));
         }
         let model = models.entry(model).or_default();
@@ -1038,6 +1061,7 @@ mod tests {
             finished_at: String::new(),
             hatch_version: String::new(),
             status: "completed".into(),
+            invalid_reason: None,
             error: None,
             checks_passed: 3,
             checks_total: 5,

@@ -24,6 +24,8 @@ pub enum CpMode<'a> {
 /// `compaction::extractive`. Nothing about the production logic is
 /// reimplemented here — if it changes, this evaluation follows it.
 pub fn run_compaction_eval(world: &CompactionWorld, mode: CpMode) -> Result<CompactionReport> {
+    // Declared before any work; isolation verifies it against the probes.
+    crate::isolation::expect(&[])?;
     let msgs = world.messages();
     let oracle_router;
     let (router, mode_name, model_name) = match mode {

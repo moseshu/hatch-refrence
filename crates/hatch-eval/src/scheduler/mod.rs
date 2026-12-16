@@ -123,7 +123,7 @@ impl SchedulerWorld {
 
     pub fn load(dir: &Path) -> Result<SchedulerWorld> {
         let path = dir.join("scheduler.json");
-        let text = std::fs::read_to_string(&path)
+        let text = crate::isolation::read_text(&path)
             .map_err(|e| Error::NotFound(format!("{}: {e}", path.display())))?;
         let spec: SchedulerSpec = serde_json::from_str(&text)?;
         let tz = hatch_core::time::parse_tz(&spec.timezone)?;
@@ -159,6 +159,8 @@ pub enum SchedMode {
 
 /// Run every scenario and score it.
 pub fn run_scheduler_eval(world: &SchedulerWorld, mode: SchedMode) -> Result<SchedulerReport> {
+    // Declared before any work; isolation verifies it against the probes.
+    crate::isolation::expect(&[])?;
     let mut checks = Vec::new();
     let mut notes = Vec::new();
     timing::run(world, &mut checks, &mut notes)?;

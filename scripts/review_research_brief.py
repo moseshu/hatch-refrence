@@ -22,22 +22,46 @@ def write_json(path, value):
     path.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
-def fixture_fingerprint():
-    # Same ordered text inputs and separator as hatch_eval::markers::fingerprint.
-    parts = []
-    files = {path.relative_to(WORLD).as_posix(): path for path in WORLD.rglob("*") if path.is_file()}
-    for name, path in sorted(files.items()):
-        content = path.read_bytes()
-        try:
-            content.decode("utf-8")
-        except UnicodeDecodeError:
-            continue
-        parts.extend((name.encode(), content))
-    return hashlib.sha256(b"\x1f".join(parts)).hexdigest()
+FINGERPRINT_VERSION = "v2"
+
+
+def fixture_fingerprint(root=WORLD):
+    """Same algorithm as hatch_eval::markers::fingerprint (v2).
+
+    Every regular file counts, binary included: its POSIX relative path and the
+    SHA-256 of its raw bytes, sorted, prefixed by the version and joined by
+    U+001F. Links and special files are rejected, as on the Rust side.
+    """
+    files = []
+
+    def walk(directory):
+        for entry in directory.iterdir():
+            if entry.is_symlink() or not (entry.is_dir() or entry.is_file()):
+                raise ValueError(f"题包含链接或特殊文件：{entry}")
+            if entry.is_dir():
+                walk(entry)
+            else:
+                digest = hashlib.sha256(entry.read_bytes()).hexdigest()
+                files.append((entry.relative_to(root).as_posix(), digest))
+
+    walk(root)
+    parts = [FINGERPRINT_VERSION]
+    for name, digest in sorted(files):
+        parts.extend((name, digest))
+    joined = "\x1f".join(parts).encode("utf-8")
+    return f"{FINGERPRINT_VERSION}:{hashlib.sha256(joined).hexdigest()}"
+
+
+def fingerprint_version(fingerprint):
+    version, sep, _ = fingerprint.partition(":")
+    return version if sep else "v1"
 
 
 def load_run(directory, fixture, required, artifact, max_chars):
     run = read_json(directory / "run.json")
+    version = fingerprint_version(run["fixture_fingerprint"])
+    if version != FINGERPRINT_VERSION:
+        raise ValueError(f"运行使用 {version} 题包指纹，请用当前版本重新生成报告")
     if run["fixture_fingerprint"] != fixture or run["world"] != WORLD.name or run["heldout"]:
         raise ValueError("运行须来自当前开发夹具")
     if len(run["rounds"]) != 1 or run["settings"].get("repeat", 1) != 1:

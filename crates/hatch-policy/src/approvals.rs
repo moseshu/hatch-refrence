@@ -179,6 +179,8 @@ impl<'a> ApprovalQueue<'a> {
     }
 
     pub fn submit(&self, a: &NewApproval, now: &Timestamp) -> Result<SubmitOutcome> {
+        hatch_core::audit::json("approval.payload", &a.payload);
+        hatch_core::audit::observe("approval.preview", &a.preview);
         if let Some(existing) = self.by_key(&a.idempotency_key)? {
             return Ok(SubmitOutcome::Existing(existing.id, existing.status));
         }

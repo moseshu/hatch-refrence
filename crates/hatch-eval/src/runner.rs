@@ -100,6 +100,8 @@ fn sensitive_texts(db: &Db) -> Result<Vec<(String, String)>> {
 }
 
 pub fn run_eval(world: &World, mode: Mode) -> Result<EvalReport> {
+    // Declared before any work; isolation verifies it against the probes.
+    crate::isolation::expect(&[])?;
     let tz = parse_tz(&world.persona.timezone)?;
     let now = parse_rfc3339(&world.persona.now)?;
     let db = Db::open_in_memory()?;

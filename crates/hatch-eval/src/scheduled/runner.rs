@@ -12,7 +12,7 @@ use hatch_policy::{ActionClass, ApprovalQueue, AttentionPolicy, GrantStore, NewG
 use hatch_scheduler::{Engine, JobStore, NewJob, RunResult};
 use hatch_store::Db;
 use hatch_tools::builtin::{add_general_tools, default_registry, GeneralTools};
-use hatch_tools::{ExecutorRegistry, Workspace, WriteFileExecutor};
+use hatch_tools::{ExecutorRegistry, WriteFileExecutor};
 use hatch_workers::{prompt_job, PromptWorker, RouterFactory, WorkerOutputs};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -108,6 +108,8 @@ fn usage_totals(db: &Db) -> Result<(u64, u64, u64, u64)> {
 }
 
 pub fn run_scheduled_eval(world: &ScheduledWorld, mode: StMode) -> Result<ScheduledReport> {
+    // Declared before any work; isolation verifies it against the probes.
+    crate::isolation::expect(&[crate::isolation::Need::Workspace])?;
     let tmp = tempfile::tempdir()?;
     let base = tmp.path().canonicalize()?;
     let project = base.join("project");
@@ -136,7 +138,7 @@ pub fn run_scheduled_eval(world: &ScheduledWorld, mode: StMode) -> Result<Schedu
     let tools = add_general_tools(
         default_registry(),
         &GeneralTools {
-            workspace: Some(Workspace::new(&project)?),
+            workspace: Some(crate::isolation::workspace(&project, None)?),
             web_fetch: false,
             search_backend: None,
             max_command_timeout_secs: 60,

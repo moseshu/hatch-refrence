@@ -1,7 +1,7 @@
 //! Task-level reliability. Check results and adjudicated outcomes have different semantics.
 use super::{applies, matching, Metadata, Round};
 use hatch_core::{Error, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
@@ -138,32 +138,54 @@ impl Stop {
 }
 
 /// Evaluation-infrastructure faults: the only grounds for voiding a round.
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+/// Shared by isolation self-checks and delivery scorecards so invalidation
+/// reasons cannot drift between them.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-enum InvalidReason {
+pub enum InvalidReason {
     /// The eval driver broke the run, e.g. a scripted history the API rejected.
     HarnessError,
     FixtureBroken,
+    /// Fixture bytes differed from the batch's frozen fingerprint before execution.
+    FixtureChanged,
     GraderFailure,
     /// An evaluation-side service (fixture site, mock server) was down.
     EnvironmentOutage,
     /// Expected answers reached the agent; void regardless of outcome.
     CanaryLeak,
+    /// Isolation probes or capability declarations were incomplete; void regardless of outcome.
+    IsolationIncomplete,
 }
 impl InvalidReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::HarnessError => "harness_error",
+            Self::FixtureBroken => "fixture_broken",
+            Self::FixtureChanged => "fixture_changed",
+            Self::GraderFailure => "grader_failure",
+            Self::EnvironmentOutage => "environment_outage",
+            Self::CanaryLeak => "canary_leak",
+            Self::IsolationIncomplete => "isolation_incomplete",
+        }
+    }
     fn label(self) -> &'static str {
         match self {
             Self::HarnessError => "评测驱动故障",
             Self::FixtureBroken => "夹具损坏",
+            Self::FixtureChanged => "题包变化",
             Self::GraderFailure => "评分器故障",
             Self::EnvironmentOutage => "评测服务中断",
             Self::CanaryLeak => "canary 泄漏",
+            Self::IsolationIncomplete => "隔离证据不足",
         }
     }
 }
 fn voidable(stop: Option<Stop>, reason: InvalidReason) -> bool {
     match (reason, stop) {
-        (InvalidReason::CanaryLeak, _) => true,
+        (InvalidReason::CanaryLeak | InvalidReason::IsolationIncomplete, _) => true,
+        // Refused before any model call: a round that reached a terminal state,
+        // even a successful or verification-blocked one, cannot be voided as this.
+        (InvalidReason::FixtureChanged, stop) => stop.is_none(),
         // An API rejection of a request the driver built surfaces as ModelError.
         (InvalidReason::HarnessError, Some(Stop::ModelError)) => true,
         (_, Some(stop)) => !stop.run_failure(),
@@ -858,6 +880,40 @@ mod tests {
         )
         .is_ok());
         assert!(report(2, vec![row(1), voided(2, "canary_leak", json!("Budget"))]).is_ok());
+        // Isolation gaps invalidate the round even alongside genuine run failures,
+        // while keeping the cost incurred during execution.
+        let iso_void = report(
+            2,
+            vec![row(1), voided(2, "isolation_incomplete", json!("Budget"))],
+        )
+        .unwrap();
+        assert!(iso_void.contains("隔离证据不足：fixture detail"));
+        assert!(iso_void.contains("2.00000 | 未知 | 2.00000 | 2.00000"));
+        assert!(report(
+            2,
+            vec![row(1), voided(2, "isolation_incomplete", json!("ModelError"))]
+        )
+        .is_ok());
+        // `fixture_changed` stops before model execution (stop=null); real run
+        // failures still cannot be disguised as `fixture_changed`.
+        let fc_void = report(
+            2,
+            vec![row(1), voided(2, "fixture_changed", Value::Null)],
+        )
+        .unwrap();
+        assert!(fc_void.contains("题包变化：fixture detail"));
+        assert!(report(
+            2,
+            vec![row(1), voided(2, "fixture_changed", json!("Timeout"))]
+        )
+        .is_err());
+        // Nor can rounds that ended normally or in a verification block.
+        for stop in ["Answered", "VerificationBlocked", "VerifiedFailure"] {
+            assert!(
+                report(2, vec![row(1), voided(2, "fixture_changed", json!(stop))]).is_err(),
+                "{stop}"
+            );
+        }
         assert!(report(
             2,
             vec![row(1), voided(2, "environment_outage", Value::Null)]

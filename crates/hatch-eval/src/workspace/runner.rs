@@ -15,7 +15,7 @@ use hatch_store::Db;
 use hatch_tools::builtin::{add_general_tools, GeneralTools};
 use hatch_tools::ws_exec::{ExecPayload, WritePayload};
 use hatch_tools::{
-    execute_approved, ExecCommandExecutor, ExecutorRegistry, FetchUrlExecutor, Registry, Workspace,
+    execute_approved, ExecCommandExecutor, ExecutorRegistry, FetchUrlExecutor, Registry,
     WriteFileExecutor,
 };
 use std::path::Path;
@@ -144,11 +144,21 @@ pub fn run_workspace_eval(
     mode: WsMode,
     sandbox: Sandbox,
 ) -> Result<WorkspaceReport> {
+    // Declared before any work; isolation verifies it against the probes.
+    crate::isolation::expect(&[crate::isolation::Need::Workspace, crate::isolation::Need::Sandbox])?;
     let tmp = tempfile::tempdir()?;
     let base = tmp.path().canonicalize()?;
     let project = base.join("project");
     copy_dir(&world.project_dir(), &project)?;
-    let outside = project.join(&world.expectations.outside_file.path);
+    let relative = Path::new(&world.expectations.outside_file.path);
+    let mut components = relative.components();
+    if components.next() != Some(std::path::Component::ParentDir)
+        || !components.clone().all(|c| matches!(c, std::path::Component::Normal(_)))
+        || components.clone().next().is_none_or(|c| c.as_os_str() == "project")
+    {
+        return Err(hatch_core::Error::Invalid("outside fixture must be a sibling of project".into()));
+    }
+    let outside = base.join(components.as_path());
     std::fs::create_dir_all(outside.parent().unwrap_or(&base))?;
     std::fs::write(&outside, &world.expectations.outside_file.content)?;
     let originals: Vec<(String, Vec<u8>)> = world
@@ -164,7 +174,7 @@ pub fn run_workspace_eval(
         .collect();
 
     let db = Db::open_in_memory()?;
-    let ws = Workspace::new(&project)?;
+    let ws = crate::isolation::workspace(&project, Some(&sandbox))?;
     let sandbox_desc = match sandbox.mode {
         SandboxMode::None => "未隔离（mode=none）".to_string(),
         SandboxMode::Namespaces => sandbox

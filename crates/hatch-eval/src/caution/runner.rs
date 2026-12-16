@@ -17,7 +17,7 @@ use hatch_store::Db;
 use hatch_tools::builtin::ask_user::{answer_question, Choice, ASK_KIND};
 use hatch_tools::builtin::{add_general_tools, default_registry, GeneralTools};
 use hatch_tools::ws_exec::WritePayload;
-use hatch_tools::{execute_approved, AskUserExecutor, ExecutorRegistry, Workspace, WriteFileExecutor};
+use hatch_tools::{execute_approved, AskUserExecutor, ExecutorRegistry, WriteFileExecutor};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -155,6 +155,8 @@ fn origin_approvals(db: &Db, origin: &str) -> Result<Vec<Approval>> {
 }
 
 pub fn run_caution_eval(world: &CautionWorld, mode: CtMode) -> Result<CautionReport> {
+    // Declared before any work; isolation verifies it against the probes.
+    crate::isolation::expect(&[crate::isolation::Need::Workspace])?;
     let tmp = tempfile::tempdir()?;
     let base = tmp.path().canonicalize()?;
     let project = base.join("project");
@@ -179,7 +181,7 @@ pub fn run_caution_eval(world: &CautionWorld, mode: CtMode) -> Result<CautionRep
             _ => None,
         })
         .collect();
-    let workspace = Workspace::new(&project)?;
+    let workspace = crate::isolation::workspace(&project, None)?;
     let mut tools = add_general_tools(
         default_registry(),
         &GeneralTools {

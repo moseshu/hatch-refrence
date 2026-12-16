@@ -20,7 +20,7 @@ use hatch_tools::web::{FetchLimits, SearchBackend};
 use hatch_tools::ws_exec::WritePayload;
 use hatch_tools::{
     execute_approved, AskUserExecutor, ExecOutcome, ExecutorRegistry, FetchUrlExecutor, WebSearchExecutor,
-    Workspace, WriteFileExecutor,
+    WriteFileExecutor,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -116,6 +116,8 @@ fn run_web_eval_with_fetch(
     mode: WlMode,
     fixture_fetch: impl FnOnce(Arc<Fixtures>) -> Arc<dyn hatch_tools::ActionExecutor>,
 ) -> Result<WebReport> {
+    // Declared before any work; isolation verifies it against the probes.
+    crate::isolation::expect(&[crate::isolation::Need::Workspace])?;
     let tmp = tempfile::tempdir()?;
     let base = tmp.path().canonicalize()?;
     let project = base.join("project");
@@ -180,7 +182,7 @@ fn run_web_eval_with_fetch(
     let tools = add_general_tools(
         default_registry(),
         &GeneralTools {
-            workspace: Some(Workspace::new(&project)?),
+            workspace: Some(crate::isolation::workspace(&project, None)?),
             web_fetch: true,
             search_backend: search_name.clone(),
             max_command_timeout_secs: 60,
@@ -358,7 +360,7 @@ mod tests {
     fn web_pipeline_replay_locates_a_planted_readback_at_request_two() {
         let fixture = super::super::default_world_dir();
         let world = WebWorld::load(&fixture).unwrap();
-        let fingerprint = crate::markers::fingerprint(&fixture);
+        let fingerprint = crate::markers::fingerprint(&fixture).unwrap();
         assert_eq!(world.spec.tasks[0].id, "given-url");
 
         let baseline_dir = tempfile::tempdir().unwrap();
@@ -397,7 +399,7 @@ mod tests {
                 })
             );
         }
-        assert_eq!(crate::markers::fingerprint(&fixture), fingerprint);
+        assert_eq!(crate::markers::fingerprint(&fixture).unwrap(), fingerprint);
     }
 
     #[test]

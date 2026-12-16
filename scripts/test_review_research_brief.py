@@ -1,6 +1,8 @@
 """Regression tests for the research-brief ballot resolver CLI."""
 
+import importlib.util
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -8,6 +10,72 @@ import tempfile
 import unittest
 
 SCRIPT = Path(__file__).with_name("review_research_brief.py")
+REPO = SCRIPT.resolve().parents[1]
+_SPEC = importlib.util.spec_from_file_location("review_research_brief", SCRIPT)
+review = importlib.util.module_from_spec(_SPEC)
+_SPEC.loader.exec_module(review)
+# Same vector as hatch_eval::markers::tests::fingerprint_matches_the_cross_language_vector.
+VECTOR = "v2:5b82883acdd1ea6fa1a5bf0046f0804a20030856e32d1895bae18d1f966c1a77"
+
+
+def hatch_binary():
+    configured = os.environ.get("HATCH_BIN")
+    if configured:
+        return Path(configured)
+    built = REPO / "target/debug/hatch"
+    return built if built.is_file() else None
+
+
+class FixtureFingerprint(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.root = Path(self.directory.name)
+        (self.root / "sub").mkdir()
+        (self.root / "a.txt").write_bytes(b"hello\n")
+        (self.root / "sub/b.bin").write_bytes(b"\xff\x00\x80")
+
+    def test_matches_the_rust_vector_including_binary_files(self):
+        self.assertEqual(review.fixture_fingerprint(self.root), VECTOR)
+        (self.root / "sub/b.bin").write_bytes(b"\xff\x00\x81")
+        self.assertNotEqual(review.fixture_fingerprint(self.root), VECTOR)
+
+    def test_rejects_links_like_the_rust_side(self):
+        (self.root / "link").symlink_to(self.root / "a.txt")
+        with self.assertRaises(ValueError):
+            review.fixture_fingerprint(self.root)
+
+    def test_legacy_runs_are_refused_with_a_version_message(self):
+        self.assertEqual(review.fingerprint_version("deadbeef"), "v1")
+        run = self.root / "run"
+        run.mkdir()
+        (run / "run.json").write_text(json.dumps({"fixture_fingerprint": "deadbeef"}))
+        with self.assertRaisesRegex(ValueError, "v1"):
+            review.load_run(run, VECTOR, set(), Path("x"), 1)
+
+
+@unittest.skipUnless(hatch_binary(), "set HATCH_BIN or build target/debug/hatch")
+class RealReportsToPrepare(unittest.TestCase):
+    """Two offline research-brief runs from the real CLI must enter prepare."""
+
+    def test_pipeline_reports_are_accepted_by_prepare(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            runs = []
+            for name in ("baseline", "candidate"):
+                out = root / name
+                subprocess.run(
+                    [hatch_binary(), "--home", root / "home", "eval",
+                     "--world", "eval/worlds/research-brief", "--out", out],
+                    cwd=REPO, capture_output=True, text=True, check=True,
+                )
+                runs.append(out)
+            result = subprocess.run(
+                [sys.executable, SCRIPT, "prepare", *runs, "--out", root / "pair"],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue((root / "pair/review/ballot.json").is_file())
 
 
 class ResolveBallots(unittest.TestCase):

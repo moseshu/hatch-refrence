@@ -362,6 +362,7 @@ pub fn execute_approved_with(
         q.mark_failed(approval_id, "no executor configured", now)?;
         return Ok(ExecOutcome::Failed(format!("no executor for {}", a.kind)));
     };
+    hatch_core::audit::json("executor.payload", &a.payload);
     let ledger = ActionLedger::new(db);
     match ledger.begin(&a.idempotency_key, &a.kind, now)? {
         LedgerState::AlreadyDone(r) => {

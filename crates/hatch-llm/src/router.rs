@@ -530,6 +530,8 @@ impl Router {
     }
 
     fn notify(&self, w: Workload, req: &ChatRequest) {
+        hatch_core::audit::json("model.messages", &req.messages);
+        hatch_core::audit::json("model.tools", &req.tools);
         let observers: Vec<RequestObserver> = match self.observers.lock() {
             Ok(g) => g.clone(),
             Err(p) => p.into_inner().clone(),
@@ -554,6 +556,13 @@ impl Router {
         response: &Result<ChatResponse, LlmError>,
         auxiliary: bool,
     ) -> Result<(), LlmError> {
+        if let Ok(reply) = response {
+            let channel = if workload == Workload::Draft { "draft" } else { "model.reply" };
+            if let Some(text) = &reply.content {
+                hatch_core::audit::observe(channel, text);
+            }
+            hatch_core::audit::json("model.tool_calls", &reply.tool_calls);
+        }
         let mut exceeded = false;
         let usage = match response {
             Ok(response) => Some(response.usage),

@@ -113,19 +113,27 @@ pub fn replay(world: &Path, baseline: &Path, out: &Path, expect: &str) -> Result
     let manifest: Run = serde_json::from_value(read_json(&baseline.join("run.json"))?)?;
     ensure!(
         manifest.schema_version == scorecard::RUN_SCHEMA_VERSION
+            && manifest.status != "invalid"
             && manifest.mode == "pipeline"
             && !manifest.heldout
             && manifest.settings.get("repeat").is_none()
             && manifest.world == "web-live",
         "差分回放当前要求 web-live 的公开 pipeline 基线"
     );
-    let mut web_world = WebWorld::load(world)?;
+    hatch_eval::isolation::preflight(world)?;
+    let web_world = WebWorld::load(world)?;
+    let baseline_fp_version = hatch_eval::markers::fingerprint_version(&manifest.fixture_fingerprint);
+    ensure!(
+        baseline_fp_version == hatch_eval::markers::FINGERPRINT_VERSION,
+        "基线使用旧版题包指纹算法（{baseline_fp_version}），与当前版本（{}）不兼容，请重新生成基线",
+        hatch_eval::markers::FINGERPRINT_VERSION
+    );
     ensure!(
         web_world.spec.name == "web-live"
-            && hatch_eval::markers::fingerprint(world) == manifest.fixture_fingerprint,
+            && hatch_eval::markers::fingerprint(world)? == manifest.fixture_fingerprint,
         "回放要求相同的 web-live 夹具指纹"
     );
-    web_world.spec.now = manifest.settings["fixture_clock"]
+    let clock = manifest.settings["fixture_clock"]
         .as_str()
         .context("基线缺少冻结的夹具时钟")?
         .to_owned();
@@ -133,12 +141,18 @@ pub fn replay(world: &Path, baseline: &Path, out: &Path, expect: &str) -> Result
     let baseline_trace = trace(baseline)?;
     let baseline_report = read_json(&baseline.join("report.json"))?;
     let tape = Tape::new(baseline_trace.clone())?;
-    let result = run_recorded(world, out, false, false, manifest.settings, || {
+    let result = run_recorded(world, out, false, false, manifest.settings, |snapshot| {
+        hatch_eval::isolation::probe_boundary()?;
+        let mut web_world = WebWorld::load(snapshot)?;
+        web_world.spec.now = clock;
         let report = run_web_eval(&web_world, WlMode::PipelineReplay(tape.model.clone()))?;
         std::fs::write(out.join("report.json"), serde_json::to_vec_pretty(&report)?)?;
         std::fs::write(out.join("report.md"), report.render_markdown())?;
         Ok(())
     });
+    if result.is_err() && read_json(&out.join("run.json")).is_ok_and(|v| v["status"] == "invalid") {
+        return result;
+    }
     let candidate_trace = trace(out)?;
     let candidate_report = if out.join("report.json").exists() {
         read_json(&out.join("report.json"))?

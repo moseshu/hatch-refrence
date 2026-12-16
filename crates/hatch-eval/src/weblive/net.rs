@@ -202,7 +202,10 @@ impl Fixtures {
         let mut pages = BTreeMap::new();
         for (url, mut p) in map {
             if let Some(f) = &p.file {
-                let fp = dir.join(f);
+                let fp = dir.join(f).canonicalize()?;
+                if !fp.starts_with(dir.canonicalize()?) || !fp.is_file() {
+                    return Err(Error::Denied("评测网页超出 fixtures 目录".into()));
+                }
                 p.text = std::fs::read_to_string(&fp)
                     .map_err(|e| Error::NotFound(format!("{}: {e}", fp.display())))?;
             }
