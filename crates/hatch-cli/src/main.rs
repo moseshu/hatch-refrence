@@ -183,8 +183,11 @@ enum Cmd {
     EvalC9Compare(commands::eval_c9_compare::Options),
     /// 汇总一批评估运行的能力记分卡
     EvalScorecard {
+        /// 用逐任务标注的 JSON 批次统计可靠性、交付质量与单位成本
+        #[arg(long, conflicts_with_all = ["runs", "by_model"])]
+        outcomes: Option<PathBuf>,
         /// 一个或多个含 run.json 的运行目录
-        #[arg(required = true)]
+        #[arg(required_unless_present = "outcomes")]
         runs: Vec<PathBuf>,
         /// 将 Markdown 记分卡写入此文件
         #[arg(long)]
@@ -443,7 +446,10 @@ fn main() {
         }
         Cmd::EvalC9Judge(options) => commands::eval_c9_judge::run(home, options),
         Cmd::EvalC9Compare(options) => commands::eval_c9_compare::run(options),
-        Cmd::EvalScorecard { runs, out, by_model } => {
+        Cmd::EvalScorecard { outcomes: Some(path), out, .. } => {
+            commands::eval_p1::outcomes(&path, out.as_deref())
+        }
+        Cmd::EvalScorecard { runs, out, by_model, .. } => {
             commands::eval_p1::scorecard(&runs, out.as_deref(), by_model)
         }
         Cmd::EvalCompare { baseline, candidate, out } => {
