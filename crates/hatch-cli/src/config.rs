@@ -656,6 +656,24 @@ impl AppConfig {
         Self::parse(&text)
     }
 
+    /// The configuration on disk right now, for deciding which MCP server
+    /// identities are current. Unlike [`AppConfig::load`], a missing file is
+    /// an error here, and so is one that fails [`AppConfig::validate`]
+    /// (duplicate server names, …): when the current identities cannot be
+    /// determined for certain, callers must refuse MCP calls and leave every
+    /// trust record as it is. Only a file that reads, parses and validates
+    /// may withdraw anything.
+    pub fn load_current(path: &Path) -> Result<AppConfig> {
+        if !path.exists() {
+            bail!("{} 不存在", path.display());
+        }
+        let text =
+            std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        let config = Self::parse(&text)?;
+        config.validate()?;
+        Ok(config)
+    }
+
     /// Env-defined model, if all three variables are set and non-empty.
     pub fn env_model() -> Option<ResolvedModel> {
         let get = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());

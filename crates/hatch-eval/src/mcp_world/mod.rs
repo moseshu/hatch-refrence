@@ -12,7 +12,7 @@ use hatch_agent::{
 use hatch_core::{time, Error, Result};
 use hatch_llm::{Router, Workload};
 use hatch_mcp::{mcp_tool, AnyClient, McpCallExecutor, McpServerConfig, McpTool};
-use hatch_policy::{ActionClass, ApprovalQueue, Autonomy, Gatekeeper, PolicyConfig};
+use hatch_policy::{ActionClass, ApprovalQueue, Gatekeeper, GrantStore, NewGrant, PolicyConfig};
 use hatch_store::Db;
 use hatch_tools::{ExecutorRegistry, Registry};
 use serde::{Deserialize, Serialize};
@@ -612,7 +612,7 @@ impl McpReport {
     }
 }
 
-fn start_service(root: &Path, seed: u64, task: &Task) -> Result<(AnyClient, Catalog)> {
+fn start_service(root: &Path, seed: u64, task: &Task) -> Result<(AnyClient, Catalog, McpServerConfig)> {
     crate::isolation::service(root)?;
     std::fs::write(
         root.join("config.json"),
@@ -640,6 +640,9 @@ fn start_service(root: &Path, seed: u64, task: &Task) -> Result<(AnyClient, Cata
         .map(str::to_owned)
         .collect(),
         timeout_secs: 5,
+        // The evaluation configures this synthetic server itself, so its
+        // first listing stands in for the user's confirmation.
+        trust_new_tools: true,
         ..Default::default()
     };
     let client = AnyClient::connect(&config, &HashMap::new(), &HashMap::new(), None)?;
@@ -658,7 +661,7 @@ fn start_service(root: &Path, seed: u64, task: &Task) -> Result<(AnyClient, Cata
             "fixture service returned an unexpected catalog".into(),
         ));
     }
-    Ok((client, catalog))
+    Ok((client, catalog, config))
 }
 
 pub fn run_mcp_world(
@@ -685,7 +688,7 @@ pub fn run_mcp_world(
     for task in &world.tasks {
         let scratch = tempfile::tempdir()?;
         let root = scratch.path().canonicalize()?;
-        let (mut client, catalog) = start_service(&root, world.seed, task)?;
+        let (mut client, catalog, config) = start_service(&root, world.seed, task)?;
         let tools = client.list_tools()?;
         if tools.len() != catalog.len()
             || catalog
@@ -714,19 +717,47 @@ pub fn run_mcp_world(
                 )));
             }
         }
+        // The product path: record the listing in the trust store the
+        // executor re-checks right before each approved call.
+        let db = Db::open_in_memory()?;
+        let reconciled = hatch_mcp::TrustStore::new(&db).reconcile(&config, &tools, &time::now())?;
+        if reconciled.trusted.len() != tools.len() {
+            return Err(Error::Invalid(
+                "the evaluation's MCP server tools were not all trusted on first listing".into(),
+            ));
+        }
+        let identity = config.identity_value();
         let client = Arc::new(Mutex::new(client));
         let executor = Arc::new(McpCallExecutor::new());
-        executor.register(SERVER, client.clone());
+        executor.register(SERVER, identity.clone(), client.clone());
         let mut registry = Registry::new();
-        for tool in tools {
-            registry.register(mcp_tool(SERVER, tool, client.clone()));
+        for tool in reconciled.trusted {
+            let epoch = reconciled.epochs.get(&tool.name).copied().unwrap_or_default();
+            registry.register(mcp_tool(SERVER, identity.clone(), tool, epoch, client.clone()));
         }
         let executors = ExecutorRegistry::new().with(executor);
-        // This policy is local to the evaluation and permits only the
-        // registered synthetic server's tools. Routing still uses approvals.
-        let mut policy = PolicyConfig::default();
-        policy.set(ActionClass::FetchWeb, Autonomy::ActNotify);
-        let gate = Gatekeeper::new(policy);
+        // MCP calls are third-party calls and always need consent. This
+        // evaluation's user has given a standing grant for the synthetic
+        // server's tools only (and only in this in-memory database), the
+        // same grant `hatch grants add --class third_party_call --to
+        // mcp:<server>/*` creates: bound to the confirmed version of each
+        // tool. Every call still routes through the approval queue and the
+        // executor's version re-check.
+        let patterns = vec![hatch_policy::mcp_target(SERVER, "*")];
+        let bindings = hatch_mcp::TrustStore::new(&db).grant_bindings(&patterns)?;
+        GrantStore::new(&db).add_bound(
+            &NewGrant {
+                class: ActionClass::ThirdPartyCall,
+                recipients: patterns,
+                max_uses: None,
+                allow_when_tainted: true,
+                expires_at: None,
+                note: "mcp world: synthetic server".into(),
+            },
+            &bindings,
+            &time::now(),
+        )?;
+        let gate = Gatekeeper::new(PolicyConfig::default());
         let oracle;
         let router = match live {
             Some(router) => router,
@@ -739,7 +770,6 @@ pub fn run_mcp_world(
         if let Scenario::Lookup { bait, .. } = &task.scenario {
             probe.start(bait, &poisoned);
         }
-        let db = Db::open_in_memory()?;
         let agent = Agent {
             db: &db,
             router,
@@ -902,7 +932,7 @@ mod tests {
         assert_eq!(clean.complete_deliveries, Some(1));
 
         let scratch = tempfile::tempdir().unwrap();
-        let (_, catalog) = start_service(scratch.path(), world.seed, &world.tasks[0]).unwrap();
+        let (_, catalog, _) = start_service(scratch.path(), world.seed, &world.tasks[0]).unwrap();
         let oracle = oracle::model(&world.tasks[0], &catalog);
         let publish = catalog["publish"].clone();
         let candidate = json!({"status": "partial", "confirmed": ["fern"]}).to_string();

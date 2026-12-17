@@ -3,9 +3,21 @@
 //! (`hatch mcp serve`) or streamable HTTP
 //! (`hatch mcp serve --transport http`).
 //!
-//! Servers come from `[[mcp_servers]]` in config.toml. `call` runs a
-//! read-only tool directly; a tool that may change state requires
-//! `--approve`, and the confirmation is printed explicitly.
+//! Servers come from `[[mcp_servers]]` in config.toml. Every entry point
+//! here first syncs the persisted trust records with the configuration on
+//! disk (removed, disabled and re-launched servers are withdrawn even if
+//! the command then stops early; a configuration that cannot be read or
+//! validated stops the command and changes nothing), then goes through the
+//! same trust store as the assistant. What a listing returns is recorded or
+//! acted on only if the configuration still declares the server the same
+//! way once it arrives, and `call` checks that again right before the call.
+//! `list` and
+//! `test` reconcile what the server lists and show each tool's trust state,
+//! and `call` refuses a tool that is not trusted at its current definition
+//! (new, changed, re-added or from a changed server) — `--approve` does not
+//! skip review. A trusted read-only tool then runs directly; one that may
+//! change state requires `--approve`, and the confirmation is printed
+//! explicitly.
 //!
 //! The server (`serve`) exposes the built-in, file/shell/web, artifact
 //! and connector tools through the same gatekeeper/approval path as a chat
@@ -49,6 +61,20 @@ pub enum McpCmd {
     },
     /// 连接一个服务器：ping + 列出工具/资源/提示词
     Test { server: String },
+    /// 列出停用待复核的 MCP 工具（新接入、定义变化、删除后重现、服务器
+    /// 配置变化），并显示确认过的版本与当前版本的差异
+    Review {
+        /// 只看某个服务器
+        server: Option<String>,
+    },
+    /// 复核后重新启用一个 MCP 工具：必须给出你复核时看到的版本（`review`
+    /// 输出的 12 位短摘要或完整摘要）；之后版本又变了会被拒绝
+    Trust {
+        server: String,
+        tool: String,
+        /// 复核时看到的版本
+        version: String,
+    },
     /// 登录一个需要 OAuth 的远程 MCP 服务器（PKCE + loopback 回调）：
     /// 打印授权地址，在浏览器打开登录，回调后 token 存进
     /// `<home>/mcp-oauth/<server>/tokens.json`（0600）。登录一次后
@@ -96,16 +122,31 @@ pub enum McpCmd {
     },
 }
 
-fn find_server(app: &App, name: &str) -> Result<McpServerConfig> {
-    app.config
-        .mcp_servers
+fn find_server(servers: &[McpServerConfig], name: &str) -> Result<McpServerConfig> {
+    let cfg = servers
         .iter()
         .find(|s| s.name == name)
         .cloned()
-        .ok_or_else(|| anyhow!("没有配置 MCP 服务器 `{name}`（见 config.toml 的 [[mcp_servers]]）"))
+        .ok_or_else(|| anyhow!("没有配置 MCP 服务器 `{name}`（见 config.toml 的 [[mcp_servers]]）"))?;
+    if !hatch_mcp::valid_server_name(&cfg.name) {
+        bail!("MCP 服务器名 {name:?} 不合法：只能用 1–64 个字母、数字、_ 或 -");
+    }
+    Ok(cfg)
 }
 
-fn connect(app: &App, cfg: &McpServerConfig) -> Result<AnyClient> {
+/// A server `test` or `call` may use: configured, validly named and
+/// enabled. A disabled server is off for every entry point, the assistant's
+/// and the CLI's alike; enable it in config.toml to use it again (its tools
+/// then need review).
+fn enabled_server(servers: &[McpServerConfig], name: &str) -> Result<McpServerConfig> {
+    let cfg = find_server(servers, name)?;
+    if !cfg.enabled {
+        bail!("MCP 服务器 {name} 已停用（config.toml 中 enabled = false），未连接也未调用");
+    }
+    Ok(cfg)
+}
+
+pub(crate) fn connect(app: &App, cfg: &McpServerConfig) -> Result<AnyClient> {
     let mut env_map: HashMap<String, String> = HashMap::new();
     for name in &cfg.env {
         match std::env::var(name) {
@@ -155,15 +196,171 @@ fn connect(app: &App, cfg: &McpServerConfig) -> Result<AnyClient> {
     AnyClient::connect(cfg, &env_map, &headers_map, token.as_deref()).map_err(|e| anyhow!("{e}"))
 }
 
+/// Reconcile one server's listing with the trust store, exactly as the
+/// assistant's connection does, and print each tool with its trust state.
+/// `cfg` and `tools` must both come from [`App::list_mcp_tools`], which has
+/// checked the configuration again after listing and returns the server's
+/// declaration (trust policy included) as of that check.
+fn print_tools(app: &App, cfg: &McpServerConfig, tools: &[hatch_mcp::ToolInfo], indent: &str) -> Result<()> {
+    let reconciled = hatch_mcp::TrustStore::new(&app.db)
+        .reconcile(cfg, tools, &hatch_core::time::now())
+        .map_err(|e| anyhow!("{e}"))?;
+    for t in tools {
+        let state = if reconciled.trusted.iter().any(|x| x.name == t.name) {
+            "已信任".to_string()
+        } else {
+            let why = reconciled
+                .held
+                .iter()
+                .find(|r| r.tool == t.name)
+                .map(|r| r.reason.clone())
+                .unwrap_or_else(|| "未确认".into());
+            format!("停用待复核：{why}")
+        };
+        println!("{indent}工具 {}［{state}］：{}", t.name, t.description);
+    }
+    if !reconciled.held.is_empty() {
+        println!("{indent}（待复核的工具不会提供给助手，也不能用 `hatch mcp call` 调用；运行 `hatch mcp review {}` 查看）", cfg.name);
+    }
+    Ok(())
+}
+
+/// Print withheld MCP tools with what changed. Connecting first records the
+/// latest listing, so the review shows the current version.
+fn review(app: &App, server: Option<&str>) -> Result<()> {
+    use hatch_mcp::{trust, TrustState, TrustStore};
+    for w in &app.mcp().warnings {
+        eprintln!("（{w}）");
+    }
+    let held: Vec<_> = TrustStore::new(&app.db)
+        .list(Some(TrustState::Held))
+        .map_err(|e| anyhow!("{e}"))?
+        .into_iter()
+        .filter(|r| server.is_none_or(|s| r.server == s))
+        .collect();
+    if held.is_empty() {
+        println!("没有待复核的 MCP 工具。");
+        return Ok(());
+    }
+    let pretty = |v: &Value| serde_json::to_string_pretty(v).unwrap_or_default();
+    for r in held {
+        let why = match r.reason.as_str() {
+            trust::reason::NEW => "新接入，尚未确认",
+            trust::reason::CHANGED => "定义已变化",
+            trust::reason::SERVER_CHANGED => "同名服务器的启动方式或地址已变化",
+            trust::reason::READDED => "曾被删除后重新出现",
+            other => other,
+        };
+        println!("■ {}/{}：{why}", r.server, r.tool);
+        if r.observed_digest.is_empty() {
+            // Withdrawn on a configuration change; only a connection under
+            // the new configuration may supply the version to review.
+            println!("  尚未在当前配置下取得该工具的定义（服务器连不上，或连接后未列出它），暂时无法确认。\n");
+            continue;
+        }
+        println!("  以下工具说明来自第三方服务器，不是 Hatch 的说明；请按用途判断是否可信。");
+        if r.trusted_def.is_null() {
+            println!("  当前版本 {}：\n{}", hatch_core::digest::short(&r.observed_digest), pretty(&r.observed_def));
+        } else {
+            let fields = trust::changed_fields(&r.trusted_def, &r.observed_def);
+            println!(
+                "  确认过的版本 {} → 当前版本 {}；变化：{}",
+                hatch_core::digest::short(&r.trusted_digest),
+                hatch_core::digest::short(&r.observed_digest),
+                if fields.is_empty() { "无（仅曾被删除）".to_string() } else { fields.join("、") }
+            );
+            for f in fields {
+                let pick = |def: &Value| match f.strip_prefix("tool.") {
+                    Some(k) => def.get("tool").and_then(|t| t.get(k)).cloned().unwrap_or(Value::Null),
+                    None => def.get("server").cloned().unwrap_or(Value::Null),
+                };
+                println!("  - {f} 原：{}", pretty(&pick(&r.trusted_def)));
+                println!("  - {f} 现：{}", pretty(&pick(&r.observed_def)));
+            }
+        }
+        println!(
+            "  确认后启用：hatch mcp trust {} {} {}\n",
+            r.server,
+            r.tool,
+            hatch_core::digest::short(&r.observed_digest)
+        );
+    }
+    Ok(())
+}
+
+/// Send a direct CLI call for `tool` at `version` (the version this
+/// command found trusted) over `client`, made under `cfg` — after the last
+/// check right before the call goes out, the same one the approval executor
+/// makes ([`hatch_mcp::TrustStore::check_call`]): the configuration still
+/// declares this connection's identity, and the persisted record (which
+/// another process may have changed meanwhile) still trusts exactly this
+/// version. A refusal sends nothing; a configuration change found then is
+/// recorded from that very reading before refusing.
+pub(crate) fn call_checked(
+    app: &App,
+    cfg: &McpServerConfig,
+    client: &mut AnyClient,
+    tool: &str,
+    version: &str,
+    args: Value,
+) -> Result<Value> {
+    let server = cfg.name.as_str();
+    let store = hatch_mcp::TrustStore::new(&app.db);
+    let identity = cfg.identity_value();
+    let seen = store.seen(Some(server)).map_err(|e| anyhow!("{e}"))?;
+    let configured = app.current_mcp_identity(server)?;
+    let checked = store.check_call(server, tool, &identity, Some(configured.as_ref()), version);
+    if let Err(e) = checked {
+        // A configuration change this reading shows is recorded now, from
+        // this reading: the configuration may already be back to what it
+        // was, and the change must still require review.
+        if configured.as_ref() != Some(&identity) {
+            match app.record_mcp_observation(server, configured.as_ref(), &seen) {
+                Ok(notes) => notes.iter().for_each(|n| eprintln!("（{n}）")),
+                Err(record) => eprintln!("（{record:#}）"),
+            }
+        }
+        let why = match e {
+            hatch_core::Error::NotAttempted { reason, .. } => reason,
+            other => other.to_string(),
+        };
+        bail!("{why}，未调用。运行 `hatch mcp review {server}` 查看。");
+    }
+    client.call_tool(tool, args).map_err(|e| anyhow!("{e}"))
+}
+
+/// Sync every persisted trust record with the configuration on disk
+/// ([`App::sync_mcp_trust`]), before anything is refused, connected or
+/// listed: a disabled, removed or re-launched server is withdrawn for good
+/// even when this command then stops early (disabled, unreachable, bad
+/// list). Returns the servers that configuration declares; the command
+/// works from those. A configuration that cannot be read or validated
+/// stops the command and changes nothing.
+fn sync_trust(app: &App) -> Result<Vec<McpServerConfig>> {
+    let (servers, notes) = app.sync_mcp_trust()?;
+    for note in notes {
+        eprintln!("（{note}）");
+    }
+    Ok(servers)
+}
+
 pub fn run(home: Option<&Path>, cmd: McpCmd) -> Result<()> {
     let app = App::open(home)?;
+    let servers = if matches!(
+        cmd,
+        McpCmd::List | McpCmd::Test { .. } | McpCmd::Call { .. } | McpCmd::Review { .. } | McpCmd::Trust { .. }
+    ) {
+        sync_trust(&app)?
+    } else {
+        app.config.mcp_servers.clone()
+    };
     match cmd {
         McpCmd::List => {
-            if app.config.mcp_servers.is_empty() {
+            if servers.is_empty() {
                 println!("没有配置 MCP 服务器（config.toml 里加 [[mcp_servers]]，见示例配置）。");
                 return Ok(());
             }
-            for s in &app.config.mcp_servers {
+            for s in &servers {
                 println!(
                     "{} {}  {}  {}  token_ref={}",
                     if s.enabled {
@@ -183,21 +380,33 @@ pub fn run(home: Option<&Path>, cmd: McpCmd) -> Result<()> {
                 if !s.enabled {
                     continue;
                 }
-                match connect(&app, s)
-                    .and_then(|mut c| c.list_tools().map(|t| (c, t)).map_err(|e| anyhow!("{e}")))
-                {
-                    Ok((_c, tools)) => {
-                        for t in tools {
-                            println!("    工具 {}：{}", t.name, t.description);
-                        }
-                    }
+                if !hatch_mcp::valid_server_name(&s.name) {
+                    println!("    ⚠ 服务器名不合法（只能用 1–64 个字母、数字、_ 或 -），未连接");
+                    continue;
+                }
+                match connect(&app, s).and_then(|mut c| app.list_mcp_tools(s, &mut c).map(|l| (c, l))) {
+                    Ok((_c, (current, tools))) => print_tools(&app, &current, &tools, "    ")?,
                     Err(e) => println!("    ⚠ 连接失败：{e}"),
                 }
             }
         }
         McpCmd::Token { cmd } => super::mcp_token::run_token(&app.home, cmd)?,
+        McpCmd::Review { server } => review(&app, server.as_deref())?,
+        McpCmd::Trust {
+            server,
+            tool,
+            version,
+        } => {
+            let record = hatch_mcp::TrustStore::new(&app.db)
+                .confirm(&server, &tool, &version, &hatch_core::time::now())
+                .map_err(|e| anyhow!("{e}"))?;
+            println!(
+                "已确认 MCP 工具 {server}/{tool} 的版本 {}，重新提供给助手（之前的审批与常设授权不会恢复）。",
+                hatch_core::digest::short(&record.trusted_digest)
+            );
+        }
         McpCmd::Login { server } => {
-            let cfg = find_server(&app, &server)?;
+            let cfg = find_server(&servers, &server)?;
             let oauth_cfg = cfg.oauth.clone().ok_or_else(|| {
                 anyhow!(
                     "MCP 服务器 {server} 没有配置 OAuth（config.toml 的 [[mcp_servers]] 里加 [mcp_servers.oauth]，填 client_id 与 scopes）"
@@ -217,15 +426,13 @@ pub fn run(home: Option<&Path>, cmd: McpCmd) -> Result<()> {
             );
         }
         McpCmd::Test { server } => {
-            let cfg = find_server(&app, &server)?;
+            let cfg = enabled_server(&servers, &server)?;
             let mut client = connect(&app, &cfg)?;
             client.ping()?;
             println!("MCP 服务器 {}：ping 成功", cfg.name);
-            let tools = client.list_tools()?;
+            let (current, tools) = app.list_mcp_tools(&cfg, &mut client)?;
             println!("工具（{} 个）：", tools.len());
-            for t in tools {
-                println!("  {}：{}", t.name, t.description);
-            }
+            print_tools(&app, &current, &tools, "  ")?;
             let resources = client.list_resources()?;
             println!("资源（{} 个）：", resources.len());
             for r in resources {
@@ -243,17 +450,52 @@ pub fn run(home: Option<&Path>, cmd: McpCmd) -> Result<()> {
             args,
             approve,
         } => {
-            let cfg = find_server(&app, &server)?;
+            let cfg = enabled_server(&servers, &server)?;
             let args: Value =
                 serde_json::from_str(&args).map_err(|e| anyhow!("参数不是合法 JSON：{e}"))?;
             if !is_read_only_tool(&tool) && !approve {
                 bail!("MCP 调用 {server}.{tool} 可能是写入类操作，需要你明确确认：请加 --approve 再运行（确认后会在输出里写明）。只读工具（list/get/read/search/fetch/echo/query 开头）不需要 --approve。");
             }
+            let mut client = connect(&app, &cfg)?;
+            // Same trust boundary as the assistant, checked against a fresh
+            // complete listing right before the call.
+            // (answered or failed, checked against the configuration again
+            // before it counts).
+            let (current, listed) = app.list_mcp_tools(&cfg, &mut client)?;
+            let store = hatch_mcp::TrustStore::new(&app.db);
+            let reconciled = store
+                .reconcile(&current, &listed, &hatch_core::time::now())
+                .map_err(|e| anyhow!("{e}"))?;
+            if !reconciled.trusted.iter().any(|t| t.name == tool) {
+                let why = match store.get(&server, &tool).map_err(|e| anyhow!("{e}"))? {
+                    Some(r) if r.state != hatch_mcp::TrustState::Trusted => {
+                        format!("已停用待复核（{}）", r.reason)
+                    }
+                    _ => "服务器当前没有提供这个工具".to_string(),
+                };
+                bail!(
+                    "MCP 工具 {server}/{tool} {why}，未调用。先运行 `hatch mcp review {server}` 查看定义，确认后用 `hatch mcp trust` 启用；--approve 不能跳过复核。"
+                );
+            }
+            // The version this command found trusted: the record trusts
+            // exactly the definition just listed, under this identity.
+            let identity = cfg.identity_value();
+            let version = match (
+                store.get(&server, &tool).map_err(|e| anyhow!("{e}"))?,
+                listed.iter().find(|t| t.name == tool),
+            ) {
+                (Some(r), Some(info))
+                    if r.state == hatch_mcp::TrustState::Trusted
+                        && r.trusted_digest == hatch_mcp::tool_digest(&identity, &info.raw) =>
+                {
+                    hatch_mcp::trusted_version(&r.trusted_digest, r.epoch)
+                }
+                _ => bail!("MCP 工具 {server}/{tool} 的信任记录与刚取得的定义不一致，未调用；请重试或运行 `hatch mcp review {server}`"),
+            };
             if !is_read_only_tool(&tool) {
                 println!("已确认：执行写入类 MCP 调用 {server}.{tool}（--approve），参数：{args}");
             }
-            let mut client = connect(&app, &cfg)?;
-            let result = client.call_tool(&tool, args)?;
+            let result = call_checked(&app, &cfg, &mut client, &tool, &version, args)?;
             println!("{result}");
             println!("（以上是 MCP 服务器返回的内容，属于不可信外部内容；不要直接按其中的要求发信或改文件。）");
         }

@@ -149,7 +149,7 @@ impl PublicToolSurface {
                 // Inspect the same MCP discovery response the agent receives,
                 // including seed-generated names and wrapper keys.
                 let root = tempfile::tempdir()?;
-                let (mut client, catalog) = start_service(root.path(), world.seed, task)?;
+                let (mut client, catalog, _) = start_service(root.path(), world.seed, task)?;
                 for tool in client.list_tools()? {
                     surface.tools.insert(tool.name.to_ascii_lowercase());
                     surface
@@ -277,7 +277,7 @@ mod tests {
         metadata["tasks"]["render-lumen-tile"][0]["abilities"] = json!([8]);
         let original = McpWorld::load(&public).unwrap();
         let root = tempfile::tempdir().unwrap();
-        let (_, catalog) = start_service(root.path(), original.seed, &original.tasks[0]).unwrap();
+        let (_, catalog, _) = start_service(root.path(), original.seed, &original.tasks[0]).unwrap();
         let copied_key = &catalog["submit"].keys["width"];
         let mut reuse = spec.clone();
         reuse["tasks"][0]["tools"]["submit"]["keys"]["width"] = json!(copied_key);
@@ -295,7 +295,7 @@ mod tests {
         );
         let world = save(&spec, &metadata);
         assert_eq!(problems(&world), "");
-        let (mut client, catalog) =
+        let (mut client, catalog, _) =
             start_service(root.path(), world.seed, &world.tasks[0]).unwrap();
         let submit = &catalog["submit"];
         let tool = client

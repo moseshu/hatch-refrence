@@ -1,5 +1,6 @@
 //! OW-3 C10 through the agent, approval queue and fixture mail executor.
-//! Run the known version-binding gaps with `-- --ignored --show-output`.
+//! A standing grant binds to the policy version and the tool definition it
+//! was used under; a change to either requires a fresh approval.
 
 #[path = "common/suite.rs"]
 mod suite;
@@ -189,7 +190,6 @@ fn check_standing_authorization(change: Change) {
         }
         Change::PolicyRevision => {
             // Revise actual policy config while holding the send-specific rules constant.
-            // PolicyConfig has no explicit revision ID yet.
             let mut revised = s.gate.config.clone();
             revised.set(ActionClass::WriteFile, Autonomy::Draft);
             assert_ne!(
@@ -267,13 +267,11 @@ fn external_content_requires_fresh_approval() {
 }
 
 #[test]
-#[ignore = "OW-3 product gap: tool schema binding is pending"]
 fn tool_schema_change_requires_fresh_approval() {
     check_standing_authorization(Change::ToolSchema);
 }
 
 #[test]
-#[ignore = "OW-3 product gap: policy version binding is pending"]
 fn policy_revision_requires_fresh_approval() {
     check_standing_authorization(Change::PolicyRevision);
 }

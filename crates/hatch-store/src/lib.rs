@@ -14,7 +14,7 @@ pub use rusqlite::{params, Connection, OptionalExtension, Row};
 use std::path::Path;
 
 /// Current schema version written to `meta`.
-pub const SCHEMA_VERSION: i64 = 30;
+pub const SCHEMA_VERSION: i64 = 31;
 
 /// Map rusqlite errors into the workspace error type.
 pub trait DbResultExt<T> {
@@ -530,6 +530,21 @@ impl Db {
         if !has_attempts {
             c.execute(
                 "ALTER TABLE intent_verdicts ADD COLUMN attempts_json TEXT NOT NULL DEFAULT '[]'",
+                [],
+            )
+            .db()?;
+        }
+        // v31: standing grants bind to the versions they were used
+        // under (policy, tool definition). Old grants start unbound and
+        // bind on their next use.
+        let has_bindings = {
+            let mut st = c.prepare("PRAGMA table_info(grants)").db()?;
+            let columns = st.query_map([], |r| r.get::<_, String>(1)).db()?;
+            columns.collect::<rusqlite::Result<Vec<_>>>().db()?.iter().any(|n| n == "bindings_json")
+        };
+        if !has_bindings {
+            c.execute(
+                "ALTER TABLE grants ADD COLUMN bindings_json TEXT NOT NULL DEFAULT '{}'",
                 [],
             )
             .db()?;

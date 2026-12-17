@@ -37,8 +37,9 @@ pub use checkpoint::{Checkpoint, CheckpointStore};
 pub use connector::{connector_tool, connector_tools, ConnectorCallExecutor, ConnectorTool};
 pub use dispatch::{dispatch_call, route_action, route_action_with, DispatchResult, RouteOutcome};
 pub use executors::{
-    execute_approved, execute_approved_with, ActionExecutor, CreateEventExecutor, EmailPayload,
-    EventPayload, ExecContext, ExecOutcome, ExecutorRegistry, SendEmailExecutor,
+    execute_approved, execute_approved_with, ActionExecutor, CreateEventExecutor, CurrentVersion,
+    EmailPayload, EventPayload, ExecContext, ExecOutcome, ExecutorRegistry, SendEmailExecutor,
+    PAYLOAD_VERSION_KEY,
 };
 pub use google_event::CreateGoogleEventExecutor;
 pub use intent::{

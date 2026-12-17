@@ -164,6 +164,8 @@ fn review_intent(
         }
     }
     // Pre-judgment 2: the deterministic decision, floor included.
+    // Read-only: grants with a version conflict are left for the real
+    // route to invalidate; the gate itself ignores them.
     let grants = GrantStore::new(ctx.db)
         .active_for(class, &ctx.now)
         .unwrap_or_default();
@@ -403,6 +405,36 @@ fn link_correction(
     Ok(())
 }
 
+/// Intent review can outlive a tool's trust epoch. Check the exact request
+/// and payload against the stored version under the write lock, both before
+/// grant selection (which can revoke conflicts) and before queue insertion.
+/// Neither the judge nor the executor runs inside these transactions.
+fn with_current_submission<T>(
+    db: &Db,
+    req: &ActionRequest,
+    approval: &NewApproval,
+    write: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    if approval.kind != "mcp_call" {
+        return write();
+    }
+    let field = |key: &str| {
+        approval.payload.get(key).and_then(serde_json::Value::as_str)
+            .ok_or_else(|| Error::Invalid(format!("mcp_call payload missing {key}")))
+    };
+    let server = field("server")?;
+    let tool = field("tool")?;
+    let version = field(crate::executors::PAYLOAD_VERSION_KEY)?;
+    let subject = hatch_policy::tool_subject(&hatch_policy::mcp_target(server, tool));
+    if req.versions.get(&subject).map(String::as_str) != Some(version) {
+        return Err(Error::Denied("MCP 请求与审批的工具版本不一致，未提交审批".into()));
+    }
+    db.transaction(|_| {
+        hatch_policy::grants::require_mcp_version(db, server, tool, version)?;
+        write()
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn route_action_after_review(
     db: &Db,
@@ -444,7 +476,12 @@ fn route_action_after_review(
         );
     }
     let class = req.class.unwrap_or(approval.class);
-    let grants = GrantStore::new(db).active_for(class, now)?;
+    // Grants bound to another version of the policy or tool are void.
+    let versions = gate.versions_for(req);
+    let grants = with_current_submission(db, req, &approval, || {
+        GrantStore::new(db).usable_for(class, &versions, now)
+    })?;
+    let submit = |a: &NewApproval| with_current_submission(db, req, a, || q.submit(a, now));
     let decision = apply_floor(class, req, gate.evaluate(req, &grants, now));
     match decision {
         Decision::Deny { reason } => {
@@ -457,7 +494,7 @@ fn route_action_after_review(
         }
         Decision::RequireApproval { reasons } => {
             approval.reasons = reasons.clone();
-            let out = q.submit(&approval, now)?;
+            let out = submit(&approval)?;
             Ok(RouteOutcome::Queued {
                 id: out.id().to_string(),
                 reasons,
@@ -470,24 +507,39 @@ fn route_action_after_review(
             if let (Some(_), Some(blocked)) = (&grant, auto_send_block) {
                 return Err(RoutingError::Intent(blocked));
             }
+            // Use the grant atomically before anything is approved: if it
+            // was used up, revoked or bound to another version meanwhile,
+            // the action goes to the user instead of running.
+            if let Some(g) = &grant {
+                if !GrantStore::new(db).consume_under(g, &versions, now)? {
+                    let reasons = vec![format!("常设授权 {g} 在使用时已失效或已用完，此动作需要你确认")];
+                    approval.reasons = reasons.clone();
+                    let out = submit(&approval)?;
+                    return Ok(RouteOutcome::Queued {
+                        id: out.id().to_string(),
+                        reasons,
+                        existed: matches!(out, SubmitOutcome::Existing(..)),
+                    });
+                }
+            }
             let why = match &grant {
                 Some(g) => format!("自动执行：符合常设授权 {g}"),
                 None => "自动执行：该类动作的自主度允许".to_string(),
             };
             approval.reasons = vec![why.clone()];
-            let id = q.submit(&approval, now)?.id().to_string();
-            q.decide(&id, true, &why, now)?;
-            if let Some(g) = grant {
-                GrantStore::new(db).consume(&g)?;
-            }
+            let id = with_current_submission(db, req, &approval, || {
+                let id = q.submit(&approval, now)?.id().to_string();
+                q.decide(&id, true, &why, now)?;
+                Ok(id)
+            })?;
             Ok(
                 match execute_approved_with(db, executors, &id, now, cancel)? {
                     ExecOutcome::Executed(r) | ExecOutcome::AlreadyDone(r) => {
                         RouteOutcome::Executed { id, result: r }
                     }
-                    ExecOutcome::Ambiguous(e) | ExecOutcome::Failed(e) => {
-                        RouteOutcome::Failed { id, error: e }
-                    }
+                    ExecOutcome::Ambiguous(e)
+                    | ExecOutcome::Failed(e)
+                    | ExecOutcome::Invalidated(e) => RouteOutcome::Failed { id, error: e },
                 },
             )
         }
@@ -624,6 +676,7 @@ pub fn dispatch_call(
         recipients: plan.recipients.clone(),
         labels: plan.labels.clone(),
         tainted: ctx.tainted,
+        versions: [(tool.subject(), tool.version())].into(),
     };
     let deferred = match tool.to_approval(&call.arguments, ctx) {
         Ok(d) => d,
@@ -692,7 +745,7 @@ pub fn dispatch_call(
                 }
             }
             let grants = GrantStore::new(ctx.db)
-                .active_for(class, &ctx.now)
+                .usable_for(class, &gate.versions_for(&req), &ctx.now)
                 .unwrap_or_default();
             match gate.evaluate(&req, &grants, &ctx.now) {
                 Decision::Allow { .. } => match tool.call(&call.arguments, ctx) {

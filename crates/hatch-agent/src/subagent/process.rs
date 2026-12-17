@@ -60,6 +60,10 @@ pub struct ApprovalWire {
 /// A standing grant, as the parent seeded it, for the child to use.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct GrantWire {
+    /// The parent's grant id; the child seeds its copy under the same id
+    /// and reports uses by it.
+    #[serde(default)]
+    pub id: String,
     pub class: String,
     pub recipients: Vec<String>,
     pub max_uses: Option<i64>,
@@ -67,16 +71,32 @@ pub struct GrantWire {
     /// RFC 3339, or `None` for no expiry.
     pub expires_at: Option<String>,
     pub note: String,
+    /// Versions the parent's grant is bound to; the child seeds them so a
+    /// changed policy or tool cannot reuse the parent's consent.
+    #[serde(default)]
+    pub bindings: std::collections::BTreeMap<String, String>,
+    /// Uses the parent lent the child out of a limited grant
+    /// (`GrantStore::reserve`); `max_uses` equals it. `None` for an
+    /// unlimited grant. Parent-side bookkeeping, ignored by the child.
+    #[serde(default)]
+    pub reserved: Option<i64>,
 }
 
 /// A grant the child used, identified by content (child-side grant ids are
 /// random and meaningless to the parent).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ConsumedGrant {
+    /// The parent's grant id ([`GrantWire::id`]); empty from older children.
+    #[serde(default)]
+    pub id: String,
     pub class: String,
     pub recipients: Vec<String>,
     pub note: String,
     pub uses: i64,
+    /// Versions the child's copy ended up bound to, replayed onto the
+    /// parent's grant.
+    #[serde(default)]
+    pub bindings: std::collections::BTreeMap<String, String>,
 }
 
 /// Everything a child process needs to run one delegated task.
@@ -119,6 +139,13 @@ pub struct ProcessTask {
     pub timeout_secs: u64,
     /// Standing grants active in the parent, seeded into the child's db.
     pub grants: Vec<GrantWire>,
+    /// Versions (`Tool::version`) of the tools the parent offers, by name.
+    /// The child has its own scratch database and no record of which
+    /// third-party tool versions the user confirmed, so it offers such a
+    /// tool only at the version the parent offers it. Empty from an older
+    /// parent: the child then offers none.
+    #[serde(default)]
+    pub tool_versions: std::collections::BTreeMap<String, String>,
 }
 
 /// One line the child writes to stdout.
@@ -155,6 +182,11 @@ pub struct ChildResult {
     pub tainted: bool,
     pub approvals: Vec<ApprovalWire>,
     pub consumed_grants: Vec<ConsumedGrant>,
+    /// `consumed_grants` was read from the child's own grant records, so it
+    /// is complete — on every path, including failures. `false` (or absent,
+    /// from older children) means nobody knows what was used.
+    #[serde(default)]
+    pub grants_reported: bool,
     /// Tool names the parent allowed but the child could not offer.
     pub unavailable_tools: Vec<String>,
 }
@@ -173,6 +205,11 @@ pub struct ProcessOutcome {
     pub approvals: Vec<ApprovalWire>,
     pub consumed_grants: Vec<ConsumedGrant>,
     pub unavailable_tools: Vec<String>,
+    /// The child's report carried a complete record of the grant uses it
+    /// made ([`ChildResult::grants_reported`]). When false (crash, timeout,
+    /// kill, or a report whose records could not be read) nobody knows what
+    /// the child used, so lent uses stay spent.
+    pub reported: bool,
 }
 
 #[cfg(test)]
@@ -207,6 +244,7 @@ mod tests {
             scratch_dir: PathBuf::from("/tmp/sa_1"),
             timeout_secs: 600,
             grants: vec![],
+            tool_versions: Default::default(),
         };
         let line = serde_json::to_string(&task).unwrap();
         let back: ProcessTask = serde_json::from_str(&line).unwrap();
@@ -223,6 +261,7 @@ mod tests {
             tainted: false,
             approvals: vec![],
             consumed_grants: vec![],
+            grants_reported: true,
             unavailable_tools: vec![],
         });
         let line = serde_json::to_string(&ev).unwrap();

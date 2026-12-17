@@ -173,16 +173,15 @@ impl Client {
         Ok(())
     }
 
+    /// List tools, parsing strictly ([`crate::types::parse_tool_list`]).
     pub fn list_tools(&mut self) -> Result<Vec<ToolInfo>> {
-        let r = self.request("tools/list", Some(json!({})))?;
-        Ok(items(&r, "tools")
-            .iter()
-            .map(|t| ToolInfo {
-                name: field(t, "name"),
-                description: field(t, "description"),
-                input_schema: t.get("inputSchema").cloned().unwrap_or_else(|| json!({})),
-            })
-            .collect())
+        crate::types::list_all_tools(|cursor| {
+            let params = match cursor {
+                Some(c) => json!({ "cursor": c }),
+                None => json!({}),
+            };
+            self.request("tools/list", Some(params))
+        })
     }
 
     pub fn call_tool(&mut self, name: &str, args: Value) -> Result<Value> {
@@ -397,7 +396,9 @@ mod tests {
             .unwrap();
         let tool = mcp_tool(
             "fake",
+            fake_cfg().identity_value(),
             info,
+            0,
             Arc::new(Mutex::new(crate::AnyClient::Stdio(c))),
         );
         assert_eq!(tool.spec().name, "mcp_fake_echo");

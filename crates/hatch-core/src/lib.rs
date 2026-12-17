@@ -3,6 +3,7 @@
 //! * [`error`]   — the single error type used across the workspace.
 //! * [`cancel`]  — cooperative cancellation tokens (parent → child).
 //! * [`ids`]     — stable (content-addressed) and random identifiers.
+//! * [`digest`]  — canonical JSON and version digests (approval / grant binding).
 //! * [`trust`]   — provenance labels and the untrusted-content envelope.
 //! * [`tokens`]  — CJK-aware token estimation for context budgeting.
 //! * [`secrets`] — detection and redaction of credentials / OTPs / card numbers.
@@ -16,6 +17,7 @@ pub mod audit;
 pub mod cancel;
 pub mod client_tokens;
 pub mod desensitize;
+pub mod digest;
 pub mod error;
 pub mod ids;
 pub mod image;

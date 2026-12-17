@@ -53,10 +53,10 @@ pub(crate) fn tool_registry(app: &App, workspace: Option<&Path>) -> Result<ToolS
     for w in &mcp.warnings {
         eprintln!("（{w}）");
     }
-    for (server, info) in &mcp.tools {
-        if let Some(client) = mcp.clients.lock().unwrap().get(server).cloned() {
-            tools = tools.with(hatch_mcp::mcp_tool(server, info.clone(), client));
-        }
+    // Only tools trusted at their current version; withheld ones were
+    // reported in the warnings above.
+    for t in mcp.registry_tools() {
+        tools = tools.with(t);
     }
     // Connector tools: installed manifests under $HATCH_HOME/connectors.
     // A bad manifest only warns (see connector_tools); side-effecting ops

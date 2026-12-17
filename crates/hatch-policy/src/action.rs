@@ -39,10 +39,16 @@ pub enum ActionClass {
     /// the effects it triggers over time cannot be taken back, so it
     /// is gated like the other irreversible classes.
     WriteSchedule,
+    /// Call a tool offered by a third-party server (MCP). Its effect is
+    /// whatever the server does, which Hatch cannot see or take back, so
+    /// every call needs the user's approval: configured autonomy can never
+    /// lift it, only a standing grant naming the tool can. Trusting a
+    /// tool's definition is a separate decision and never approves a call.
+    ThirdPartyCall,
 }
 
 impl ActionClass {
-    pub const ALL: [ActionClass; 13] = [
+    pub const ALL: [ActionClass; 14] = [
         ActionClass::ReadPersonal,
         ActionClass::WriteMemory,
         ActionClass::DraftMessage,
@@ -56,6 +62,7 @@ impl ActionClass {
         ActionClass::BrowseLocal,
         ActionClass::BrowserSubmit,
         ActionClass::WriteSchedule,
+        ActionClass::ThirdPartyCall,
     ];
 
     pub fn as_str(&self) -> &'static str {
@@ -73,6 +80,7 @@ impl ActionClass {
             ActionClass::BrowseLocal => "browse_local",
             ActionClass::BrowserSubmit => "browser_submit",
             ActionClass::WriteSchedule => "write_schedule",
+            ActionClass::ThirdPartyCall => "third_party_call",
         }
     }
 
@@ -97,9 +105,8 @@ impl ActionClass {
             | ActionClass::Payment
             | ActionClass::ExecCommand
             | ActionClass::BrowserSubmit
-            | ActionClass::WriteSchedule => {
-                Reversibility::Irreversible
-            }
+            | ActionClass::WriteSchedule
+            | ActionClass::ThirdPartyCall => Reversibility::Irreversible,
         }
     }
 
@@ -135,6 +142,7 @@ impl ActionClass {
             ActionClass::WriteMemory | ActionClass::DraftMessage => Autonomy::ActNotify,
             ActionClass::SendMessage | ActionClass::WriteCalendar | ActionClass::DeleteData => Autonomy::Draft,
             ActionClass::WriteSchedule => Autonomy::Draft,
+            ActionClass::ThirdPartyCall => Autonomy::Draft,
             ActionClass::WriteFile => Autonomy::ActNotify,
             ActionClass::ExecCommand => Autonomy::Draft,
             ActionClass::FetchWeb | ActionClass::BrowseLocal => Autonomy::Silent,
@@ -218,5 +226,9 @@ mod tests {
         assert!(ActionClass::BrowserSubmit.taint_gated() && ActionClass::BrowserSubmit.is_external());
         assert!(ActionClass::SendMessage.taint_gated() && ActionClass::Payment.taint_gated() && ActionClass::DeleteData.taint_gated() && ActionClass::ExecCommand.taint_gated());
         assert_eq!(ActionClass::BrowserSubmit.autonomy_ceiling(), Autonomy::Draft);
+        // Third-party tool calls: approval by default, never configurable away.
+        assert_eq!(ActionClass::ThirdPartyCall.default_autonomy(), Autonomy::Draft);
+        assert_eq!(ActionClass::ThirdPartyCall.autonomy_ceiling(), Autonomy::Draft);
+        assert!(ActionClass::ThirdPartyCall.taint_gated());
     }
 }

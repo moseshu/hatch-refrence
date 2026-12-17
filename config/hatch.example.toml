@@ -123,6 +123,10 @@ load = []
 # token_ref = "files-token"
 # timeout_secs = 30
 # enabled = false
+# # 首次列出的工具默认停用，用 `hatch mcp review` 查看、`hatch mcp trust`
+# # 确认后才提供给助手。设为 true 表示预先信任该服务器首次列出的工具；
+# # 之后定义变化、删除后重现或服务器启动方式变化，仍会停用待复核。
+# trust_new_tools = false
 # [[mcp_servers]]
 # name = "remote"
 # transport = "http"

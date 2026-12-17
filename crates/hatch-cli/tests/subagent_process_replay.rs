@@ -102,6 +102,7 @@ fn orphan_watchdog_exits_when_socket_closes() {
         scratch_dir: dir.path().join("scratch"),
         timeout_secs: 120,
         grants: vec![],
+        tool_versions: Default::default(),
     };
     // The test plays the parent: bind the socket the child connects to.
     let socket_path = dir.path().join("parent.sock");
@@ -157,6 +158,17 @@ fn orphan_watchdog_exits_when_socket_closes() {
 
 #[test]
 fn process_child_grant_is_consumed_once() {
+    child_grant_is_consumed_once(None);
+}
+
+/// A limited grant is lent to the child in full and the unused rest comes
+/// back when it reports.
+#[test]
+fn process_child_limited_grant_refunds_unused_uses() {
+    child_grant_is_consumed_once(Some(3));
+}
+
+fn child_grant_is_consumed_once(max_uses: Option<i64>) {
     let e = env();
     let now = hatch_core::time::now();
     GrantStore::new(&e.db)
@@ -164,7 +176,7 @@ fn process_child_grant_is_consumed_once() {
             &NewGrant {
                 class: ActionClass::SendMessage,
                 recipients: vec!["*@corp.com".into()],
-                max_uses: None,
+                max_uses,
                 allow_when_tainted: false,
                 expires_at: None,
                 note: "team replies".into(),
@@ -217,5 +229,6 @@ fn process_child_grant_is_consumed_once() {
     let grants = GrantStore::new(&e.db).list().unwrap();
     assert_eq!(grants.len(), 1);
     assert_eq!(grants[0].used, 1, "the parent consumed the grant once");
+    assert!(grants[0].is_active(&now) || max_uses == Some(1));
     assert!(no_subagent_process());
 }

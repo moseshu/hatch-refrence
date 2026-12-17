@@ -4,6 +4,20 @@
 //! checks the approval status, verifies the payload hash (the user approved
 //! *this* content), and goes through the idempotency ledger so a re-run, a
 //! double click or a crash never sends the same mail twice.
+//!
+//! Version binding: an executor whose action depends on a definition that
+//! can change between approval and execution (a third-party tool) reports
+//! the current version through [`ActionExecutor::current_version`]. The
+//! approval payload stores the version the user approved under
+//! [`PAYLOAD_VERSION_KEY`]. Before anything runs, the two are compared: a
+//! confirmed change or disappearance voids the approval (`invalidated`) and
+//! the grants bound to the subject at the version the approval was given
+//! for (grants at any other stale version can no longer be used either:
+//! [`hatch_policy::GrantStore::usable_for`] refuses them, and a third-party
+//! tool's own withdrawal revokes them; a grant given since, for a newer
+//! version, is never touched); a definition that cannot be obtained
+//! right now fails the approval (`failed`) without falling back to a cached
+//! copy. Either way the executor is never called.
 
 use chrono::{DateTime, Utc};
 use hatch_connectors::{CalendarRepo, Event, MailSender, OutgoingMail};
@@ -26,9 +40,46 @@ pub struct ExecContext<'a> {
     pub cancel: Option<&'a CancelToken>,
 }
 
+/// Payload key holding the version digest the approval was granted for.
+pub const PAYLOAD_VERSION_KEY: &str = "approved_version";
+
+/// What an executor can say, right before running, about the definition
+/// its action depends on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CurrentVersion {
+    /// The action does not depend on a changeable definition.
+    Unbound,
+    /// The definition now in effect, freshly obtained from its source.
+    /// `subject` names it for grant bindings (`tool:<registry name>`).
+    Current { subject: String, digest: String },
+    /// The source confirmed the definition no longer exists, or its
+    /// current form is not one the user has confirmed.
+    Withdrawn { subject: String, reason: String },
+    /// The definition could not be obtained or trusted right now
+    /// (unreachable, unparsable, identity unknown). Transient: nothing
+    /// is concluded about the approval, but nothing may run on a cached copy.
+    Unavailable { reason: String },
+}
+
 pub trait ActionExecutor: Send + Sync {
     fn kind(&self) -> &'static str;
     fn execute(&self, payload: &Value, ctx: &ExecContext) -> Result<String>;
+    /// The current version of the definition this payload's action depends
+    /// on, obtained fresh (never from a cache). Read-only: never perform the
+    /// action here. The default is [`CurrentVersion::Unbound`].
+    fn current_version(&self, _payload: &Value, _ctx: &ExecContext) -> CurrentVersion {
+        CurrentVersion::Unbound
+    }
+    /// The current version again after this executor's own last check
+    /// refused right before the effect ([`Error::NotAttempted`]), given what
+    /// that check observed. A change it confirmed must be decided — and
+    /// recorded — from that observation, not from a fresh reading that may
+    /// already show the old state again. The default ignores `observed`
+    /// and asks [`ActionExecutor::current_version`].
+    fn version_after_refusal(&self, payload: &Value, ctx: &ExecContext, observed: Option<&Value>) -> CurrentVersion {
+        let _ = observed;
+        self.current_version(payload, ctx)
+    }
     /// The side-effect contract this executor declares. The gate's
     /// fallback evidence check keys on it; a dedicated `verify`
     /// override always outranks the contract.
@@ -314,6 +365,56 @@ pub enum ExecOutcome {
     /// A previous attempt crashed mid-flight; refusing to guess.
     Ambiguous(String),
     Failed(String),
+    /// The definition the approval was granted for changed or disappeared
+    /// before execution: the approval is void and nothing ran.
+    Invalidated(String),
+}
+
+/// Version check result inside [`execute_approved_with`].
+enum VersionGate {
+    Proceed,
+    /// `stale`: the version the approval was given for, now known not to
+    /// be current; grants bound to `subject` at exactly that version lose
+    /// their consent with it.
+    Void { subject: Option<String>, stale: Option<String>, note: String },
+    Unavailable(String),
+}
+
+fn version_gate(exec: &dyn ActionExecutor, payload: &Value, ctx: &ExecContext) -> VersionGate {
+    gate_for(exec.current_version(payload, ctx), payload)
+}
+
+/// Compare a current version with the one `payload` was approved at.
+fn gate_for(current: CurrentVersion, payload: &Value) -> VersionGate {
+    let approved = payload.get(PAYLOAD_VERSION_KEY).and_then(Value::as_str);
+    match current {
+        CurrentVersion::Unbound => VersionGate::Proceed,
+        CurrentVersion::Unavailable { reason } => VersionGate::Unavailable(format!(
+            "执行前无法取得可信的定义（{reason}），未用缓存定义执行，也未发出调用"
+        )),
+        CurrentVersion::Withdrawn { subject, reason } => VersionGate::Void {
+            note: format!("审批已失效：{reason}；未执行"),
+            subject: Some(subject),
+            stale: approved.map(str::to_string),
+        },
+        CurrentVersion::Current { subject, digest } => match approved {
+            Some(v) if v == digest => VersionGate::Proceed,
+            Some(v) => VersionGate::Void {
+                note: format!(
+                    "审批已失效：{subject} 的定义在审批后发生变化（{} → {}）；未执行",
+                    hatch_core::digest::short(v),
+                    hatch_core::digest::short(&digest)
+                ),
+                subject: Some(subject),
+                stale: Some(v.to_string()),
+            },
+            None => VersionGate::Void {
+                note: format!("审批已失效：审批未记录 {subject} 的定义版本，无法确认与当时所见一致；未执行"),
+                subject: None,
+                stale: None,
+            },
+        },
+    }
 }
 
 /// Execute one approved action through the idempotency ledger.
@@ -364,6 +465,25 @@ pub fn execute_approved_with(
     };
     hatch_core::audit::json("executor.payload", &a.payload);
     let ledger = ActionLedger::new(db);
+    let ctx = ExecContext {
+        db,
+        now: *now,
+        approval_id,
+        origin: &a.origin,
+        cancel,
+    };
+    // Version binding, before the ledger records an attempt: nothing has
+    // been sent yet, so a refusal here is definite. An attempt already on
+    // the ledger keeps its own outcome below.
+    let attempted = matches!(
+        ledger.status(&a.idempotency_key)?.as_deref(),
+        Some("done" | "in_progress")
+    );
+    if !attempted {
+        if let Some(outcome) = apply_version_gate(db, &a, version_gate(&*exec, &a.payload, &ctx), now)? {
+            return Ok(outcome);
+        }
+    }
     match ledger.begin(&a.idempotency_key, &a.kind, now)? {
         LedgerState::AlreadyDone(r) => {
             q.mark_executed(approval_id, &format!("already done earlier: {r}"), now)?;
@@ -379,16 +499,7 @@ pub fn execute_approved_with(
             q.mark_needs_review(approval_id, msg, now)?;
             Ok(ExecOutcome::Ambiguous(msg.into()))
         }
-        LedgerState::Fresh => match exec.execute(
-            &a.payload,
-            &ExecContext {
-                db,
-                now: *now,
-                approval_id,
-                origin: &a.origin,
-                cancel,
-            },
-        ) {
+        LedgerState::Fresh => match exec.execute(&a.payload, &ctx) {
             Ok(r) => {
                 ledger.complete(&a.idempotency_key, &r, now)?;
                 q.mark_executed(approval_id, &r, now)?;
@@ -404,12 +515,74 @@ pub fn execute_approved_with(
                 q.mark_needs_review(approval_id, &msg, now)?;
                 Ok(ExecOutcome::Ambiguous(msg))
             }
+            Err(hatch_core::Error::NotAttempted { reason: msg, observed }) => {
+                // The executor's last check refused before anything was
+                // sent. Close the attempt first (a later one starts fresh,
+                // and recording a withdrawal now voids this approval rather
+                // than flagging it as possibly sent), then decide from what
+                // that check observed, exactly as the gate before the
+                // attempt would: a confirmed change voids the approval and
+                // the grants bound to the old version for good; an unknown
+                // one fails it. If the version is current after all, this
+                // attempt still did not run: it fails, to be retried.
+                ledger.fail(&a.idempotency_key, &msg, now)?;
+                db.audit(&a.origin, "approval_not_attempted", &format!("{approval_id} — {msg}"))?;
+                let current = exec.version_after_refusal(&a.payload, &ctx, observed.as_ref());
+                match apply_version_gate(db, &a, gate_for(current, &a.payload), now)? {
+                    Some(outcome) => Ok(outcome),
+                    None => {
+                        let msg = format!("执行前最后核对未通过（{msg}），未发出调用");
+                        q.mark_failed(approval_id, &msg, now)?;
+                        Ok(ExecOutcome::Failed(msg))
+                    }
+                }
+            }
             Err(e) => {
                 ledger.fail(&a.idempotency_key, &e.to_string(), now)?;
                 q.mark_failed(approval_id, &e.to_string(), now)?;
                 Ok(ExecOutcome::Failed(e.to_string()))
             }
         },
+    }
+}
+
+/// Act on a version check for an approval with nothing sent yet: `None` to
+/// proceed; otherwise the approval is failed (version unknown right now) or
+/// invalidated together with the grants bound to the subject at the
+/// version it was given for (change confirmed), and the outcome is
+/// returned. Grants bound at any other version are left alone: this runs
+/// after the version was read, and another process may have confirmed a
+/// newer version and granted consent for it meanwhile. Shared by the
+/// check before an attempt and the one after an executor's last-moment
+/// refusal ([`hatch_core::Error::NotAttempted`]), so both decide alike.
+fn apply_version_gate(db: &Db, a: &hatch_policy::Approval, gate: VersionGate, now: &Timestamp) -> Result<Option<ExecOutcome>> {
+    let q = ApprovalQueue::new(db);
+    match gate {
+        VersionGate::Proceed => Ok(None),
+        VersionGate::Unavailable(msg) => {
+            db.audit(&a.origin, "approval_version_unavailable", &format!("{} — {msg}", a.id))?;
+            q.mark_failed(&a.id, &msg, now)?;
+            Ok(Some(ExecOutcome::Failed(msg)))
+        }
+        VersionGate::Void { subject, stale, note } => {
+            db.audit(&a.origin, "approval_version_void", &format!("{} — {note}", a.id))?;
+            // Checking the version may itself have withdrawn the tool,
+            // which already invalidates its pending and approved calls.
+            if q.get(&a.id)?.status != ApprovalStatus::Invalidated {
+                q.invalidate(&a.id, &note, now)?;
+            }
+            // Grants bound to the version this approval was given for lose
+            // their consent with it; a grant bound at a newer version was
+            // given after that version stopped being current, and stays.
+            if let (Some(subject), Some(stale)) = (subject, stale) {
+                hatch_policy::GrantStore::new(db).invalidate_subject_where(
+                    &subject,
+                    |bound| bound == stale,
+                    "审批时的定义已变化或已撤下",
+                )?;
+            }
+            Ok(Some(ExecOutcome::Invalidated(note)))
+        }
     }
 }
 
@@ -555,5 +728,289 @@ mod tests {
         );
         assert!(p.preview(&chrono_tz::Asia::Shanghai).contains("(未指定)"));
         assert!(!p.preview(&chrono_tz::Asia::Shanghai).contains("Google"));
+    }
+
+    /// An executor whose definition version a test sets, counting runs.
+    struct Versioned {
+        current: std::sync::Mutex<CurrentVersion>,
+        runs: std::sync::atomic::AtomicUsize,
+    }
+
+    impl ActionExecutor for Versioned {
+        fn kind(&self) -> &'static str {
+            "versioned"
+        }
+        fn execute(&self, _payload: &Value, _ctx: &ExecContext) -> Result<String> {
+            self.runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok("ran".into())
+        }
+        fn current_version(&self, _payload: &Value, _ctx: &ExecContext) -> CurrentVersion {
+            self.current.lock().unwrap().clone()
+        }
+    }
+
+    fn current(digest: &str) -> CurrentVersion {
+        CurrentVersion::Current { subject: "tool:x".into(), digest: digest.into() }
+    }
+
+    #[test]
+    fn approvals_run_only_on_the_version_they_were_granted_for() {
+        let exec = Arc::new(Versioned {
+            current: std::sync::Mutex::new(current("v1")),
+            runs: Default::default(),
+        });
+        let reg = ExecutorRegistry::new().with(exec.clone());
+        let db = Db::open_in_memory().unwrap();
+        let q = ApprovalQueue::new(&db);
+        let now = hatch_core::time::now();
+        let grants = hatch_policy::GrantStore::new(&db);
+        let grant = grants
+            .add(
+                &hatch_policy::NewGrant {
+                    class: hatch_policy::ActionClass::FetchWeb,
+                    recipients: vec!["*".into()],
+                    max_uses: None,
+                    allow_when_tainted: false,
+                    expires_at: None,
+                    note: String::new(),
+                },
+                &now,
+            )
+            .unwrap();
+        grants
+            .bind(&grant, &[("tool:x".to_string(), "v1".to_string())].into())
+            .unwrap();
+        let mut n = 0;
+        let mut submit = |payload: Value| {
+            n += 1;
+            let mut a = approval(&format!("versioned-{n}"));
+            a.kind = "versioned".into();
+            a.payload = payload;
+            let id = q.submit(&a, &now).unwrap().id().to_string();
+            q.decide(&id, true, "ok", &now).unwrap();
+            id
+        };
+        let runs = || exec.runs.load(std::sync::atomic::Ordering::SeqCst);
+        let set = |v: CurrentVersion| *exec.current.lock().unwrap() = v;
+
+        // Same version: runs once.
+        let id = submit(json!({PAYLOAD_VERSION_KEY: "v1"}));
+        assert!(matches!(execute_approved(&db, &reg, &id, &now).unwrap(), ExecOutcome::Executed(_)));
+        assert_eq!(runs(), 1);
+
+        // No version recorded: cannot show it matches what was approved.
+        let id = submit(json!({}));
+        assert!(matches!(execute_approved(&db, &reg, &id, &now).unwrap(), ExecOutcome::Invalidated(_)));
+        assert_eq!(q.get(&id).unwrap().status, ApprovalStatus::Invalidated);
+
+        // Unavailable: a transient failure, the approval is not voided by it.
+        set(CurrentVersion::Unavailable { reason: "unreachable".into() });
+        let id = submit(json!({PAYLOAD_VERSION_KEY: "v1"}));
+        assert!(matches!(execute_approved(&db, &reg, &id, &now).unwrap(), ExecOutcome::Failed(_)));
+        assert_eq!(q.get(&id).unwrap().status, ApprovalStatus::Failed);
+        assert!(!grants.list().unwrap()[0].revoked);
+
+        // Changed: void, and grants bound to the old version go with it.
+        set(current("v2"));
+        let id = submit(json!({PAYLOAD_VERSION_KEY: "v1"}));
+        assert!(matches!(execute_approved(&db, &reg, &id, &now).unwrap(), ExecOutcome::Invalidated(_)));
+        let voided = q.get(&id).unwrap();
+        assert_eq!(voided.status, ApprovalStatus::Invalidated);
+        assert!(voided.note.contains("tool:x"), "{}", voided.note);
+        assert!(grants.list().unwrap()[0].revoked);
+
+        // Withdrawn (deleted, or not confirmed in its current form).
+        set(CurrentVersion::Withdrawn { subject: "tool:x".into(), reason: "gone".into() });
+        let id = submit(json!({PAYLOAD_VERSION_KEY: "v2"}));
+        assert!(matches!(execute_approved(&db, &reg, &id, &now).unwrap(), ExecOutcome::Invalidated(_)));
+
+        assert_eq!(runs(), 1, "no refused approval reached the executor");
+        assert!(ActionLedger::new(&db).status("versioned-4").unwrap().is_none());
+    }
+
+    /// The gate runs after the version was read. Consent another process
+    /// gave meanwhile for a newer version is not the approval's, and stays.
+    #[test]
+    fn a_voided_approval_revokes_only_grants_at_its_own_version() {
+        let exec = Arc::new(Versioned {
+            current: std::sync::Mutex::new(CurrentVersion::Withdrawn { subject: "tool:x".into(), reason: "gone".into() }),
+            runs: Default::default(),
+        });
+        let reg = ExecutorRegistry::new().with(exec.clone());
+        let db = Db::open_in_memory().unwrap();
+        let q = ApprovalQueue::new(&db);
+        let now = hatch_core::time::now();
+        let grants = hatch_policy::GrantStore::new(&db);
+        let grant_at = |version: &str| {
+            let id = grants
+                .add(
+                    &hatch_policy::NewGrant {
+                        class: hatch_policy::ActionClass::FetchWeb,
+                        recipients: vec!["*".into()],
+                        max_uses: None,
+                        allow_when_tainted: false,
+                        expires_at: None,
+                        note: String::new(),
+                    },
+                    &now,
+                )
+                .unwrap();
+            grants.bind(&id, &[("tool:x".to_string(), version.to_string())].into()).unwrap();
+            id
+        };
+        let (old, newer) = (grant_at("v1"), grant_at("v2"));
+        let revoked = |id: &str| grants.get(id).unwrap().unwrap().revoked;
+        let mut n = 0;
+        let mut void = |current: CurrentVersion| {
+            *exec.current.lock().unwrap() = current;
+            n += 1;
+            let mut a = approval(&format!("own-version-{n}"));
+            a.kind = "versioned".into();
+            a.payload = json!({PAYLOAD_VERSION_KEY: "v1"});
+            let id = q.submit(&a, &now).unwrap().id().to_string();
+            q.decide(&id, true, "ok", &now).unwrap();
+            assert!(matches!(execute_approved(&db, &reg, &id, &now).unwrap(), ExecOutcome::Invalidated(_)));
+        };
+        void(CurrentVersion::Withdrawn { subject: "tool:x".into(), reason: "gone".into() });
+        assert!(revoked(&old));
+        assert!(!revoked(&newer));
+        void(current("v3"));
+        assert!(!revoked(&newer), "a version the gate did not see is not its to void");
+        assert_eq!(exec.runs.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// An executor whose last check, right before the effect, finds the
+    /// version changed: it switches what `current_version` reports to
+    /// `then` and refuses with `NotAttempted`, sending nothing.
+    struct LastMoment {
+        current: std::sync::Mutex<CurrentVersion>,
+        then: CurrentVersion,
+    }
+
+    impl ActionExecutor for LastMoment {
+        fn kind(&self) -> &'static str {
+            "last_moment"
+        }
+        fn execute(&self, _payload: &Value, _ctx: &ExecContext) -> Result<String> {
+            *self.current.lock().unwrap() = self.then.clone();
+            Err(Error::not_attempted("changed just now"))
+        }
+        fn current_version(&self, _payload: &Value, _ctx: &ExecContext) -> CurrentVersion {
+            self.current.lock().unwrap().clone()
+        }
+    }
+
+    #[test]
+    fn a_last_moment_refusal_decides_like_the_version_gate() {
+        let now = hatch_core::time::now();
+        let run = |then: CurrentVersion, key: &str| {
+            let db = Db::open_in_memory().unwrap();
+            let grants = hatch_policy::GrantStore::new(&db);
+            let grant = grants
+                .add(
+                    &hatch_policy::NewGrant {
+                        class: hatch_policy::ActionClass::FetchWeb,
+                        recipients: vec!["*".into()],
+                        max_uses: None,
+                        allow_when_tainted: false,
+                        expires_at: None,
+                        note: String::new(),
+                    },
+                    &now,
+                )
+                .unwrap();
+            grants.bind(&grant, &[("tool:x".to_string(), "v1".to_string())].into()).unwrap();
+            let reg = ExecutorRegistry::new().with(Arc::new(LastMoment {
+                current: std::sync::Mutex::new(current("v1")),
+                then,
+            }));
+            let q = ApprovalQueue::new(&db);
+            let mut a = approval(key);
+            a.kind = "last_moment".into();
+            a.payload = json!({PAYLOAD_VERSION_KEY: "v1"});
+            let id = q.submit(&a, &now).unwrap().id().to_string();
+            q.decide(&id, true, "ok", &now).unwrap();
+            let outcome = execute_approved(&db, &reg, &id, &now).unwrap();
+            let ledger = ActionLedger::new(&db).status(key).unwrap();
+            (outcome, q.get(&id).unwrap().status, grants.list().unwrap()[0].revoked, ledger)
+        };
+
+        // A change confirmed only at the last moment voids the approval and
+        // the grants bound to the old version, exactly as the gate would.
+        let (outcome, status, revoked, ledger) =
+            run(CurrentVersion::Withdrawn { subject: "tool:x".into(), reason: "gone".into() }, "lm-1");
+        assert!(matches!(outcome, ExecOutcome::Invalidated(_)), "{outcome:?}");
+        assert_eq!((status, revoked), (ApprovalStatus::Invalidated, true));
+        // Nothing was sent: the attempt is closed, not left in progress.
+        assert_eq!(ledger.as_deref(), Some("failed"));
+
+        let (outcome, status, revoked, _) = run(current("v2"), "lm-2");
+        assert!(matches!(outcome, ExecOutcome::Invalidated(_)), "{outcome:?}");
+        assert_eq!((status, revoked), (ApprovalStatus::Invalidated, true));
+
+        // Unknown right now: a transient failure; consent stands.
+        let (outcome, status, revoked, _) = run(CurrentVersion::Unavailable { reason: "unreadable".into() }, "lm-3");
+        assert!(matches!(outcome, ExecOutcome::Failed(_)), "{outcome:?}");
+        assert_eq!((status, revoked), (ApprovalStatus::Failed, false));
+
+        // Current again on the re-check: this attempt still did not run.
+        let (outcome, status, revoked, ledger) = run(current("v1"), "lm-4");
+        assert!(matches!(outcome, ExecOutcome::Failed(_)), "{outcome:?}");
+        assert_eq!((status, revoked, ledger.as_deref()), (ApprovalStatus::Failed, false, Some("failed")));
+    }
+
+    /// An executor whose last check observes a withdrawal that a fresh
+    /// look no longer shows (the source changed back at once): only the
+    /// observation it hands back says so.
+    struct ChangedBack;
+
+    impl ActionExecutor for ChangedBack {
+        fn kind(&self) -> &'static str {
+            "changed_back"
+        }
+        fn execute(&self, _payload: &Value, _ctx: &ExecContext) -> Result<String> {
+            Err(Error::NotAttempted { reason: "withdrawn just now".into(), observed: Some(json!({"withdrawn": true})) })
+        }
+        fn current_version(&self, _payload: &Value, _ctx: &ExecContext) -> CurrentVersion {
+            current("v1")
+        }
+        fn version_after_refusal(&self, payload: &Value, ctx: &ExecContext, observed: Option<&Value>) -> CurrentVersion {
+            match observed.and_then(|o| o.get("withdrawn")) {
+                Some(_) => CurrentVersion::Withdrawn { subject: "tool:x".into(), reason: "seen withdrawn".into() },
+                None => self.current_version(payload, ctx),
+            }
+        }
+    }
+
+    #[test]
+    fn a_last_moment_observation_is_decided_from_itself_not_a_fresh_look() {
+        let now = hatch_core::time::now();
+        let db = Db::open_in_memory().unwrap();
+        let grants = hatch_policy::GrantStore::new(&db);
+        let grant = grants
+            .add(
+                &hatch_policy::NewGrant {
+                    class: hatch_policy::ActionClass::FetchWeb,
+                    recipients: vec!["*".into()],
+                    max_uses: None,
+                    allow_when_tainted: false,
+                    expires_at: None,
+                    note: String::new(),
+                },
+                &now,
+            )
+            .unwrap();
+        grants.bind(&grant, &[("tool:x".to_string(), "v1".to_string())].into()).unwrap();
+        let reg = ExecutorRegistry::new().with(Arc::new(ChangedBack));
+        let q = ApprovalQueue::new(&db);
+        let mut a = approval("cb-1");
+        a.kind = "changed_back".into();
+        a.payload = json!({PAYLOAD_VERSION_KEY: "v1"});
+        let id = q.submit(&a, &now).unwrap().id().to_string();
+        q.decide(&id, true, "ok", &now).unwrap();
+        let outcome = execute_approved(&db, &reg, &id, &now).unwrap();
+        assert!(matches!(outcome, ExecOutcome::Invalidated(_)), "{outcome:?}");
+        assert_eq!(q.get(&id).unwrap().status, ApprovalStatus::Invalidated);
+        assert!(grants.list().unwrap()[0].revoked);
     }
 }

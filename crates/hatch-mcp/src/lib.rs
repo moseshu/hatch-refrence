@@ -14,7 +14,12 @@
 //!   path and a per-transport origin (`mcp:http`).
 //! * Adapter: remote tools are registered as `mcp_<server>_<tool>` and
 //!   their calls are deferred to the approval queue (`mcp_call`); server
-//!   output is always `Trust::Untrusted`.
+//!   output is always `Trust::Untrusted`, and so is the tools' own metadata
+//!   (bounded and labelled before the model sees it).
+//! * Trust: each tool's version is the digest of its server identity and
+//!   full original definition ([`trust`]). Only tools trusted at their
+//!   current version are offered; approvals bind to the version and are
+//!   re-checked against a fresh listing right before the call.
 
 pub mod adapter;
 pub mod client;
@@ -30,9 +35,10 @@ pub mod server;
 pub mod server_stdio;
 pub mod tls;
 pub mod transport;
+pub mod trust;
 pub mod types;
 
-pub use adapter::{mcp_tool, McpCallExecutor, McpTool};
+pub use adapter::{mcp_tool, ConfigIdentity, McpCallExecutor, McpConnection, McpTool};
 pub use client::{Client, PROTOCOL_VERSION};
 pub use client_tokens::{
     registry_path, ClientIdentity, ClientRegistry, ClientToken, REGISTRY_FILE,
@@ -47,4 +53,5 @@ pub use server::{
 };
 pub use tls::load_server_config;
 pub use transport::AnyClient;
-pub use types::{McpServerConfig, PromptInfo, ResourceInfo, ToolInfo};
+pub use trust::{split_trusted_version, tool_digest, tool_subject_for, trusted_version, Reconciled, Seen, TrustRecord, TrustState, TrustStore};
+pub use types::{list_all_tools, parse_tool_list, valid_server_name, valid_tool_name, McpServerConfig, PromptInfo, ResourceInfo, ToolInfo};

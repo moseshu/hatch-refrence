@@ -14,6 +14,8 @@
 //!    the new-recipient reason (its patterns name them) and — only with
 //!    `allow_when_tainted` — the taint reason (never for `exec_command`).
 //!    Sensitive-data reasons are never waived by a grant.
+//!    A grant bound to another version of the policy or of the tool
+//!    ([`ActionRequest::versions`]) waives nothing (see [`crate::grants`]).
 //! 5. A **scoped** gatekeeper (scheduled jobs) additionally requires approval
 //!    for every taint-gated class outside its scope; grants cannot waive that,
 //!    so a job's scope can only narrow what the user's policy allows.
@@ -21,7 +23,7 @@
 //! Moses <moseshu25@gmail.com>
 
 use crate::action::{ActionClass, Autonomy, DataLabel};
-use crate::grants::Grant;
+use crate::grants::{Grant, POLICY_SUBJECT};
 use hatch_core::time::Timestamp;
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -40,6 +42,15 @@ impl Default for PolicyConfig {
 impl PolicyConfig {
     pub fn level(&self, c: ActionClass) -> Autonomy {
         self.autonomy.get(&c).copied().unwrap_or(c.default_autonomy())
+    }
+
+    /// Version of this configuration: changes whenever any class's
+    /// autonomy (or the policy code's version) changes. Grants bind to it.
+    pub fn version(&self) -> String {
+        hatch_core::digest::version_digest(
+            "hatch.policy",
+            &serde_json::json!({"code": crate::POLICY_VERSION, "autonomy": self.autonomy}),
+        )
     }
 
     /// Set a level, clamped to the class ceiling. Returns the effective level.
@@ -61,6 +72,10 @@ pub struct ActionRequest {
     pub labels: Vec<DataLabel>,
     /// The context that produced this action contains untrusted content.
     pub tainted: bool,
+    /// Versions of what the user would be consenting to, by subject
+    /// (`tool:<name>` → digest of its definition). The gatekeeper adds the
+    /// policy version itself; see [`Gatekeeper::versions_for`].
+    pub versions: BTreeMap<String, String>,
 }
 
 impl ActionRequest {
@@ -114,6 +129,14 @@ impl Gatekeeper {
         Gatekeeper { config, scope: Some(scope) }
     }
 
+    /// The versions a grant used for `req` binds to: the request's own
+    /// subjects plus this gatekeeper's policy version.
+    pub fn versions_for(&self, req: &ActionRequest) -> BTreeMap<String, String> {
+        let mut versions = req.versions.clone();
+        versions.insert(POLICY_SUBJECT.to_string(), self.config.version());
+        versions
+    }
+
     pub fn evaluate(&self, req: &ActionRequest, grants: &[Grant], now: &Timestamp) -> Decision {
         let Some(class) = req.class else {
             return Decision::Deny { reason: "action has no class".into() };
@@ -154,7 +177,14 @@ impl Gatekeeper {
         if reasons.is_empty() {
             return Decision::Allow { notify: level == Autonomy::ActNotify, grant: None };
         }
-        for g in grants.iter().filter(|g| g.class == class && g.is_active(now) && g.covers(&req.recipients)) {
+        let versions = self.versions_for(req);
+        for g in grants.iter().filter(|g| {
+            g.class == class
+                && g.is_active(now)
+                && g.covers(&req.recipients)
+                && g.covers_versions(&versions)
+                && g.version_conflicts(&versions).is_empty()
+        }) {
             let waived = reasons.iter().all(|r| match r {
                 Reason::Default(_) | Reason::NewRecipients(_) => true,
                 // Commands planned from untrusted content always go to the user.
@@ -185,6 +215,7 @@ mod tests {
             created_at: hatch_core::time::now(),
             revoked: false,
             note: String::new(),
+            bindings: BTreeMap::new(),
         }
     }
 
@@ -289,5 +320,28 @@ mod tests {
         let wide = Gatekeeper::scoped(PolicyConfig::default(), vec![ActionClass::SendMessage]);
         assert!(matches!(wide.evaluate(&send("a@corp.com"), &[grant(true)], &now), Decision::Allow { .. }));
         assert!(matches!(narrow.evaluate(&ActionRequest::new(ActionClass::ReadPersonal, "r"), &[], &now), Decision::Allow { .. }));
+    }
+
+    #[test]
+    fn grants_bound_to_another_version_waive_nothing() {
+        let g = Gatekeeper::new(PolicyConfig::default());
+        let now = hatch_core::time::now();
+        let mut req = send("a@corp.com");
+        req.versions.insert("tool:send_email".into(), "t1".into());
+        let mut bound = grant(false);
+        bound.bindings = g.versions_for(&req);
+        assert!(matches!(g.evaluate(&req, &[bound.clone()], &now), Decision::Allow { .. }));
+        // The tool definition changed.
+        let mut changed = req.clone();
+        changed.versions.insert("tool:send_email".into(), "t2".into());
+        assert!(matches!(g.evaluate(&changed, &[bound.clone()], &now), Decision::RequireApproval { .. }));
+        // The policy changed, even in a class unrelated to sending.
+        let mut revised = PolicyConfig::default();
+        revised.set(ActionClass::WriteFile, Autonomy::Draft);
+        assert_ne!(revised.version(), PolicyConfig::default().version());
+        let g2 = Gatekeeper::new(revised);
+        assert!(matches!(g2.evaluate(&req, &[bound], &now), Decision::RequireApproval { .. }));
+        // The same configuration built twice has one version.
+        assert_eq!(PolicyConfig::default().version(), PolicyConfig::default().version());
     }
 }

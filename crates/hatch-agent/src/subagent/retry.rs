@@ -254,6 +254,7 @@ mod tests {
             scratch_dir: scratch.clone(),
             timeout_secs: 600,
             grants: vec![],
+            tool_versions: Default::default(),
         };
         let err = match spawn_child(&task, Path::new("/nonexistent/hatch-binary")) {
             Ok(_) => panic!("a missing binary must fail"),

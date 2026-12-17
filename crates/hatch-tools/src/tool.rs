@@ -125,6 +125,23 @@ pub trait Tool: Send + Sync {
     fn to_approval(&self, _args: &Value, _ctx: &ToolContext) -> Result<Option<NewApproval>> {
         Ok(None)
     }
+
+    /// The identity standing grants bind this tool's version under.
+    /// Defaults to the registry name; third-party tools use their
+    /// structured identity instead (registry names can collide across
+    /// servers, so they never carry a security decision).
+    fn subject(&self) -> String {
+        hatch_policy::tool_subject(&self.name())
+    }
+
+    /// Version of this tool's definition, which standing grants bind to.
+    /// Defaults to the digest of the model-facing spec; tools whose real
+    /// definition lives elsewhere (third-party servers) override it with
+    /// the digest of the full original definition.
+    fn version(&self) -> String {
+        let spec = serde_json::to_value(self.spec()).unwrap_or(Value::Null);
+        hatch_core::digest::version_digest("hatch.tool", &spec)
+    }
 }
 
 /// Ordered set of tools offered to the model.
