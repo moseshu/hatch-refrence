@@ -32,7 +32,10 @@ pub use action::{ActionClass, Autonomy, DataLabel, Reversibility};
 pub use approvals::{Approval, ApprovalQueue, ApprovalStatus, NewApproval, SubmitOutcome};
 pub use attention::{AttentionPolicy, Delivery, Notification, Notifier, Priority};
 pub use gate::{ActionRequest, Decision, Gatekeeper, PolicyConfig};
-pub use grants::{command_pattern_matches, host_pattern_matches, path_pattern_matches, Grant, GrantStore, NewGrant};
+pub use grants::{
+    command_pattern_matches, host_pattern_matches, mcp_target, path_pattern_matches, split_mcp_target, third_party_pattern_matches,
+    tool_subject, valid_third_party_pattern, Grant, GrantStore, NewGrant, POLICY_SUBJECT,
+};
 pub use ledger::{ActionLedger, LedgerState};
 pub use outbound::{is_outbound_tool_name, recheck_class};
 pub use safety_floor::{floor_reading, FloorReading, FloorRule};

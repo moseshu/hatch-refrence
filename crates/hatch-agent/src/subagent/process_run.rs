@@ -70,21 +70,45 @@ mod tests {
 }
 
 /// Standing grants active in the parent, for the child to seed into its
-/// own database (it cannot see the shared one).
+/// own database (it cannot see the shared one). A limited grant's
+/// remaining uses are lent to the child for the run ([`GrantStore::reserve`]):
+/// while it runs, neither the parent nor another child can spend them, so
+/// separate processes can never use more than the grant allows. A grant
+/// with nothing left to lend is not passed on.
 fn grant_wires(parent: &Agent, now: &Timestamp) -> Vec<GrantWire> {
-    let Ok(grants) = GrantStore::new(parent.db).list() else { return vec![] };
+    let store = GrantStore::new(parent.db);
+    let Ok(grants) = store.list() else { return vec![] };
     grants
         .into_iter()
         .filter(|g| g.is_active(now))
-        .map(|g| GrantWire {
-            class: g.class.as_str().to_string(),
-            recipients: g.recipients,
-            max_uses: g.max_uses,
-            allow_when_tainted: g.allow_when_tainted,
-            expires_at: g.expires_at.map(|e| to_rfc3339(&e)),
-            note: g.note,
+        .filter_map(|g| {
+            let reserved = match g.max_uses {
+                None => None,
+                Some(_) => Some(store.reserve(&g.id, now).ok().flatten()?),
+            };
+            Some(GrantWire {
+                id: g.id,
+                class: g.class.as_str().to_string(),
+                recipients: g.recipients,
+                max_uses: reserved.or(g.max_uses),
+                allow_when_tainted: g.allow_when_tainted,
+                expires_at: g.expires_at.map(|e| to_rfc3339(&e)),
+                note: g.note,
+                bindings: g.bindings,
+                reserved,
+            })
         })
         .collect()
+}
+
+/// Give back every use lent for a child that never started.
+fn return_lent(db: &Db, lent: &[GrantWire]) {
+    let store = GrantStore::new(db);
+    for w in lent {
+        if let Some(n) = w.reserved {
+            let _ = store.refund(&w.id, n);
+        }
+    }
 }
 
 /// Replay the approvals a child process queued (or auto-executed) into the
@@ -144,19 +168,29 @@ fn replay_approvals(db: &Db, wires: &[ApprovalWire], now: &Timestamp) -> Vec<Str
     ids
 }
 
-/// Consume, in the shared database, the grants a child process used
-/// (matched by content — child-side grant ids are random). Best-effort:
-/// a failure here only means the parent's counters lag, never a crash.
-fn replay_grants(db: &Db, consumed: &[ConsumedGrant], now: &Timestamp) {
-    let Ok(grants) = GrantStore::new(db).list() else { return };
+/// Settle, in the shared database, the grants lent to a child process:
+/// carry over the bindings its uses made, count uses of unlimited grants,
+/// and refund lent uses it reports unused. A child that never reported
+/// (crash, timeout, kill) may have used any of them, so its lent uses stay
+/// spent. Best-effort: a failure here only means the parent's counters
+/// are conservative, never a crash.
+fn replay_grants(db: &Db, lent: &[GrantWire], outcome: &ProcessOutcome) {
     let store = GrantStore::new(db);
-    for c in consumed {
-        for _ in 0..c.uses.max(0) {
-            if let Some(g) = grants
-                .iter()
-                .find(|g| g.class.as_str() == c.class && g.recipients == c.recipients && g.note == c.note && g.is_active(now))
-            {
-                let _ = store.consume(&g.id);
+    for w in lent {
+        let used: Vec<&ConsumedGrant> = outcome.consumed_grants.iter().filter(|c| c.id == w.id).collect();
+        let uses: i64 = used.iter().map(|c| c.uses.max(0)).sum();
+        for c in &used {
+            let _ = store.bind(&w.id, &c.bindings);
+        }
+        match w.reserved {
+            Some(lent) if outcome.reported => {
+                let _ = store.refund(&w.id, (lent - uses).max(0));
+            }
+            Some(_) => {}
+            None => {
+                for _ in 0..uses {
+                    let _ = store.consume(&w.id);
+                }
             }
         }
     }
@@ -201,6 +235,15 @@ fn build_task(
         Some(b) => b.clone(),
         None => std::env::current_exe().map_err(|e| format!("无法确定当前可执行文件：{e}"))?,
     };
+    let tool_versions = tools
+        .iter()
+        .filter_map(|name| {
+            parent
+                .tools
+                .get(name)
+                .map(|t| (name.clone(), hatch_tools::Tool::version(t.as_ref())))
+        })
+        .collect();
     let task = ProcessTask {
         run_id: run_id.to_string(),
         agent_type: ty.name.clone(),
@@ -227,6 +270,7 @@ fn build_task(
         scratch_dir: scratch,
         timeout_secs: d.timeout_secs,
         grants: grant_wires(parent, pc.now),
+        tool_versions,
     };
     Ok((task, binary))
 }
@@ -251,8 +295,14 @@ pub(crate) fn run_process(
     // The child's transcript lives in its own (deleted) database; record
     // the run under the `subagent:<id>` label.
     let _ = store.start(run_id, &format!("subagent:{run_id}"));
-    let outcome = spawn::run_child(&task, &binary, store, pc.cancel, pc.observer)?;
-    Ok(finish_process(parent.db, store, run_id, &ty.name, outcome, child_depth, pc.now, pc.observer))
+    let outcome = match spawn::run_child(&task, &binary, store, pc.cancel, pc.observer) {
+        Ok(outcome) => outcome,
+        Err(e) => {
+            return_lent(parent.db, &task.grants);
+            return Err(e);
+        }
+    };
+    Ok(finish_process(parent.db, store, run_id, &ty.name, &task.grants, outcome, child_depth, pc.now, pc.observer))
 }
 
 /// Unregister a run when its monitor thread ends, even on panic.
@@ -287,7 +337,13 @@ pub(crate) fn start_process(
     let child_depth = d.depth + 1;
     let (task, binary) = build_task(parent, d, spec, pc, run_id, ty, top, parent_ref)
         .map_err(|m| SpawnFailure::permanent(m, "configuration error"))?;
-    let mut live = spawn_child(&task, &binary)?;
+    let mut live = match spawn_child(&task, &binary) {
+        Ok(live) => live,
+        Err(e) => {
+            return_lent(parent.db, &task.grants);
+            return Err(e);
+        }
+    };
     let _ = store.set_child_pid(run_id, live.pid());
     let _ = store.start(run_id, &format!("subagent:{run_id}"));
     let cancel = CancelToken::new();
@@ -300,6 +356,7 @@ pub(crate) fn start_process(
     // reconcile see the run from the very beginning.
     if !registry.register(run_id, entry) {
         drop(live); // ChildGuard kills the child and removes the scratch dir.
+        return_lent(parent.db, &task.grants);
         return Err(SpawnFailure::permanent(
             format!("sub-agent {run_id} is already running"),
             "start failed",
@@ -310,6 +367,7 @@ pub(crate) fn start_process(
     let now = *pc.now;
     let run_id_owned = run_id.to_string();
     let registry = Arc::clone(registry);
+    let lent = task.grants.clone();
     // The monitor thread never calls the model and never writes
     // user-visible content: the result returns through the handoff
     // table for the next turn.
@@ -325,7 +383,7 @@ pub(crate) fn start_process(
             move || registry.is_paused(&run_id)
         };
         let outcome = live.wait(&store, &cancel, None, &paused);
-        let out = finish_process(&db, &store, &run_id_owned, &ty_name, outcome, child_depth, &now, None);
+        let out = finish_process(&db, &store, &run_id_owned, &ty_name, &lent, outcome, child_depth, &now, None);
         let _ = store.save_handoff(&run_id_owned, &out.handoff, out.tainted, &now);
     });
     Ok(StartedRun { run_id: run_id.to_string(), agent_type: ty.name.clone(), task: spec.task.clone() })
@@ -340,13 +398,14 @@ fn finish_process(
     store: &RunStore,
     run_id: &str,
     ty_name: &str,
+    lent: &[GrantWire],
     outcome: ProcessOutcome,
     child_depth: usize,
     now: &Timestamp,
     observer: Option<&Observer>,
 ) -> ChildOutcome {
     let approvals = replay_approvals(db, &outcome.approvals, now);
-    replay_grants(db, &outcome.consumed_grants, now);
+    replay_grants(db, lent, &outcome);
     let _ = store.finish(run_id, outcome.status, &RunResult {
         steps: outcome.steps,
         answer: outcome.answer.clone().unwrap_or_default(),

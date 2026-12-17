@@ -99,6 +99,10 @@ pub struct App {
     mcp: OnceLock<McpSetup>,
     /// Shared executor for approved `mcp_call` payloads.
     pub mcp_executor: Arc<McpCallExecutor>,
+    /// Set in a sub-agent child process: the versions of the tools its
+    /// parent offers. The child's scratch database has no trust records,
+    /// so MCP tools are offered only at exactly these versions instead.
+    pub mcp_trusted_versions: Option<std::collections::BTreeMap<String, String>>,
     /// Shared executor for approved `connector_call` payloads.
     pub connector_executor: Arc<ConnectorCallExecutor>,
     /// Sub-agents running in this process (async delegation): run id →
@@ -108,11 +112,135 @@ pub struct App {
     pub subagent_registry: Arc<ChildRegistry>,
 }
 
+/// The identity each MCP server has under the configuration on disk right
+/// now (see [`McpCallExecutor::with_config_identity`]): a long-running
+/// process re-reads it before every approved call.
+///
+/// Read through [`AppConfig::load_current`], the same reader every other
+/// MCP entry point uses: a missing, unparsable or invalid configuration
+/// (duplicate server names, …) is an error — the call is refused and no
+/// trust record changes — never a guess at which entry is meant.
+fn configured_mcp_identity(home: &Path) -> hatch_mcp::ConfigIdentity {
+    let path = home.join("config.toml");
+    Arc::new(move |server: &str| -> hatch_core::Result<Option<serde_json::Value>> {
+        current_mcp_identity(&path, server).map_err(|e| hatch_core::Error::Config(format!("{e:#}")))
+    })
+}
+
+/// The identity `server` has under the configuration at `path` now, or
+/// `None` when that configuration does not declare it as an enabled,
+/// validly named server (it is then withdrawn, as by
+/// [`hatch_mcp::TrustStore::sync_config`]).
+fn current_mcp_identity(path: &Path, server: &str) -> Result<Option<serde_json::Value>> {
+    Ok(current_mcp_server(path, server)?.map(|s| s.identity_value()))
+}
+
+/// How the configuration at `path` declares `server` now — its identity
+/// and its trust policy (`trust_new_tools`) from one reading — or `None`
+/// when it does not declare it as an enabled, validly named server.
+fn current_mcp_server(path: &Path, server: &str) -> Result<Option<hatch_mcp::McpServerConfig>> {
+    let config = AppConfig::load_current(path)?;
+    Ok(config
+        .mcp_servers
+        .into_iter()
+        .find(|s| s.enabled && s.name == server && hatch_mcp::valid_server_name(&s.name)))
+}
+
+/// One line per server [`hatch_mcp::TrustStore::sync_config`] withdrew.
+fn sync_notes(report: Vec<(String, usize, bool)>) -> Vec<String> {
+    report
+        .into_iter()
+        .map(|(server, n, configured)| {
+            if configured {
+                format!("MCP 服务器 {server} 的启动方式或地址已变化，其 {n} 个工具已撤下，重新连接后需复核")
+            } else {
+                format!("MCP 服务器 {server} 已不在配置中（或已停用），其 {n} 个工具已撤下；重新启用后需复核")
+            }
+        })
+        .collect()
+}
+
 /// Connected MCP servers and the tools they offer.
+///
+/// The connection (clients, what each server listed) is made once per
+/// process; *which* listed tools are offered is read from the trust store
+/// on every call, so a tool withdrawn later in the process (by an
+/// approved call's re-check, `hatch mcp review`, or another process) stops
+/// being offered at once and a re-confirmed tool comes back under its new
+/// epoch.
 pub struct McpSetup {
     pub clients: Arc<std::sync::Mutex<HashMap<String, Arc<std::sync::Mutex<AnyClient>>>>>,
-    pub tools: Vec<(String, ToolInfo)>,
+    /// Every tool each connected server listed at connect time, in order.
+    pub listed: Vec<(String, ToolInfo)>,
+    /// Each connected server's identity under this process's config.
+    pub identities: HashMap<String, serde_json::Value>,
     pub warnings: Vec<String>,
+    db: Arc<Db>,
+}
+
+impl McpSetup {
+    /// Registry labels shared by tools of different servers (e.g. `lab` /
+    /// `eu_lookup` and `lab_eu` / `lookup` are both `mcp_lab_eu_lookup`).
+    /// The model could not tell them apart, so neither is offered.
+    fn colliding(&self, server: &str, name: &str) -> bool {
+        let label = hatch_mcp::McpTool::tool_name(server, name);
+        self.listed
+            .iter()
+            .filter(|(s, t)| hatch_mcp::McpTool::tool_name(s, &t.name) == label)
+            .count()
+            > 1
+    }
+
+    /// The trust epoch `info` is offered under right now, or `None` when
+    /// it is not trusted at this exact definition (or its registry label
+    /// collides with another server's tool).
+    fn trusted_epoch(&self, server: &str, info: &ToolInfo) -> Option<i64> {
+        if self.colliding(server, &info.name) {
+            return None;
+        }
+        let identity = self.identities.get(server)?;
+        let digest = hatch_mcp::tool_digest(identity, &info.raw);
+        let record = hatch_mcp::TrustStore::new(&self.db).get(server, &info.name).ok()??;
+        record.trusts(&digest).then_some(record.epoch)
+    }
+
+    /// Listed tools trusted at their current version: the only ones offered.
+    pub fn tools(&self) -> Vec<(String, ToolInfo)> {
+        self.listed
+            .iter()
+            .filter(|(server, info)| self.trusted_epoch(server, info).is_some())
+            .cloned()
+            .collect()
+    }
+
+    /// Tools of connected servers withheld until the user reviews them
+    /// (`hatch mcp review`).
+    pub fn held(&self) -> Vec<hatch_mcp::TrustRecord> {
+        hatch_mcp::TrustStore::new(&self.db)
+            .list(Some(hatch_mcp::TrustState::Held))
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|r| self.identities.contains_key(&r.server))
+            .collect()
+    }
+
+    /// The registry tool for one offered server tool, or `None` when it is
+    /// not offered (unknown, withheld for review, or removed).
+    pub fn tool(&self, server: &str, name: &str) -> Option<Arc<dyn hatch_tools::Tool>> {
+        let (_, info) = self.listed.iter().find(|(s, t)| s == server && t.name == name)?;
+        let epoch = self.trusted_epoch(server, info)?;
+        let client = self.clients.lock().ok()?.get(server).cloned()?;
+        let identity = self.identities.get(server)?.clone();
+        Some(hatch_mcp::mcp_tool(server, identity, info.clone(), epoch, client))
+    }
+
+    /// Registry tools for every offered server tool, in listing order.
+    pub fn registry_tools(&self) -> Vec<Arc<dyn hatch_tools::Tool>> {
+        self.listed
+            .iter()
+            .filter_map(|(server, info)| self.tool(server, &info.name))
+            .collect()
+    }
 }
 
 /// Per-command model limits.
@@ -332,7 +460,8 @@ impl App {
             tz,
             browser: OnceLock::new(),
             mcp: OnceLock::new(),
-            mcp_executor: Arc::new(McpCallExecutor::new()),
+            mcp_executor: Arc::new(McpCallExecutor::new().with_config_identity(configured_mcp_identity(&home))),
+            mcp_trusted_versions: None,
             connector_executor: Arc::new(ConnectorCallExecutor::new(&home)),
             subagent_registry: Arc::new(ChildRegistry::new(db)),
             task_waker: TaskWaker::new(),
@@ -515,6 +644,110 @@ impl App {
         out
     }
 
+    /// The one entry to MCP trust for every command and process: read the
+    /// configuration on disk now ([`AppConfig::load_current`]) and sync
+    /// every persisted trust record with it — removed, disabled and
+    /// re-launched servers are withdrawn for good (epoch, approvals,
+    /// grants) before anything is refused, connected, listed or granted.
+    /// Returns the servers that configuration declares, and one note per
+    /// withdrawal. When it cannot be read or validated this errs and syncs
+    /// nothing: an unknown configuration withdraws nothing and calls
+    /// nothing.
+    pub fn sync_mcp_trust(&self) -> Result<(Vec<hatch_mcp::McpServerConfig>, Vec<String>)> {
+        let trust = hatch_mcp::TrustStore::new(&self.db);
+        // Snapshot first: what this reading shows is recorded from it, but
+        // never over a record another process changed after it was taken.
+        let seen = trust.seen(None).map_err(|e| anyhow!("无法读取 MCP 工具信任记录：{e}"))?;
+        let config = AppConfig::load_current(&self.home.join("config.toml"))
+            .context("无法读取或校验当前配置，MCP 服务器暂不可用（信任记录保持不变）")?;
+        let report = trust
+            .sync_config_seen(&config.mcp_servers, Some(&seen), &hatch_core::time::now())
+            .map_err(|e| anyhow!("无法核对 MCP 服务器身份：{e}"))?;
+        Ok((config.mcp_servers, sync_notes(report)))
+    }
+
+    /// Record a configuration reading for one server (`configured`, taken
+    /// right after `seen`) in the trust records, from that reading itself —
+    /// never by reading the configuration again, which may already show the
+    /// old state. Used wherever a check has just seen a server removed,
+    /// disabled or re-launched. Returns one note per withdrawal.
+    pub fn record_mcp_observation(
+        &self,
+        server: &str,
+        configured: Option<&serde_json::Value>,
+        seen: &hatch_mcp::Seen,
+    ) -> Result<Vec<String>> {
+        let n = hatch_mcp::TrustStore::new(&self.db)
+            .sync_server_seen(server, configured, Some(seen), &hatch_core::time::now())
+            .map_err(|e| anyhow!("无法记录 MCP 服务器 {server} 的配置变化：{e}"))?;
+        Ok(if n > 0 { sync_notes(vec![(server.to_string(), n, configured.is_some())]) } else { Vec::new() })
+    }
+
+    /// The identity `server` has under the configuration on disk now
+    /// (read and validated as by [`App::sync_mcp_trust`]); `None` when it
+    /// is not declared as an enabled, validly named server. Errs when the
+    /// configuration cannot be read or validated.
+    pub fn current_mcp_identity(&self, server: &str) -> Result<Option<serde_json::Value>> {
+        current_mcp_identity(&self.home.join("config.toml"), server)
+            .context("无法读取或校验当前配置，MCP 服务器暂不可用（信任记录保持不变）")
+    }
+
+    /// List a server's tools (every page) over `client`, made under `cfg`.
+    /// Whether the listing answered or failed, the configuration must still
+    /// declare the server with `cfg`'s identity before the result counts: a
+    /// change found then takes precedence (it is synced, and nothing from
+    /// this listing is recorded). Every place in this crate that records a
+    /// listing goes through here.
+    ///
+    /// Returns the server's declaration as of that check together with the
+    /// listing: reconcile the listing under the returned configuration, not
+    /// `cfg`, so the trust policy for first-seen tools (`trust_new_tools`)
+    /// is the one in effect after the listing, not the one read before it.
+    pub fn list_mcp_tools(
+        &self,
+        cfg: &hatch_mcp::McpServerConfig,
+        client: &mut AnyClient,
+    ) -> Result<(hatch_mcp::McpServerConfig, Vec<ToolInfo>)> {
+        let listed = client.list_tools();
+        // A sub-agent child records nothing and syncs nothing; it offers
+        // only the versions its parent passed down.
+        let current = if self.mcp_trusted_versions.is_none() {
+            self.mcp_still_current(cfg)?
+        } else {
+            cfg.clone()
+        };
+        let listed = listed.map_err(|e| anyhow!("tools/list 失败：{e}"))?;
+        Ok((current, listed))
+    }
+
+    /// Check again, after a request that may take a while (a listing),
+    /// that the configuration on disk still declares `cfg`'s server with
+    /// `cfg`'s identity, before what that request returned is recorded or
+    /// acted on, and return that declaration (whose other settings, such
+    /// as `trust_new_tools`, may have changed meanwhile and now apply).
+    /// When the identity differs (or the configuration cannot be read),
+    /// nothing from that connection may be used; a change this reading
+    /// confirms is recorded right away, from this reading.
+    pub fn mcp_still_current(&self, cfg: &hatch_mcp::McpServerConfig) -> Result<hatch_mcp::McpServerConfig> {
+        let seen = hatch_mcp::TrustStore::new(&self.db)
+            .seen(Some(&cfg.name))
+            .map_err(|e| anyhow!("无法读取 MCP 工具信任记录，未使用该 MCP 连接：{e}"))?;
+        let current = current_mcp_server(&self.home.join("config.toml"), &cfg.name)
+            .context("无法读取或校验当前配置，MCP 服务器暂不可用（信任记录保持不变）")
+            .context("未使用该 MCP 连接")?;
+        let now = current.as_ref().map(|s| s.identity_value());
+        match current {
+            Some(current) if now.as_ref() == Some(&cfg.identity_value()) => return Ok(current),
+            _ => {}
+        }
+        // Confirmed by this reading: record it now, from this reading.
+        self.record_mcp_observation(&cfg.name, now.as_ref(), &seen)?;
+        bail!(
+            "MCP 服务器 {} 的配置在请求期间已变化（删除、停用或改了启动方式），这条连接返回的内容未被使用",
+            cfg.name
+        )
+    }
+
     /// Connect enabled MCP servers once per process (stdio or HTTP).
     /// A server that fails to connect is reported in `warnings` and
     /// skipped; the agent keeps running without its tools.
@@ -528,12 +761,58 @@ impl App {
     pub fn mcp(&self) -> &McpSetup {
         self.mcp.get_or_init(|| {
             let mut clients: HashMap<String, Arc<std::sync::Mutex<AnyClient>>> = HashMap::new();
-            let mut tools: Vec<(String, ToolInfo)> = Vec::new();
+            let mut listed_all: Vec<(String, ToolInfo)> = Vec::new();
+            let mut identities: HashMap<String, serde_json::Value> = HashMap::new();
             let mut warnings: Vec<String> = Vec::new();
+            let trust = hatch_mcp::TrustStore::new(&self.db);
+            let now = hatch_core::time::now();
             let vault = hatch_vault::open(&self.home).ok();
             let vault_client = hatch_vault::VaultClient::start(&self.home).ok();
             let mut helper_warned = false;
-            for cfg in self.config.mcp_servers.iter().filter(|s| s.enabled) {
+            // The configuration on disk now, not the snapshot this process
+            // started with: a process that connects late must not sync the
+            // shared trust records back to an older configuration. Every
+            // trust record is synced with it before anything is connected,
+            // so removed, disabled and re-launched servers are withdrawn even
+            // if they cannot be reached. When it cannot be read or validated,
+            // nothing is synced and nothing is connected: an unreadable file
+            // is not an empty server list. (A sub-agent child syncs nothing;
+            // it offers only the versions its parent passed down.)
+            // No config.toml at all: nothing configured to connect, and
+            // nothing worth a warning (but nothing is synced either).
+            let config_exists = self.home.join("config.toml").exists();
+            let servers = if self.mcp_trusted_versions.is_some() {
+                match AppConfig::load_current(&self.home.join("config.toml")) {
+                    Ok(c) => c.mcp_servers,
+                    Err(e) => {
+                        if config_exists {
+                            warnings.push(format!("无法读取当前配置，未连接任何 MCP 服务器：{e:#}"));
+                        }
+                        Vec::new()
+                    }
+                }
+            } else {
+                match self.sync_mcp_trust() {
+                    Ok((servers, notes)) => {
+                        warnings.extend(notes);
+                        servers
+                    }
+                    Err(e) => {
+                        if config_exists {
+                            warnings.push(format!("未连接任何 MCP 服务器：{e:#}"));
+                        }
+                        Vec::new()
+                    }
+                }
+            };
+            for cfg in servers.iter().filter(|s| s.enabled) {
+                if !hatch_mcp::valid_server_name(&cfg.name) {
+                    warnings.push(format!(
+                        "MCP 服务器名 {:?} 不合法（只能用 1–64 个字母、数字、_ 或 -），未连接",
+                        cfg.name
+                    ));
+                    continue;
+                }
                 let mut env_map: HashMap<String, String> = HashMap::new();
                 for name in &cfg.env {
                     match std::env::var(name) {
@@ -594,28 +873,98 @@ impl App {
                     AnyClient::connect(cfg, &env_map, &headers_map, token.as_deref())
                 };
                 match connected {
-                    Ok(mut client) => match client.list_tools() {
-                        Ok(listed) => {
-                            for t in listed {
-                                tools.push((cfg.name.clone(), t));
+                    // The listing may take a while; whether it answers or
+                    // fails, the configuration must still declare this
+                    // server as connected before its result counts.
+                    Ok(mut client) => match self.list_mcp_tools(cfg, &mut client) {
+                        // Reconcile with the trust store before anything is
+                        // offered: only tools trusted at their current
+                        // version reach the model. A store failure offers
+                        // nothing from this server. First sightings follow
+                        // the trust policy read after the listing.
+                        Ok((current, listed)) => match self.reconcile_mcp(&trust, &current, &listed, &now) {
+                            Ok(reconciled) => {
+                                for r in &reconciled.held {
+                                    warnings.push(format!(
+                                        "MCP 服务器 {}：工具 {} 已停用待复核（{}），运行 `hatch mcp review` 查看",
+                                        cfg.name, r.tool, r.reason
+                                    ));
+                                }
+                                listed_all.extend(listed.into_iter().map(|t| (cfg.name.clone(), t)));
+                                let identity = cfg.identity_value();
+                                let arc = Arc::new(std::sync::Mutex::new(client));
+                                self.mcp_executor.register(&cfg.name, identity.clone(), arc.clone());
+                                identities.insert(cfg.name.clone(), identity);
+                                clients.insert(cfg.name.clone(), arc);
                             }
-                            let arc = Arc::new(std::sync::Mutex::new(client));
-                            self.mcp_executor.register(&cfg.name, arc.clone());
-                            clients.insert(cfg.name.clone(), arc);
-                        }
-                        Err(e) => {
-                            warnings.push(format!("MCP 服务器 {}：tools/list 失败：{e}", cfg.name))
-                        }
+                            Err(e) => warnings.push(format!(
+                                "MCP 服务器 {}：无法核对工具信任记录，未提供其工具：{e}",
+                                cfg.name
+                            )),
+                        },
+                        Err(e) => warnings.push(format!("MCP 服务器 {}：{e:#}", cfg.name)),
                     },
                     Err(e) => warnings.push(format!("MCP 服务器 {}：连接失败：{e}", cfg.name)),
                 }
             }
-            McpSetup {
+            let setup = McpSetup {
                 clients: Arc::new(std::sync::Mutex::new(clients)),
-                tools,
+                listed: listed_all,
+                identities,
                 warnings,
+                db: self.db.clone(),
+            };
+            let mut collisions: Vec<String> = setup
+                .listed
+                .iter()
+                .filter(|(s, t)| setup.colliding(s, &t.name))
+                .map(|(s, t)| hatch_mcp::McpTool::tool_name(s, &t.name))
+                .collect();
+            collisions.sort();
+            collisions.dedup();
+            let mut setup = setup;
+            for label in collisions {
+                setup.warnings.push(format!(
+                    "多个 MCP 服务器的工具都显示为 {label}，助手无法区分，均未提供；请修改其中一个服务器的名称"
+                ));
             }
+            setup
         })
+    }
+
+    /// Decide which listed tools of one server may be offered: through the
+    /// trust store, or — in a sub-agent child — only at the versions the
+    /// parent offers (the child records nothing).
+    fn reconcile_mcp(
+        &self,
+        trust: &hatch_mcp::TrustStore,
+        cfg: &hatch_mcp::McpServerConfig,
+        listed: &[ToolInfo],
+        now: &Timestamp,
+    ) -> hatch_core::Result<hatch_mcp::Reconciled> {
+        let Some(parent) = &self.mcp_trusted_versions else {
+            return trust.reconcile(cfg, listed, now);
+        };
+        let identity = cfg.identity_value();
+        let mut out = hatch_mcp::Reconciled::default();
+        for info in listed {
+            let digest = hatch_mcp::tool_digest(&identity, &info.raw);
+            let name = hatch_mcp::McpTool::tool_name(&cfg.name, &info.name);
+            // The parent's version is `<digest>#e<epoch>`; offer the tool
+            // only at exactly that definition, under the parent's epoch.
+            let inherited = parent
+                .get(&name)
+                .and_then(|v| hatch_mcp::split_trusted_version(v))
+                .filter(|(d, _)| *d == digest)
+                .map(|(_, epoch)| epoch);
+            if let Some(epoch) = inherited {
+                // The child's executor re-checks against this store.
+                trust.inherit(cfg, info, epoch, now)?;
+                out.epochs.insert(info.name.clone(), epoch);
+                out.trusted.push(info.clone());
+            }
+        }
+        Ok(out)
     }
 
     pub fn executors(&self, force_outbox: bool) -> Result<ExecutorRegistry> {

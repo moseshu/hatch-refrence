@@ -556,7 +556,9 @@ fn run_task(
                             executed.push(receipt);
                             status
                         }
-                        ExecOutcome::Failed(reason) | ExecOutcome::Ambiguous(reason) => (
+                        ExecOutcome::Failed(reason)
+                        | ExecOutcome::Ambiguous(reason)
+                        | ExecOutcome::Invalidated(reason) => (
                             "unconfirmed",
                             format!("执行没有确认成功，请如实记录：{reason}"),
                         ),

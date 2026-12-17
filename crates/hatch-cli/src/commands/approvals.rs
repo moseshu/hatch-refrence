@@ -98,6 +98,7 @@ pub fn run(home: Option<&Path>, cmd: ApprovalsCmd) -> Result<()> {
                 ServiceOutcome::AlreadyDone(r) => println!("此前已执行过，未重复：{r}"),
                 ServiceOutcome::Ambiguous(r) => println!("未执行：{r}"),
                 ServiceOutcome::Failed(r) => println!("执行失败：{r}"),
+                ServiceOutcome::Invalidated(r) => println!("未执行，审批已失效：{r}"),
                 ServiceOutcome::Refused(r) => println!("{r}"),
             }
         }

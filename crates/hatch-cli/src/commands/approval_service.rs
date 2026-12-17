@@ -51,6 +51,9 @@ pub enum ServiceOutcome {
     AlreadyDone(String),
     Ambiguous(String),
     Failed(String),
+    /// The definition the approval was granted for changed or vanished
+    /// before execution; the approval is void and nothing ran.
+    Invalidated(String),
     Refused(String),
 }
 
@@ -62,6 +65,7 @@ impl ServiceOutcome {
             ServiceOutcome::AlreadyDone(_) => "already_done",
             ServiceOutcome::Ambiguous(_) => "ambiguous",
             ServiceOutcome::Failed(_) => "failed",
+            ServiceOutcome::Invalidated(_) => "invalidated",
             ServiceOutcome::Refused(_) => "refused",
         }
     }
@@ -73,6 +77,7 @@ impl ServiceOutcome {
             | ServiceOutcome::AlreadyDone(r)
             | ServiceOutcome::Ambiguous(r)
             | ServiceOutcome::Failed(r)
+            | ServiceOutcome::Invalidated(r)
             | ServiceOutcome::Refused(r) => r,
         }
     }
@@ -265,11 +270,26 @@ impl<'a> ApprovalService<'a> {
         now: &Timestamp,
     ) -> Result<ServiceOutcome> {
         let exec = self.executors_for(task, dry_run)?;
+        // MCP servers connect lazily. A standalone approval process (CLI,
+        // HTTP API, worker recovery) has not connected them yet, so connect
+        // first: the executor needs the live server to list its tools again
+        // and check the approved version before calling.
+        // Connecting reconciles the listing, which may withdraw the tool
+        // and with it this approval.
+        let q = ApprovalQueue::new(&self.app.db);
+        if q.get(id)?.kind == "mcp_call" {
+            self.app.mcp();
+            let a = q.get(id)?;
+            if a.status == ApprovalStatus::Invalidated {
+                return Ok(ServiceOutcome::Invalidated(a.note));
+            }
+        }
         match execute_approved(&self.app.db, &exec, id, now)? {
             ExecOutcome::Executed(r) => Ok(ServiceOutcome::Executed(r)),
             ExecOutcome::AlreadyDone(r) => Ok(ServiceOutcome::AlreadyDone(r)),
             ExecOutcome::Ambiguous(r) => Ok(ServiceOutcome::Ambiguous(r)),
             ExecOutcome::Failed(r) => Ok(ServiceOutcome::Failed(r)),
+            ExecOutcome::Invalidated(r) => Ok(ServiceOutcome::Invalidated(r)),
         }
     }
 }

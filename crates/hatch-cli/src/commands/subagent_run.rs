@@ -67,6 +67,9 @@ fn prod_env(task: &ProcessTask, db: Arc<Db>) -> Result<(App, ChildEnv)> {
     // No browser in a child process: sessions and Chromium profiles are
     // owned by the parent process (see BROWSER_TOOLS in hatch-agent).
     app.config.browser.enabled = false;
+    // MCP tools only at the versions the parent offers (the scratch
+    // database holds no trust records).
+    app.mcp_trusted_versions = Some(task.tool_versions.clone());
     let router = app.router(app.default_limits())?;
     let setup = setup_turn(&app, task.workspace.as_deref())?;
     let (tools, unavailable) = filtered_tools(setup.tools, &task.tools);
@@ -208,7 +211,29 @@ fn run() -> Result<i32> {
         let _ = writeln!(out, "{line}");
         let _ = out.flush();
     };
+    // What this child used of the grants lent to it, read from its own
+    // grant records: every use is recorded there before the action runs, so
+    // this is complete however the run ended. `None` when the records
+    // cannot be read; the parent then keeps every lent use spent.
+    let consumed_grants = || -> Option<Vec<ConsumedGrant>> {
+        let grants = GrantStore::new(db_ref).list().ok()?;
+        Some(
+            grants
+                .into_iter()
+                .filter(|g| g.used > 0)
+                .map(|g| ConsumedGrant {
+                    id: g.id,
+                    class: g.class.as_str().to_string(),
+                    recipients: g.recipients,
+                    note: g.note,
+                    uses: g.used,
+                    bindings: g.bindings,
+                })
+                .collect(),
+        )
+    };
     let failed = |error: String| {
+        let consumed = consumed_grants();
         emit(&ChildEvent::Result(ChildResult {
             status: "failed".into(),
             error,
@@ -219,7 +244,8 @@ fn run() -> Result<i32> {
             completion_tokens: 0,
             tainted: false,
             approvals: vec![],
-            consumed_grants: vec![],
+            grants_reported: consumed.is_some(),
+            consumed_grants: consumed.unwrap_or_default(),
             unavailable_tools: env.unavailable.clone(),
         }));
         Ok(0)
@@ -229,7 +255,11 @@ fn run() -> Result<i32> {
         let Ok(class) = hatch_policy::ActionClass::parse(&g.class) else {
             continue;
         };
-        let _ = GrantStore::new(db_ref).add(
+        // Same id as the parent's grant, so uses are reported by it; same
+        // bindings, so a changed policy or tool cannot reuse the consent.
+        let id = if g.id.is_empty() { hatch_core::ids::random_id("grt") } else { g.id.clone() };
+        let _ = GrantStore::new(db_ref).seed(
+            &id,
             &NewGrant {
                 class,
                 recipients: g.recipients.clone(),
@@ -241,6 +271,7 @@ fn run() -> Result<i32> {
                     .and_then(|e| hatch_core::time::parse_rfc3339(e).ok()),
                 note: g.note.clone(),
             },
+            &g.bindings,
             &now,
         );
     }
@@ -368,18 +399,7 @@ fn run() -> Result<i32> {
         .iter()
         .filter_map(|id| ApprovalQueue::new(db_ref).get(id).ok().map(|a| wire(db_ref, &a)))
         .collect();
-    let consumed: Vec<ConsumedGrant> = GrantStore::new(db_ref)
-        .list()
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|g| g.used > 0)
-        .map(|g| ConsumedGrant {
-            class: g.class.as_str().to_string(),
-            recipients: g.recipients,
-            note: g.note,
-            uses: g.used,
-        })
-        .collect();
+    let consumed = consumed_grants();
     emit(&ChildEvent::Result(ChildResult {
         status: status.into(),
         error,
@@ -390,7 +410,8 @@ fn run() -> Result<i32> {
         completion_tokens: rep.usage.completion_tokens,
         tainted: rep.tainted,
         approvals,
-        consumed_grants: consumed,
+        grants_reported: consumed.is_some(),
+        consumed_grants: consumed.unwrap_or_default(),
         unavailable_tools: env.unavailable.clone(),
     }));
     Ok(0)

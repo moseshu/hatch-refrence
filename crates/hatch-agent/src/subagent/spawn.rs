@@ -95,6 +95,7 @@ fn failed(error: String) -> ProcessOutcome {
         approvals: vec![],
         consumed_grants: vec![],
         unavailable_tools: vec![],
+        reported: false,
     }
 }
 
@@ -265,6 +266,7 @@ async fn run_session_loop(
                                     approvals: r.approvals,
                                     consumed_grants: r.consumed_grants,
                                     unavailable_tools: r.unavailable_tools,
+                                    reported: r.grants_reported,
                                 });
                             }
                         }

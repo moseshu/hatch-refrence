@@ -364,6 +364,40 @@ impl<'a> ApprovalQueue<'a> {
         self.set_status(id, ApprovalStatus::Invalidated, note, now)
     }
 
+    /// Void an approval whose basis is gone (e.g. its tool was withdrawn)
+    /// without rewriting what already happened: when the action ledger
+    /// shows the action ran (`done`), the approval is recorded as executed
+    /// with the ledger's receipt; an attempt left `in_progress` goes to
+    /// human review; only an approval never attempted is invalidated.
+    /// Approvals no longer pending or approved are left alone. Returns the
+    /// resulting status.
+    pub fn void_unattempted(&self, id: &str, note: &str, now: &Timestamp) -> Result<ApprovalStatus> {
+        let a = self.get(id)?;
+        if !matches!(a.status, ApprovalStatus::Pending | ApprovalStatus::Approved) {
+            return Ok(a.status);
+        }
+        let ledger = crate::ledger::ActionLedger::new(self.db);
+        match ledger.status(&a.idempotency_key)?.as_deref() {
+            Some("done") => {
+                let receipt = ledger.result(&a.idempotency_key)?.unwrap_or_default();
+                self.mark_executed(id, &format!("already done earlier: {receipt}"), now)?;
+                Ok(ApprovalStatus::Executed)
+            }
+            Some("in_progress") => {
+                self.mark_needs_review(
+                    id,
+                    &format!("{note}；但上一次执行在中途中断，无法确认是否已经生效，请人工核查"),
+                    now,
+                )?;
+                Ok(ApprovalStatus::NeedsReview)
+            }
+            _ => {
+                self.invalidate(id, note, now)?;
+                Ok(ApprovalStatus::Invalidated)
+            }
+        }
+    }
+
     /// Expire every pending approval past its deadline. Returns how many.
     pub fn expire_due(&self, now: &Timestamp) -> Result<usize> {
         let due: Vec<String> = self

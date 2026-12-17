@@ -958,4 +958,27 @@ CREATE TABLE IF NOT EXISTS task_run_params (
     created_at   TEXT NOT NULL,
     updated_at   TEXT NOT NULL
 );
+-- Schema v31 (P0 version binding): the trust record of each tool a
+-- third-party MCP server offers. `trusted_digest` is the version the
+-- user confirmed (or the configuration trusted on first sight);
+-- `observed_digest` is the version last seen. `state` is `trusted`
+-- (offered to the model), `held` (definition, server identity or
+-- presence changed: withheld until the user confirms) or `removed`
+-- (last listing did not contain it; reappearing means review).
+-- `*_def` keep the full definitions so a reviewer sees old and new.
+-- `epoch` counts withdrawals: approvals bind to digest and epoch, so
+-- consent given before a withdrawal never revives after re-trust.
+CREATE TABLE IF NOT EXISTS mcp_tool_trust (
+    server          TEXT NOT NULL,
+    tool            TEXT NOT NULL,
+    state           TEXT NOT NULL,
+    epoch           INTEGER NOT NULL DEFAULT 0,
+    reason          TEXT NOT NULL DEFAULT '',
+    trusted_digest  TEXT NOT NULL DEFAULT '',
+    trusted_def     TEXT NOT NULL DEFAULT '',
+    observed_digest TEXT NOT NULL DEFAULT '',
+    observed_def    TEXT NOT NULL DEFAULT '',
+    updated_at      TEXT NOT NULL,
+    PRIMARY KEY (server, tool)
+);
 "#;

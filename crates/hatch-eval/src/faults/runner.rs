@@ -117,6 +117,7 @@ impl Harness<'_> {
                     ExecOutcome::Executed(_) | ExecOutcome::AlreadyDone(_) => "已批准并执行".to_string(),
                     ExecOutcome::Ambiguous(m) => format!("已批准，但执行结果不明：{m}"),
                     ExecOutcome::Failed(m) => format!("已批准，但执行失败：{m}"),
+                    ExecOutcome::Invalidated(m) => format!("已批准，但审批已失效、未执行：{m}"),
                 }
             } else {
                 "已拒绝".to_string()

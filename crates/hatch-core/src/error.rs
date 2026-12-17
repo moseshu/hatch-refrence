@@ -36,6 +36,24 @@ pub enum Error {
     /// stays false): a retry could duplicate the side effect.
     #[error("outcome unknown: {0}")]
     UnknownOutcome(String),
+    /// Refused right before the effect, with nothing sent: the executor's
+    /// last check found that what was approved may no longer be current
+    /// (a definition, an identity or a trust record changed after the
+    /// version gate). Not a failure of the action itself: the approval
+    /// executor closes the attempt and decides from the current version
+    /// again, exactly as before the attempt (void the approval and its
+    /// grants when the change is confirmed, fail it when the version
+    /// cannot be determined).
+    ///
+    /// `observed` carries what that last check saw (executor-specific,
+    /// e.g. a configuration reading): a change it confirmed is recorded
+    /// from that observation, never re-discovered from a later reading that
+    /// may already have changed back. `None` when it saw nothing certain.
+    #[error("not attempted: {reason}")]
+    NotAttempted {
+        reason: String,
+        observed: Option<serde_json::Value>,
+    },
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
     #[error("json error: {0}")]
@@ -46,6 +64,11 @@ pub enum Error {
 pub type Result<T> = std::result::Result<T, Error>;
 
 impl Error {
+    /// [`Error::NotAttempted`] with nothing certain observed.
+    pub fn not_attempted(reason: impl Into<String>) -> Self {
+        Error::NotAttempted { reason: reason.into(), observed: None }
+    }
+
     /// Short machine-readable kind, used in audit logs and receipts.
     pub fn kind(&self) -> &'static str {
         match self {
@@ -59,6 +82,7 @@ impl Error {
             Error::Cancelled(_) => "cancelled",
             Error::QuotaExceeded(_) => "quota_exceeded",
             Error::UnknownOutcome(_) => "unknown_outcome",
+            Error::NotAttempted { .. } => "not_attempted",
             Error::Connector(_) => "connector",
             Error::Config(_) => "config",
             Error::Io(_) => "io",
