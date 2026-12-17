@@ -1,7 +1,5 @@
-#[path = "common/mod.rs"]
-mod common;
 
-use common::{call, Harness};
+use hatch_test_support::agent::{call, Harness};
 use hatch_agent::{Agent, AgentConfig, SessionStore, StopReason};
 use hatch_llm::scripted::ScriptedModel;
 use hatch_llm::{ChatResponse, LlmError, Role, Router, Usage};

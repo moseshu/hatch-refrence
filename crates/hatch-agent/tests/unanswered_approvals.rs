@@ -2,10 +2,7 @@
 //! still pending at turn end is named in the session, so the next round
 //! sees it and does not report it as done.
 
-#[path = "common/mod.rs"]
-mod common;
-
-use common::{call, Harness};
+use hatch_test_support::agent::{call, Harness};
 use hatch_agent::{Agent, AgentConfig, SessionStore, TurnReport};
 use hatch_llm::scripted::ScriptedModel;
 use hatch_llm::{ChatResponse, Router};

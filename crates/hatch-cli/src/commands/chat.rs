@@ -5,7 +5,6 @@ use crate::interrupt;
 use anyhow::Result;
 use hatch_agent::{
     Agent, AgentConfig, Delegation, Progress, ProgressKind, RunOptions, SessionStore, StopReason,
-    TypeRegistry,
 };
 use hatch_llm::StreamEvent;
 use hatch_policy::Gatekeeper;
@@ -35,14 +34,7 @@ fn session_id(app: &App, requested: Option<String>, new: bool) -> Result<String>
     )?)
 }
 
-/// Built-in sub-agent types plus `<workspace>/agents/*.md`.
-pub fn agent_types(ws: Option<&Workspace>) -> (TypeRegistry, Vec<String>) {
-    let mut types = TypeRegistry::builtin();
-    let warnings = ws
-        .map(|w| types.load_dir(&w.root().join("agents")))
-        .unwrap_or_default();
-    (types, warnings)
-}
+pub use hatch_agent::subagent::child::agent_types;
 
 /// Sub-agent delegation for a turn. Public so the transport runner
 /// (`commands::transport`) builds the same delegation as `chat`.

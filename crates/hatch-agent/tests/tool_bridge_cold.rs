@@ -1,9 +1,6 @@
 //! Product turn regression for batched discovery and overflow of cold tools.
 
-#[path = "common/mod.rs"]
-mod common;
-
-use common::{call, Harness};
+use hatch_test_support::agent::{call, Harness};
 use hatch_agent::{AgentConfig, SessionStore, StopReason, TurnReport};
 use hatch_core::{Error, Result};
 use hatch_llm::provider::{AnthropicMessages, Gemini, OpenAiCompatible, OpenAiResponses};

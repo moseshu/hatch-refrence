@@ -324,4 +324,5 @@ fn tighten_dir(_dir: &Path) {}
 pub(crate) fn tighten_file(_path: &Path) {}
 
 #[cfg(test)]
+#[path = "../tests/unit/tests.rs"]
 mod tests;

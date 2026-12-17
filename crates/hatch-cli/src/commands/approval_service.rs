@@ -94,28 +94,16 @@ enum Guard {
 /// executor selection needs the app's sender configuration.
 pub struct ApprovalService<'a> {
     app: &'a App,
-    /// Test seam: a sender to use for Gmail tasks instead of the real
-    /// Gmail sender. Production callers leave this unset; drills pass
-    /// a recording stub so no real account is ever touched.
-    sender_override: Option<Arc<dyn MailSender>>,
+    #[cfg(test)]
+    pub(super) sender_override: Option<Arc<dyn MailSender>>,
 }
 
 impl<'a> ApprovalService<'a> {
     pub fn new(app: &'a App) -> Self {
         Self {
             app,
+            #[cfg(test)]
             sender_override: None,
-        }
-    }
-
-    /// Test seam: build the service with a sender override (see the
-    /// `sender_override` field). Test-only: production never
-    /// overrides the sender.
-    #[cfg(test)]
-    pub fn with_sender(app: &'a App, sender: Arc<dyn MailSender>) -> Self {
-        Self {
-            app,
-            sender_override: Some(sender),
         }
     }
 
@@ -250,10 +238,11 @@ impl<'a> ApprovalService<'a> {
             return app_exec(dry_run);
         };
         if task.source == "gmail" && !dry_run {
-            let sender: Arc<dyn MailSender> = match &self.sender_override {
-                Some(s) => Arc::clone(s),
-                None => Arc::new(GmailSender::new(GmailConfig::cli_path())),
-            };
+            let gmail = || Arc::new(GmailSender::new(GmailConfig::cli_path())) as Arc<dyn MailSender>;
+            #[cfg(test)]
+            let sender = self.sender_override.clone().unwrap_or_else(gmail);
+            #[cfg(not(test))]
+            let sender = gmail();
             return self
                 .app
                 .executors_with_sender(dry_run, Some(sender))

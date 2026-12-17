@@ -3,9 +3,7 @@
 //! These live here (not inline in `registry.rs` / `store.rs`) so the
 //! implementation files stay under the 400-line limit.
 
-mod common;
-
-use common::*;
+use hatch_test_support::agent::*;
 use hatch_agent::subagent::reconcile_runs;
 use hatch_agent::subagent::store::RunResult;
 use hatch_agent::{Agent, ChildRegistry, ControlOutcome, Delegation, RegistryEntry, RunStatus, RunStore, SessionStore, TypeRegistry};

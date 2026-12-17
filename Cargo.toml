@@ -1,6 +1,35 @@
 [workspace]
 resolver = "2"
 members = ["crates/*"]
+# Keep test packages out of a plain build. CI runs tests with --workspace.
+default-members = [
+    "crates/hatch-agent",
+    "crates/hatch-artifacts",
+    "crates/hatch-browser",
+    "crates/hatch-cli",
+    "crates/hatch-connectors",
+    "crates/hatch-core",
+    "crates/hatch-eval",
+    "crates/hatch-goals",
+    "crates/hatch-inference",
+    "crates/hatch-llm",
+    "crates/hatch-mcp",
+    "crates/hatch-memory",
+    "crates/hatch-plan",
+    "crates/hatch-policy",
+    "crates/hatch-release",
+    "crates/hatch-sandbox",
+    "crates/hatch-scheduler",
+    "crates/hatch-skills",
+    "crates/hatch-snapshots",
+    "crates/hatch-store",
+    "crates/hatch-tasks",
+    "crates/hatch-tools",
+    "crates/hatch-transports",
+    "crates/hatch-triage",
+    "crates/hatch-vault",
+    "crates/hatch-workers",
+]
 
 [workspace.package]
 version = "0.1.0"
@@ -54,6 +83,7 @@ parking_lot = "0.12"
 ctrlc = "3"
 tungstenite = { version = "0.24", default-features = false, features = ["handshake"] }
 
+hatch-test-support = { path = "crates/hatch-test-support", features = ["fixtures"] }
 hatch-core = { path = "crates/hatch-core" }
 hatch-store = { path = "crates/hatch-store" }
 hatch-llm = { path = "crates/hatch-llm" }

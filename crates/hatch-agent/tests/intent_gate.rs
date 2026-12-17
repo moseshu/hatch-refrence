@@ -3,10 +3,7 @@
 //! action, not the `use_tool` shell, and the verdict lands in
 //! `intent_verdicts` without affecting dispatch.
 
-#[path = "common/mod.rs"]
-mod common;
-
-use common::{call, model, Harness};
+use hatch_test_support::agent::{call, model, Harness};
 use hatch_agent::AgentConfig;
 use hatch_llm::{ChatResponse, Role};
 use hatch_policy::{ActionClass, Autonomy, PolicyConfig};

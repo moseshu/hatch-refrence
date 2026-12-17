@@ -184,49 +184,5 @@ impl Default for TransportRegistry {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::chats::ChatStore;
-    use crate::pipe::PipeTransport;
-    use crate::relay::RelayOutcome;
-
-    fn registry_with_pipe(dir: &Path) -> TransportRegistry {
-        let mut reg = TransportRegistry::new();
-        reg.register(Arc::new(PipeTransport::new(
-            PipeDirs::default_under(dir),
-            ChatStore::new(dir),
-            dir.join("artifacts"),
-            Arc::new(hatch_store::Db::open_in_memory().unwrap()),
-        )));
-        reg
-    }
-
-    #[test]
-    fn builtin_registers_only_pipe_and_names_the_real_channels() {
-        let dir = tempfile::tempdir().unwrap();
-        let reg = TransportRegistry::builtin(dir.path(), Arc::new(hatch_store::Db::open_in_memory().unwrap()));
-        assert_eq!(reg.names(), vec!["pipe"]);
-        assert!(reg.get("wechat").is_none(), "no real transport is registered");
-        let missing = TransportRegistry::not_implemented();
-        assert_eq!(missing.len(), 3);
-        assert!(missing.iter().all(|s| !s.configured));
-        assert!(missing.iter().any(|s| s.name == "wechat"));
-        assert!(missing.iter().any(|s| s.name == "feishu"));
-        assert!(missing.iter().any(|s| s.name == "telegram"));
-        assert!(missing.iter().all(|s| s.guidance.contains("SECURITY.md")));
-    }
-
-    #[test]
-    fn registry_replaces_a_same_named_transport() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut reg = registry_with_pipe(dir.path());
-        reg.register(Arc::new(PipeTransport::new(
-            PipeDirs::default_under(dir.path()),
-            ChatStore::new(dir.path()),
-            dir.path().join("artifacts"),
-            Arc::new(hatch_store::Db::open_in_memory().unwrap()),
-        )));
-        assert_eq!(reg.names(), vec!["pipe"]);
-        let _ = RelayOutcome::Blocked { reason: String::new() };
-    }
-}
+#[path = "../tests/unit/transport.rs"]
+mod tests;

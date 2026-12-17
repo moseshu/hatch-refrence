@@ -1,9 +1,7 @@
 //! A user turn may carry images: they land on the user message, reach
 //! the model request, and persist in the session history.
 
-mod common;
-
-use common::{model, Harness};
+use hatch_test_support::agent::{model, Harness};
 use hatch_agent::{Agent, AgentConfig, RunOptions, SessionStore};
 use hatch_llm::{ChatResponse, Role};
 

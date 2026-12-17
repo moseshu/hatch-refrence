@@ -7,9 +7,8 @@
 //!   vault helper only.
 //! * [`tls`]      — rustls client with the Mozilla root set (ring provider).
 //! * [`framework`] — the connector framework: manifest, runner protocol,
-//!   subprocess runner, registry. Reference connectors ship as binaries:
-//!   `hatch-notes-connector` (local file notes) and
-//!   `hatch-mockhttp-connector` (local mock HTTP service, tests only).
+//!   subprocess runner, registry. The reference binary is
+//!   `hatch-notes-connector` (local file notes).
 //! * [`payment`] — payment is explicitly deferred: no wallet, no
 //!   checkout, no submit. `request_payment` always denies; the module
 //!   documents the extension point for a future provider connector

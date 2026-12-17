@@ -1,10 +1,7 @@
 //! A skill loaded mid-turn applies only its declared tool allowlist.
 //! Verify discovery, loading and subsequent tool calls with real skills.
 
-#[path = "common/mod.rs"]
-mod common;
-
-use common::{call, Harness};
+use hatch_test_support::agent::{call, Harness};
 use hatch_agent::AgentConfig;
 use hatch_llm::scripted::ScriptedModel;
 use hatch_llm::{ChatResponse, Router};

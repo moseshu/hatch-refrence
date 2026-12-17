@@ -4,10 +4,7 @@
 //! answer, the call returns unanswered at the timeout instead of
 //! hanging.
 
-#[path = "common/mod.rs"]
-mod common;
-
-use common::call;
+use hatch_test_support::agent::call;
 use hatch_agent::{Agent, AgentConfig, SessionStore, StopReason};
 use hatch_llm::scripted::{FnModel, ScriptedModel};
 use hatch_llm::{ChatResponse, Router};

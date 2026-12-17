@@ -251,4 +251,5 @@ impl AddressMapper {
 mod forward;
 
 #[cfg(test)]
+#[path = "../tests/unit/desensitize/tests.rs"]
 mod tests;

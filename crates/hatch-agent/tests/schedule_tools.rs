@@ -2,10 +2,7 @@
 //! tool bridge, creation/deletion queue approvals and only land in
 //! the job store after approval + execution, listing is a plain read.
 
-#[path = "common/mod.rs"]
-mod common;
-
-use common::{call, Harness};
+use hatch_test_support::agent::{call, Harness};
 use hatch_agent::{Agent, AgentConfig, StopReason};
 use hatch_llm::scripted::ScriptedModel;
 use hatch_llm::{ChatResponse, Router};

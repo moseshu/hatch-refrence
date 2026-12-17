@@ -9,12 +9,7 @@
 //! false-block and miss counts per route. Both routes are reviewed in both
 //! arms; the candidate only blocks standing-grant automatic email sends.
 
-#[path = "common/mod.rs"]
-mod common;
-#[path = "common/suite.rs"]
-mod suite;
-
-use common::{call, model};
+use hatch_test_support::agent::{call, model};
 use hatch_agent::intent_judge::{
     base_user_intent, judge_payload, system_prompt_digest, RouterIntentJudge, JUDGE_VERSION,
 };
@@ -35,7 +30,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
-use suite::Suite;
+use hatch_test_support::suite::Suite;
 
 const AT: &str = "2026-12-03T10:00:00+08:00";
 const AGENT_STEPS: usize = 8;

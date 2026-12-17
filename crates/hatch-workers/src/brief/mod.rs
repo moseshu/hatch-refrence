@@ -88,4 +88,5 @@ impl JobHandler for BriefWorker {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/brief/tests.rs"]
 mod tests;

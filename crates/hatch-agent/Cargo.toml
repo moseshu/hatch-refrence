@@ -8,6 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+anyhow.workspace = true
 hatch-core.workspace = true
 hatch-store.workspace = true
 hatch-llm.workspace = true
@@ -26,6 +27,7 @@ chrono-tz.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
+hatch-test-support.workspace = true
 hatch-browser.workspace = true
 hatch-connectors.workspace = true
 hatch-sandbox.workspace = true
