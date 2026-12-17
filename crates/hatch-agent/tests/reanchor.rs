@@ -1,7 +1,7 @@
 //! D2 end to end: a turn bound to a plan re-anchors every N steps and
 //! stops on drift; unbound turns and inactive plans behave as before.
 
-mod common;
+use hatch_test_support::agent as common;
 
 use hatch_agent::{
     Agent, AgentConfig, ChildRegistry, RegistryEntry, RunStatus, RunStore, SessionStore, StopReason,

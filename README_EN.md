@@ -100,7 +100,7 @@ curl -X POST http://127.0.0.1:8787/v1/sessions/<id>/messages \
 | `hatch-llm` | Four model protocols with streaming, per-workload routing, fallback ladder, call budgets |
 | `hatch-memory` | Claim memory, correction chains and provenance, Chinese BM25 persistent index (bank/index split), forgetting, people pages |
 | `hatch-policy` | Action class × reversibility × autonomy, gate rules, standing grants, async approval queue, idempotency ledger |
-| `hatch-connectors` | IMAP / SMTP / MIME (incl. GBK), ICS parsing, conflict & free-slot detection; connector framework + two reference connectors |
+| `hatch-connectors` | IMAP / SMTP / MIME (incl. GBK), ICS parsing, conflict & free-slot detection; connector framework and local file notes connector |
 | `hatch-sandbox` | Process sandbox: namespaces, pivot_root, capability drop, no_new_privs, seccomp, rlimit, timeout kills the process tree |
 | `hatch-browser` | Chromium management (per-profile isolation, cross-process reconnect, idle reaping), CDP sessions, page snapshots, target-address blocking |
 | `hatch-tools` | Tool SDK, mail/calendar/memory/file/command/web/browser tools, workspace path guard, checkpoints, single dispatch |
@@ -118,6 +118,10 @@ curl -X POST http://127.0.0.1:8787/v1/sessions/<id>/messages \
 | `hatch-skills` | Skill registry: SKILL.md parsing, allowlist, activation |
 | `hatch-inference` | Inference proxy: loopback reverse proxy (forwarding, usage accounting, retries, rate limiting) |
 | `hatch-cli` | CLI, product API server, config & env overrides, Ctrl-C handling |
+| `hatch-test-support` | Shared test harnesses, scripted models and isolated outboxes |
+| `hatch-integration-tests` | Cross-crate regression tests, child process tests and fixture servers |
+
+At the repository root, `cargo build --locked --release` builds the production crates by default. Source archives omit test implementations and fixture binaries. From a Git checkout, run the full suite with `cargo test --locked --workspace --no-fail-fast` or select the cross-crate tests with `cargo test --locked -p hatch-integration-tests`.
 
 ## How a run works: from user input to task completion
 
@@ -266,7 +270,7 @@ Plan mode also works in chat: `hatch chat --plan` (or `[agent] plan_mode = true`
 
 **Credential vault**: tokens live in `$HATCH_HOME/vault/tokens.json` (dir 0700, file 0600), held at runtime by a dedicated `hatch-vault-helper` process; the agent process holds only token names. `hatch vault set <name>` reads from stdin or `--from-env VAR` — never from argv or config files.
 
-**Connector framework**: connectors are subprocess CLIs described by `$HATCH_HOME/connectors/<name>.toml`. Operations register as `connector_<connector>_<op>`; calls always go through approvals and results are always untrusted. Only two reference connectors ship (local file notes, local mock HTTP); no real vendor connectors.
+**Connector framework**: connectors are subprocess CLIs described by `$HATCH_HOME/connectors/<name>.toml`. Operations register as `connector_<connector>_<op>`; calls always go through approvals and results are always untrusted. The product ships the local file notes connector (`hatch-notes-connector`). The mock HTTP connector is only used in integration tests.
 
 ## Presentation: widgets, artifacts and quotas
 

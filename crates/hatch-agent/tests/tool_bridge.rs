@@ -2,10 +2,7 @@
 //! through find_tool / use_tool, and a bridged call can never bypass the
 //! skill allowlist.
 
-#[path = "common/mod.rs"]
-mod common;
-
-use common::{call, Harness};
+use hatch_test_support::agent::{call, Harness};
 use hatch_agent::{Agent, AgentConfig, StopReason};
 use hatch_llm::scripted::ScriptedModel;
 use hatch_llm::{ChatResponse, Router};

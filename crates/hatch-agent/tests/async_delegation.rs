@@ -2,9 +2,7 @@
 //! next turn exactly once, and in-process delegation in async mode
 //! falls back to the synchronous path (the eval shape).
 
-mod common;
-
-use common::*;
+use hatch_test_support::agent::*;
 use hatch_agent::subagent::store::RunResult;
 use hatch_agent::{
     Agent, ChildRegistry, Delegation, RegistryEntry, RunOptions, RunStatus, RunStore, SessionStore,

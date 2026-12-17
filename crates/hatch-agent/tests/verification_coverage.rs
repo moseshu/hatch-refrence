@@ -4,9 +4,7 @@
 //! independent semantic grading, while read-only `FetchWeb` approvals stay
 //! exempt.
 
-mod common;
-
-use common::{call, Harness};
+use hatch_test_support::agent::{call, Harness};
 use hatch_agent::{Agent, AgentConfig, SessionStore, StopReason, TaskEvidence};
 use hatch_llm::scripted::{FnModel, ScriptedModel};
 use hatch_llm::{ChatRequest, ChatResponse, LlmError, Role, Router};

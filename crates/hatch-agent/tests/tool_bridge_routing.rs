@@ -2,10 +2,7 @@
 //! by name, gate parity between bridged and direct calls, and the allowlist
 //! narrowing the bridge itself.
 
-#[path = "common/mod.rs"]
-mod common;
-
-use common::{call, Harness};
+use hatch_test_support::agent::{call, Harness};
 use hatch_agent::{Agent, AgentConfig};
 use hatch_llm::scripted::ScriptedModel;
 use hatch_llm::{ChatResponse, Router};

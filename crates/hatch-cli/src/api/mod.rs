@@ -12,6 +12,7 @@
 //! payments (still a stub), real multi-channel transports.
 
 #[cfg(test)]
+#[path = "../../tests/unit/api/chat_tests.rs"]
 mod chat_tests;
 
 pub mod agents;
@@ -20,6 +21,7 @@ pub mod artifacts;
 pub mod auth;
 pub mod client_auth;
 #[cfg(test)]
+#[path = "../../tests/unit/api/client_auth_tests.rs"]
 mod client_auth_tests;
 pub mod chat;
 pub mod http;
@@ -31,14 +33,17 @@ pub mod resources;
 pub mod routes;
 pub mod server;
 #[cfg(test)]
+#[path = "../../tests/unit/api/server_tests.rs"]
 mod server_tests;
 
 #[cfg(test)]
+#[path = "../../tests/unit/api/server_tests_resources.rs"]
 mod server_tests_resources;
 pub mod sessions;
 pub mod task_events;
 pub mod task_write;
 #[cfg(test)]
+#[path = "../../tests/unit/api/task_write_tests.rs"]
 mod task_write_tests;
 pub mod tasks;
 
@@ -78,16 +83,6 @@ impl ApiCtx {
             }),
             running: Mutex::new(HashMap::new()),
         }
-    }
-
-    /// Test hook: replace the router factory (e.g. a scripted model).
-    #[cfg(test)]
-    pub fn with_router_factory(
-        mut self,
-        f: Arc<dyn Fn() -> Result<Router, ApiError> + Send + Sync>,
-    ) -> Self {
-        self.router_factory = f;
-        self
     }
 }
 

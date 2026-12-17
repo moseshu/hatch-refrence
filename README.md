@@ -98,7 +98,7 @@ curl -X POST http://127.0.0.1:8787/v1/sessions/<id>/messages \
 | `hatch-llm` | 四种模型协议与流式输出、按 workload 路由、降级阶梯、调用预算 |
 | `hatch-memory` | claim 记忆、纠正链与溯源、中文 BM25 持久化索引（bank/index 分离）、遗忘、人物页 |
 | `hatch-policy` | 动作类别 × 可逆性 × 自主度、门禁规则、常设授权、异步审批队列、幂等账本 |
-| `hatch-connectors` | IMAP / SMTP / MIME（含 GBK）、ICS 解析、冲突与空闲时段；连接器框架与两个参考连接器 |
+| `hatch-connectors` | IMAP / SMTP / MIME（含 GBK）、ICS 解析、冲突与空闲时段；连接器框架与本地文件笔记连接器 |
 | `hatch-sandbox` | 进程沙箱：命名空间、pivot_root、capability 清空、no_new_privs、seccomp、rlimit、超时杀进程树 |
 | `hatch-browser` | Chromium 管理（按 profile 隔离、跨进程重连、空闲回收）、CDP 会话、页面快照、目标地址拦截 |
 | `hatch-tools` | Tool SDK、邮件/日历/记忆/文件/命令/网页/浏览器工具、工作区路径守卫、检查点、统一 dispatch |
@@ -116,6 +116,10 @@ curl -X POST http://127.0.0.1:8787/v1/sessions/<id>/messages \
 | `hatch-skills` | 技能注册表：SKILL.md 解析、白名单、激活 |
 | `hatch-inference` | 推理代理：回环反向代理（转发、用量记账、重试、限流） |
 | `hatch-cli` | 命令行、产品 API 服务、配置与环境变量覆盖、Ctrl-C 处理 |
+| `hatch-test-support` | 共享测试环境、脚本模型与隔离发件箱，仅供测试使用 |
+| `hatch-integration-tests` | 跨模块回归、子进程测试与测试服务器 |
+
+仓库根目录的 `cargo build --locked --release` 默认构建生产 crate。运行完整测试请使用 Git 检出并执行 `cargo test --locked --workspace`。发布源码包不包含测试实现和模拟程序。目录约定和运行命令见[测试布局](VERIFICATION.md#测试布局)。
 
 ## 运行流程：从用户输入到任务完成
 
@@ -257,7 +261,7 @@ hatch plan reject plan_xxxx
 
 **凭据保管（vault）**：token 存在 `$HATCH_HOME/vault/tokens.json`（目录 0700，文件 0600），运行时由独立的 `hatch-vault-helper` 进程持有；agent 进程只持有 token 名字。`hatch vault set <名字>` 从 stdin 或 `--from-env VAR` 读值，永不从命令行参数或配置文件读。
 
-**连接器框架**：连接器是子进程 CLI，用 `$HATCH_HOME/connectors/<名字>.toml` 清单描述。操作以 `connector_<连接器>_<操作>` 注册进工具表，调用一律走审批队列，结果一律标为不可信。只带两个参考连接器（本地文件笔记、本地 mock HTTP）；不做真实供应商连接器。
+**连接器框架**：连接器是子进程 CLI，用 `$HATCH_HOME/connectors/<名字>.toml` 清单描述。操作以 `connector_<连接器>_<操作>` 注册进工具表，调用一律走审批队列，结果一律标为不可信。随产品提供的是本地文件笔记连接器 `hatch-notes-connector`。模拟 HTTP 连接器仅用于集成测试。
 
 ## 产物呈现：widget、artifact 与配额
 

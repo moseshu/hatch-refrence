@@ -60,6 +60,23 @@ Pass 的独立观察在 5 分钟内有效；超期只能用剩余预算重新读
 
 新失败应先写入 `verification/candidates/`，附正确对照和可复现条件，再评审晋升。操作技巧与验收条件分开记录。规则调优样本和固定评估集应分开，避免把调优命中率当泛化效果。
 
+## 测试布局
+
+| 测试范围 | 存放位置 | 运行示例 |
+|---|---|---|
+| 访问私有实现的单元测试 | 各 crate 的 `tests/unit/`，按源模块路径组织 | `cargo test --locked -p hatch-mcp --lib` |
+| CLI 内部命令和 API | `crates/hatch-cli/tests/unit/` | `cargo test --locked -p hatch-cli --bin hatch c10_mcp` |
+| 单个 crate 的公开接口或实际 CLI | 各 crate 的 `tests/*.rs` | `cargo test --locked -p hatch-cli --test subagent_entry` |
+| 跨模块任务、授权与子进程 | `crates/hatch-integration-tests/tests/` | `cargo test --locked -p hatch-integration-tests --test subagent_process_replay` |
+
+单元测试保留 Rust 子模块作用域。源文件通过 `#[cfg(test)]` 和 `#[path]` 引用测试文件，测试可以使用 `super::` 访问私有项。新增公开接口测试时直接在 `tests/` 下建立独立文件。
+
+共享的 Agent 环境和任务夹具在 `hatch-test-support`，业务 crate 通过 `[dev-dependencies]` 引用。模拟 MCP 服务、HTTP 连接器和脚本子进程位于 `hatch-integration-tests/src/bin/`，集成测试通过 Cargo 提供的 `CARGO_BIN_EXE_*` 路径启动它们。只有脚本子进程读取 `HATCH_TEST_SUBAGENT_SCRIPT`。
+
+在 Git 检出目录运行完整回归使用 `cargo test --locked --workspace --no-fail-fast`。Linux 环境需准备 Python 3 和 `poppler-utils`。根目录的 `cargo build --locked --release` 默认构建生产 crate。新增生产 crate 时请同步更新根清单的 `default-members`。仅发布 CLI 使用 `cargo build --locked --release -p hatch-cli`，两个测试 crate 都不会进入 CLI 的生产依赖。
+
+`git archive` 生成的发布源码包用于生产构建。它保留 Cargo 解析锁文件需要的清单和库入口，以及评估器编译时嵌入的 `eval/c9-registration/preregistration.json`。测试实现、模拟程序和其余评估数据仅在完整仓库中提供。
+
 ## 服务器验证
 
 先使用独立测试数据库和 fixture；不要让 workspace 测试连接真实发送服务。

@@ -140,10 +140,8 @@ load = []
 # 连接器是子进程 CLI，清单放在 $HATCH_HOME/connectors/<名字>.toml（或
 # $HATCH_CONNECTORS_DIR）。清单里写 command / args / env（变量名）/
 # token_ref（vault 里的 token 名字）/ timeout_secs / ops 表（名字、说明、
-# read_only、参数 schema）/ connect_guidance。参考连接器只有两个：
-# 本地文件笔记（hatch-notes-connector，环境变量 HATCH_NOTES_DIR）与
-# 本地 mock HTTP（hatch-mockhttp-connector，HATCH_MOCKHTTP_BASE_URL，
-# 只连测试时启动的本地 mock 服务器）。示例清单：
+# read_only、参数 schema）/ connect_guidance。下面是本地文件笔记连接器
+# （hatch-notes-connector，环境变量 HATCH_NOTES_DIR）的示例清单：
 # name = "notes"
 # command = "hatch-notes-connector"
 # timeout_secs = 10

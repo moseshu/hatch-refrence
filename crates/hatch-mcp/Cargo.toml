@@ -7,11 +7,6 @@ authors.workspace = true
 license.workspace = true
 repository.workspace = true
 
-# Binary name uses hyphens so tests can use CARGO_BIN_EXE_fake-mcp-server.
-[[bin]]
-name = "fake-mcp-server"
-path = "src/bin/fake_mcp_server.rs"
-
 [dependencies]
 hatch-core.workspace = true
 hatch-store.workspace = true

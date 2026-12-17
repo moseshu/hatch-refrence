@@ -2,9 +2,7 @@
 //! messages through the registry, and a child loop injects them
 //! (merged into one user message) at its next step boundary.
 
-mod common;
-
-use common::*;
+use hatch_test_support::agent::*;
 use hatch_agent::subagent::registry::STEER_QUEUE_CAP;
 use hatch_agent::subagent::steer::{new_steer_queue, MAX_STEER_CHARS};
 use hatch_agent::{

@@ -6,9 +6,7 @@
 //! thresholds. A 4000-char ASCII message costs 1004 estimated tokens
 //! (`4 + 4000/4`); a 2000-char one costs 504.
 
-mod common;
-
-use common::Harness;
+use hatch_test_support::agent::Harness;
 use hatch_agent::assemble::message_tokens;
 use hatch_agent::prompt::behavior;
 use hatch_agent::{Agent, AgentConfig, SessionStore};

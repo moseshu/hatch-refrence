@@ -12,9 +12,7 @@
 //! The env switches are process-wide, so every test here serializes
 //! on one lock and pins verification to Enforce.
 
-mod common;
-
-use common::{call, Harness};
+use hatch_test_support::agent::{call, Harness};
 use hatch_agent::{AgentConfig, StopReason};
 use hatch_llm::scripted::ScriptedModel;
 use hatch_llm::{ChatResponse, Role, Router};

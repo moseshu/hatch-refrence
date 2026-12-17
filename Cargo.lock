@@ -507,6 +507,7 @@ dependencies = [
 name = "hatch-agent"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "chrono",
  "chrono-tz",
  "hatch-browser",
@@ -522,6 +523,7 @@ dependencies = [
  "hatch-snapshots",
  "hatch-store",
  "hatch-tasks",
+ "hatch-test-support",
  "hatch-tools",
  "serde",
  "serde_json",
@@ -625,7 +627,6 @@ dependencies = [
  "sha2",
  "tempfile",
  "toml",
- "ureq",
  "webpki-roots 0.26.11",
 ]
 
@@ -701,6 +702,30 @@ dependencies = [
  "hatch-llm",
  "serde",
  "serde_json",
+ "ureq",
+]
+
+[[package]]
+name = "hatch-integration-tests"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "hatch-agent",
+ "hatch-browser",
+ "hatch-connectors",
+ "hatch-core",
+ "hatch-llm",
+ "hatch-mcp",
+ "hatch-plan",
+ "hatch-policy",
+ "hatch-sandbox",
+ "hatch-scheduler",
+ "hatch-store",
+ "hatch-test-support",
+ "hatch-tools",
+ "serde_json",
+ "tempfile",
  "ureq",
 ]
 
@@ -864,6 +889,24 @@ dependencies = [
  "hatch-store",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "hatch-test-support"
+version = "0.1.0"
+dependencies = [
+ "hatch-agent",
+ "hatch-browser",
+ "hatch-connectors",
+ "hatch-core",
+ "hatch-llm",
+ "hatch-memory",
+ "hatch-policy",
+ "hatch-sandbox",
+ "hatch-store",
+ "hatch-tools",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

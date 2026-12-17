@@ -3,13 +3,10 @@
 //! This is the framework layer of `hatch-connectors`. The older mail /
 //! calendar modules are the original hardcoded connectors; new connectors
 //! are subprocess CLIs described by a manifest and spoken to through the
-//! runner protocol. Two reference connectors ship as binaries of this
-//! crate: `hatch-notes-connector` (local file notes) and
-//! `hatch-mockhttp-connector` (local mock HTTP service, tests only).
+//! runner protocol. This crate ships `hatch-notes-connector` for local
+//! file notes. The HTTP fixture belongs to `hatch-integration-tests`.
 //!
-//! Only **two** reference connectors are implemented on purpose. Real
-//! provider connectors are out of scope for this phase: each one is a new
-//! manifest plus a subprocess CLI, no framework change.
+//! Each additional provider needs a manifest and a subprocess CLI.
 
 pub mod manifest;
 pub mod protocol;

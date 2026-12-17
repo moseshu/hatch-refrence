@@ -1,0 +1,29 @@
+[package]
+name = "hatch-integration-tests"
+description = "End-to-end tests covering multiple Hatch crates."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+ureq.workspace = true
+anyhow.workspace = true
+hatch-agent.workspace = true
+hatch-connectors.workspace = true
+hatch-llm.workspace = true
+hatch-policy.workspace = true
+hatch-sandbox.workspace = true
+hatch-tools.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+chrono.workspace = true
+hatch-browser.workspace = true
+hatch-core.workspace = true
+hatch-mcp.workspace = true
+hatch-plan.workspace = true
+hatch-scheduler.workspace = true
+hatch-store.workspace = true
+hatch-test-support.workspace = true
+tempfile.workspace = true

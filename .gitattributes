@@ -2,7 +2,15 @@
 # `git archive`) exclude test/eval-only material. The repo keeps
 # everything; CI still runs the full suite.
 crates/*/tests/ export-ignore
-eval/ export-ignore
+# Keep Cargo manifests and library roots for locked workspace resolution.
+crates/hatch-integration-tests/src/bin/ export-ignore
+crates/hatch-test-support/src/*.rs export-ignore
+crates/hatch-test-support/src/lib.rs -export-ignore
+# The offline judge embeds its preregistration at compile time.
+eval/* export-ignore
+eval/c9-registration -export-ignore
+eval/c9-registration/* export-ignore
+eval/c9-registration/preregistration.json -export-ignore
 scripts/ export-ignore
 .github/ export-ignore
 verification/candidates/ export-ignore

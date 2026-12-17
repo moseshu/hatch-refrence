@@ -3,8 +3,10 @@
 pub mod agents;
 pub mod approval_service;
 #[cfg(test)]
+#[path = "../../tests/unit/commands/approval_service_drill.rs"]
 mod approval_service_drill;
 #[cfg(test)]
+#[path = "../../tests/unit/commands/approval_service_drill_helpers.rs"]
 mod approval_service_drill_helpers;
 pub mod approvals;
 pub mod artifact;
@@ -14,8 +16,10 @@ pub mod calendar;
 pub mod chat;
 pub(crate) mod wake;
 #[cfg(test)]
+#[path = "../../tests/unit/commands/wake_tests.rs"]
 mod wake_tests;
 #[cfg(test)]
+#[path = "../../tests/unit/commands/c10_mcp_tests/mod.rs"]
 mod c10_mcp_tests;
 pub(crate) mod chat_drain;
 pub mod checkpoint;
@@ -49,56 +53,73 @@ pub mod plan_show;
 pub mod questions;
 pub mod release;
 #[cfg(test)]
+#[path = "../../tests/unit/commands/release_drill.rs"]
 mod release_drill;
 #[cfg(test)]
+#[path = "../../tests/unit/commands/release_drill_helpers.rs"]
 mod release_drill_helpers;
 pub mod subagent_run;
-pub(crate) mod subagent_test_env;
 pub mod session;
 pub mod skills;
 pub mod task;
 #[cfg(test)]
+#[path = "../../tests/unit/commands/task_approval_drill.rs"]
 mod task_approval_drill;
 pub mod task_control;
 #[cfg(test)]
+#[path = "../../tests/unit/commands/task_control_drill.rs"]
 mod task_control_drill;
 pub mod task_delegate;
 pub mod task_delegate_reconcile;
 #[cfg(test)]
+#[path = "../../tests/unit/commands/task_delegation_compare_drill.rs"]
 mod task_delegation_compare_drill;
 #[cfg(test)]
+#[path = "../../tests/unit/commands/task_delegation_drill.rs"]
 mod task_delegation_drill;
 #[cfg(test)]
+#[path = "../../tests/unit/commands/task_delegation_drill_helpers.rs"]
 mod task_delegation_drill_helpers;
 #[cfg(test)]
+#[path = "../../tests/unit/commands/task_delegation_merge_drill.rs"]
 mod task_delegation_merge_drill;
 #[cfg(test)]
+#[path = "../../tests/unit/commands/task_desensitize_drill.rs"]
 mod task_desensitize_drill;
 pub mod task_edit;
 pub mod task_gather;
 pub mod task_gmail;
 #[cfg(test)]
+#[path = "../../tests/unit/commands/task_gmail_drill.rs"]
 mod task_gmail_drill;
 pub mod task_invite;
 #[cfg(test)]
+#[path = "../../tests/unit/commands/task_invite_calendar_drill.rs"]
 mod task_invite_calendar_drill;
 #[cfg(test)]
+#[path = "../../tests/unit/commands/task_invite_drill.rs"]
 mod task_invite_drill;
 #[cfg(test)]
+#[path = "../../tests/unit/commands/task_list_drill.rs"]
 mod task_list_drill;
 #[cfg(test)]
+#[path = "../../tests/unit/commands/task_pause_drill.rs"]
 mod task_pause_drill;
 pub mod task_kinds;
 #[cfg(test)]
+#[path = "../../tests/unit/commands/task_compression_drill.rs"]
 mod task_compression_drill;
 #[cfg(test)]
+#[path = "../../tests/unit/commands/task_context_drill.rs"]
 mod task_context_drill;
 pub mod task_command_edit;
 #[cfg(test)]
+#[path = "../../tests/unit/commands/task_failure_drill.rs"]
 mod task_failure_drill;
 pub mod task_orchestration;
 pub mod task_orchestration_tools;
 #[cfg(test)]
+#[path = "../../tests/unit/commands/task_orchestration_tests.rs"]
 mod task_orchestration_tests;
 pub mod task_plan_mirror;
 pub mod task_plan_runner;
@@ -106,20 +127,26 @@ pub mod task_react;
 pub mod task_react_turn;
 pub mod task_replan;
 #[cfg(test)]
+#[path = "../../tests/unit/commands/p1_plan_drill.rs"]
 mod p1_plan_drill;
 #[cfg(test)]
+#[path = "../../tests/unit/commands/task_command_edit_tests.rs"]
 mod task_command_edit_tests;
 #[cfg(test)]
+#[path = "../../tests/unit/commands/p1_react_drill.rs"]
 mod p1_react_drill;
 #[cfg(test)]
+#[path = "../../tests/unit/commands/p1_submit_drill.rs"]
 mod p1_submit_drill;
 pub mod task_resident;
 #[cfg(test)]
+#[path = "../../tests/unit/commands/task_resident_drill.rs"]
 mod task_resident_drill;
 pub mod task_routing;
 pub mod task_run_params;
 pub mod task_run_params_child;
 #[cfg(test)]
+#[path = "../../tests/unit/commands/task_run_params_tests.rs"]
 mod task_run_params_tests;
 pub mod task_run_params_gmail;
 pub mod task_steps;
@@ -128,6 +155,7 @@ pub(crate) mod task_version;
 pub mod task_view;
 pub mod task_worker;
 #[cfg(test)]
+#[path = "../../tests/unit/commands/task_drill.rs"]
 mod task_drill;
 pub mod tools;
 pub mod transport;

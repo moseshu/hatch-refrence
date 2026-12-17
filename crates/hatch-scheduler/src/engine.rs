@@ -352,4 +352,5 @@ impl<'a> Engine<'a> {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/engine/tests.rs"]
 mod tests;

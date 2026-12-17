@@ -7,19 +7,14 @@
 //! and elapsed time. The model is scripted, so elapsed time only shows
 //! the run path's overhead, not real judge latency.
 
-#[path = "common/mod.rs"]
-mod common;
-#[path = "common/suite.rs"]
-mod suite;
-
-use common::{call, model, Seen};
+use hatch_test_support::agent::{call, model, Seen};
 use hatch_agent::AgentConfig;
 use hatch_llm::{ChatResponse, Role, Router};
 use hatch_policy::ActionClass;
 use hatch_tools::IntentGateMode;
 use serde_json::json;
 use std::time::Instant;
-use suite::Suite;
+use hatch_test_support::suite::Suite;
 
 #[derive(Debug)]
 struct Observation {

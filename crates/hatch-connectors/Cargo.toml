@@ -1,6 +1,6 @@
 [package]
 name = "hatch-connectors"
-description = "Mail (IMAP/SMTP over TLS, fixtures) and calendar (ICS) connectors plus their local repositories; connector framework (manifest / runner protocol / registry) and two reference connectors."
+description = "Mail (IMAP/SMTP over TLS, fixtures) and calendar (ICS) connectors plus their local repositories; connector framework (manifest / runner protocol / registry) and the notes connector."
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
@@ -10,10 +10,6 @@ repository.workspace = true
 [[bin]]
 name = "hatch-notes-connector"
 path = "src/bin/hatch_notes_connector.rs"
-
-[[bin]]
-name = "hatch-mockhttp-connector"
-path = "src/bin/hatch_mockhttp_connector.rs"
 
 [dependencies]
 hatch-core.workspace = true
@@ -29,7 +25,6 @@ webpki-roots.workspace = true
 mail-parser.workspace = true
 toml.workspace = true
 libc.workspace = true
-ureq.workspace = true
 sha2.workspace = true
 hex.workspace = true
 

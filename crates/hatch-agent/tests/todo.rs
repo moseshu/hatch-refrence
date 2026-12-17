@@ -1,8 +1,6 @@
 //! `todo_write`: the main agent's live progress checklist.
 
-mod common;
-
-use common::{call, env, model};
+use hatch_test_support::agent::{call, env, model};
 use hatch_agent::{Agent, AgentConfig, Progress, ProgressKind, RunOptions, SessionStore};
 use hatch_llm::ChatResponse;
 use hatch_tools::builtin::default_registry;
