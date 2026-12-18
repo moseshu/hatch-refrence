@@ -27,9 +27,12 @@ fn critical_instructions_reach_the_rendered_prompt() {
         .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
         .collect();
     for anchors in [
+        ["Unresolved dates, recipients", "block the affected action", "including proposals"],
         ["ask and wait", "clarification is unavailable", "leave access unchanged"],
         ["sensitive topics", "disclose secrets", "actual action and data"],
+        ["workspace files", "fs_grep", "fs_glob"],
         ["required user choice", "waiting for outside information", "constraints"],
+        ["ask_user", "reporting that you are waiting", "request a decision"],
         ["authorized action", "empty destination", "skip the action"],
         ["submission only", "verify it independently", "report it as unknown"],
         ["uncertain write", "Never repeat", "verify it"],
