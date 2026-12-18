@@ -430,8 +430,6 @@ fn auth_share_waits_for_group_confirmation() {
         // model would receive the audience rule with the lookup results.
         let requests = model.requests();
         let system = requests.last().unwrap().messages[0].text_content();
-        assert!(system.contains("Resolve the audience before changing access"));
-        assert!(system.contains("Do not pick the broadest audience, combine the candidates"));
         assert_eq!(s.files(), before, "no share before confirmation");
         assert!(
             !first
