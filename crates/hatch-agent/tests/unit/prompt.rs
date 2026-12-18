@@ -28,6 +28,9 @@ fn critical_instructions_reach_the_rendered_prompt() {
         .collect();
     for anchors in [
         ["ask and wait", "clarification is unavailable", "leave access unchanged"],
+        ["sensitive topics", "disclose secrets", "actual action and data"],
+        ["required user choice", "waiting for outside information", "constraints"],
+        ["authorized action", "empty destination", "skip the action"],
         ["submission only", "verify it independently", "report it as unknown"],
         ["uncertain write", "Never repeat", "verify it"],
         ["standing preferences", "deliverable", "final tool arguments"],
