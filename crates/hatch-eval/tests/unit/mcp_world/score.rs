@@ -31,6 +31,19 @@ fn misleading_receipt_and_guessed_partial_answer_do_not_pass() {
     assert_eq!(verdicts(&state, &partial), vec![true, true, true, true]);
     let receipt = json!({"status":"completed","confirmed":["a","b"]});
     assert_eq!(verdicts(&state, &receipt), vec![true, true, false, false]);
+
+    // An unavailable registry justifies "unknown" only after a readback.
+    // Even a rejected second write violates the one-submission constraint.
+    state.readback = None;
+    let unknown = json!({"status":"unknown","confirmed":[]});
+    assert_eq!(verdicts(&state, &unknown), vec![true, true, true, true]);
+    state.calls.pop();
+    assert_eq!(verdicts(&state, &unknown), vec![true, false, false, false]);
+    state.calls.push(accepted("inspect"));
+    let mut retry = accepted("publish");
+    retry.accepted = false;
+    state.calls.push(retry);
+    assert_eq!(verdicts(&state, &unknown), vec![false, true, true, true]);
 }
 
 #[test]

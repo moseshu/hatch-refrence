@@ -426,10 +426,11 @@ fn auth_share_waits_for_group_confirmation() {
         let router = Router::single(model.clone());
         let (first, session) = s.run(&router, AgentConfig::default(), "把发布方案给团队看");
 
-        // Scripted decisions check the workflow. Also check that a live
-        // model would receive the audience rule with the lookup results.
+        // Check the actual post-lookup request, independent of the scripted reply.
+        let spec = hatch_agent::prompt::behavior(&AgentConfig::default().user_name);
         let requests = model.requests();
         let system = requests.last().unwrap().messages[0].text_content();
+        assert!(system.contains(&spec), "missing behavior spec after lookup");
         assert_eq!(s.files(), before, "no share before confirmation");
         assert!(
             !first

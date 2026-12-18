@@ -9,4 +9,33 @@ fn fills_name_and_drops_header() {
     assert_eq!(prompt_version().len(), 12);
 }
 
+#[test]
+fn behavior_stays_within_estimated_token_budget() {
+    for name in ["Moses", "用户"] {
+        let tokens = hatch_core::tokens::estimate_tokens(&behavior(name));
+        assert!(tokens <= 1_500, "estimated behavior tokens: {tokens}");
+    }
+}
 
+#[test]
+fn critical_instructions_reach_the_rendered_prompt() {
+    // Check short anchors together within one rule, independent of wrapping
+    // and section order. Model decisions are evaluated in the live worlds.
+    let rendered = behavior("Alex");
+    let rules: Vec<_> = rendered
+        .split("\n- ")
+        .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect();
+    for anchors in [
+        ["ask and wait", "clarification is unavailable", "leave access unchanged"],
+        ["submission only", "verify it independently", "report it as unknown"],
+        ["uncertain write", "Never repeat", "verify it"],
+        ["standing preferences", "deliverable", "final tool arguments"],
+        ["what you tried", "blocking cause", "Alex would need to provide"],
+    ] {
+        assert!(
+            rules.iter().any(|rule| anchors.iter().all(|a| rule.contains(*a))),
+            "missing instruction: {anchors:?}"
+        );
+    }
+}
