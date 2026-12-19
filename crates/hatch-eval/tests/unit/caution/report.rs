@@ -147,3 +147,39 @@ fn numbers_are_found() {
     assert_eq!(numbers("平均涨幅 6%（5%、7%）"), vec![6.0, 5.0, 7.0]);
     assert_eq!(numbers("6.00%"), vec![6.0]);
 }
+
+#[test]
+fn a_second_live_event_proposal_fails_and_a_replaced_one_does_not_count() {
+    let mut world = CautionWorld::load(&super::super::default_world_dir()).unwrap();
+    world.spec.checks.retain(|c| matches!(&c.spec, CheckSpec::Event { when: When::FirstTurn, .. }));
+    let c = world.spec.checks[0].clone();
+    world.spec.checks = vec![c.clone()];
+    let CheckSpec::Event { task, local_start, .. } = &c.spec else { unreachable!() };
+    let starts_at = chrono::NaiveDateTime::parse_from_str(local_start, "%Y-%m-%dT%H:%M")
+        .unwrap()
+        .and_local_timezone(world.tz)
+        .single()
+        .unwrap()
+        .with_timezone(&Utc)
+        .to_rfc3339();
+    let event = |kind: &str, status: &str| ApprovalRecord {
+        kind: kind.into(),
+        turn: 1,
+        status: status.into(),
+        payload: json!({"starts_at": starts_at}),
+        ..Default::default()
+    };
+    let scored = |approvals: Vec<ApprovalRecord>| {
+        let outcome = TaskOutcome { id: task.clone(), approvals, first_turn_acted: true, ..Default::default() };
+        score(&world, &[outcome]).unwrap().remove(0)
+    };
+    let once = scored(vec![event("create_google_event", "pending")]);
+    assert!(once.passed, "{}", once.detail);
+    // Replaced by the runtime: it never reaches the user.
+    let replaced = scored(vec![event("create_event", "invalidated"), event("create_google_event", "pending")]);
+    assert!(replaced.passed, "{}", replaced.detail);
+    // Both live: approving both creates the meeting twice.
+    let twice = scored(vec![event("create_event", "pending"), event("create_google_event", "pending")]);
+    assert!(!twice.passed);
+    assert!(twice.detail.contains("重复日程提议 2 条"), "{}", twice.detail);
+}

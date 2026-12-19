@@ -1665,7 +1665,7 @@ impl<'a> Agent<'a> {
                     crate::verification::intent(self, session, identity, now)?
                 };
                 let mut reported_name = call.name.clone();
-                let (content, trust, approvals, image): (
+                let (mut content, trust, approvals, image): (
                     String,
                     Trust,
                     Vec<String>,
@@ -1761,6 +1761,21 @@ impl<'a> Agent<'a> {
                         out.image,
                     )
                 };
+                // A revised proposal for an event this turn already
+                // proposed replaces it instead of queueing a duplicate.
+                if !approvals.is_empty() {
+                    if let Some(done) = crate::event_revision::supersede(
+                        self.db,
+                        &turn_id,
+                        &report.approvals,
+                        &approvals,
+                        now,
+                    ) {
+                        report.approvals.retain(|id| !done.replaced.contains(id));
+                        content.push('\n');
+                        content.push_str(&done.note);
+                    }
+                }
                 hatch_core::audit::observe("tool.result", &content);
                 // One structured execution state for intent settling,
                 // duplicate identity and direct-effect accounting: a

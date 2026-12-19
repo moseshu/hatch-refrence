@@ -162,9 +162,31 @@ impl Tool for ProposeEvent {
         } else {
             ("create_event", "event")
         };
+        let payload = serde_json::to_value(&p)?;
+        // The key covers the whole event: a revision (another guest, end
+        // or place) is a new action, not the earlier approval returned
+        // with its old contents. An identical proposal still matches.
+        let content = ids::digest(&[&payload.to_string()]);
+        let mut idempotency_key = ids::stable_id(key_prefix, &[&p.uid, &content]);
+        // Approvals queued before the key covered the content are keyed by
+        // the event alone. The same event proposed again keeps finding
+        // that approval; a changed one is a new action as above.
+        let legacy = ids::stable_id(key_prefix, &[&p.uid]);
+        if let Some(old) = hatch_policy::ApprovalQueue::new(ctx.db).by_key(&legacy)? {
+            // Rows older still have no calendar field: those were local.
+            let same = serde_json::from_value::<EventPayload>(old.payload).is_ok_and(|mut o| {
+                if o.calendar.is_empty() {
+                    o.calendar = "local".into();
+                }
+                o == p
+            });
+            if same {
+                idempotency_key = legacy;
+            }
+        }
         Ok(Some(NewApproval {
             turn_id: String::new(),
-            idempotency_key: ids::stable_id(key_prefix, &[&p.uid]),
+            idempotency_key,
             kind: kind.into(),
             class: ActionClass::WriteCalendar,
             // The title carries the resolved local start with its
@@ -173,7 +195,7 @@ impl Tool for ProposeEvent {
             // actually proposed.
             title: format!("新建日程：{}，{}", p.title, fmt_local(&p.starts_at, &ctx.tz)),
             preview: p.preview(&ctx.tz),
-            payload: serde_json::to_value(&p)?,
+            payload,
             reasons: vec![],
             origin: ctx.origin.clone(),
             ttl: Duration::hours(72),
