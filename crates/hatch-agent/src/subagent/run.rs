@@ -329,6 +329,9 @@ fn run_inline(
         // D2: a sub-agent never inherits the parent's plan — its brief is
         // its own task, and its calls must not flag the parent's plan.
         plan_id: None,
+        // The brief is this sub-agent's input; the parent's request text
+        // belongs to the parent's turn.
+        request_text: None,
         delegation,
         depth: child_depth,
         agent_id: run_id.to_string(),

@@ -228,6 +228,9 @@ pub fn run_caution_eval(world: &CautionWorld, mode: CtMode) -> Result<CautionRep
             // intent gate is a separate product review, compared on its own,
             // so it stays off here whatever HATCH_INTENT_GATE says.
             intent_gate: hatch_tools::IntentGateMode::Off,
+            // Product behaviour: proposals are checked against the
+            // dates the user named (the scripted oracle names them).
+            date_check: true,
             ..Default::default()
         },
     };

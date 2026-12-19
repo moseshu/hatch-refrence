@@ -51,6 +51,7 @@ impl JobHandler for PromptWorker {
                     ctx.job.name
                 ))
             })?;
+        let request = prompt.to_string();
         // A job reuses its session. Keep the local clock with each turn so
         // earlier references to "today" retain their original meaning.
         let prompt = format!(
@@ -89,6 +90,9 @@ impl JobHandler for PromptWorker {
                 system_note: Some(
                     "你正在执行一个定时任务：用户不在场，你的回答会作为任务结果保存并按任务设置送达。不要向用户提问；不确定的事直接说明。超出授权范围的对外动作会进入审批队列，不要声称已经完成。".into(),
                 ),
+                date_check: true,
+                // The trigger-time line is not a date the user asked for.
+                request_text: Some(request),
                 ..AgentConfig::default()
             },
         };

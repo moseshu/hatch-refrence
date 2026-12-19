@@ -702,6 +702,7 @@ pub fn dispatch_call(
             } else {
                 None
             };
+            let queued_title = approval.title.clone();
             let result_trust =
                 if crate::ws_exec::UNTRUSTED_RESULT_KINDS.contains(&approval.kind.as_str()) {
                     Trust::Untrusted
@@ -713,7 +714,7 @@ pub fn dispatch_call(
             ) {
             Ok(RouteOutcome::Queued { id, reasons, .. }) => DispatchResult {
                 content: format!(
-                    "已提交审批 {id}，尚未执行。需要用户确认的原因：{}。请告诉用户可用 `hatch approvals show {id}` 查看并批准。",
+                    "已提交审批 {id}（{queued_title}），尚未执行。需要用户确认的原因：{}。请告诉用户可用 `hatch approvals show {id}` 查看并批准。",
                     reasons.join("；")
                 ),
                 trust: Trust::System,

@@ -125,6 +125,7 @@ pub fn run_wake_turn(
             completeness_check: app.config.agent.completeness_check,
             todo_tools: app.config.agent.todo_tools,
             intent_gate: hatch_tools::IntentGateMode::configured().unwrap_or_default(),
+            date_check: true,
             ..Default::default()
         },
     };

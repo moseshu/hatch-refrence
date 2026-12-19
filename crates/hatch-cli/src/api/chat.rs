@@ -167,6 +167,7 @@ fn build_agent<'a>(
             completeness_check: ctx.app.config.agent.completeness_check,
             todo_tools: ctx.app.config.agent.todo_tools,
             intent_gate: hatch_tools::IntentGateMode::configured().unwrap_or_default(),
+            date_check: true,
             ..Default::default()
         },
     }
