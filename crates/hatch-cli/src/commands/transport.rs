@@ -199,6 +199,7 @@ impl TurnRunner for TransportRunner {
                 system_note: Some(
                     "你正在通过外部聊天通道回复对方；你的回答会原样发给对方。不要在回答里写内部推理、秘密或你没有把握的事；不确定的事直接说不确定。".into(),
                 ),
+                date_check: true,
                 ..AgentConfig::default()
             },
         };

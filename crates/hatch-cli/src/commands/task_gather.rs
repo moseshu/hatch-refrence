@@ -191,6 +191,7 @@ pub(crate) fn run_gather(
             // budget caps total calls.
             max_steps: 6,
             origin: Some(origin.clone()),
+            date_check: true,
             ..Default::default()
         },
     };

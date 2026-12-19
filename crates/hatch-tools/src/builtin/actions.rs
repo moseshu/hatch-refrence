@@ -6,6 +6,7 @@ use super::parse_user_time;
 use crate::executors::{EmailPayload, EventPayload};
 use crate::tool::{arg_opt_str, arg_str, arg_str_list, PlannedAction, Tool, ToolContext, ToolOutput};
 use chrono::Duration;
+use hatch_core::time::fmt_local;
 use hatch_core::{ids, Error, Result};
 use hatch_llm::ToolSpec;
 use hatch_policy::{ActionClass, DataLabel, NewApproval};
@@ -166,7 +167,11 @@ impl Tool for ProposeEvent {
             idempotency_key: ids::stable_id(key_prefix, &[&p.uid]),
             kind: kind.into(),
             class: ActionClass::WriteCalendar,
-            title: format!("新建日程：{}", p.title),
+            // The title carries the resolved local start with its
+            // weekday, so the model's tool result, the turn-end
+            // self-check and the approval list all show which day was
+            // actually proposed.
+            title: format!("新建日程：{}，{}", p.title, fmt_local(&p.starts_at, &ctx.tz)),
             preview: p.preview(&ctx.tz),
             payload: serde_json::to_value(&p)?,
             reasons: vec![],

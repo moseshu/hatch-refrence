@@ -552,7 +552,16 @@ impl<'a> Agent<'a> {
                     d.content
                 )
             }),
-            now_line: format!("{}, timezone {}", fmt_local(now, &self.config.tz), self.config.tz.name()),
+            // The date reference spells out the coming dates so the
+            // model reads "下周一" instead of computing it.
+            now_line: format!(
+                "{}, timezone {}\n{}",
+                fmt_local(now, &self.config.tz),
+                self.config.tz.name(),
+                hatch_core::relative_dates::date_reference(
+                    now.with_timezone(&self.config.tz).date_naive()
+                )
+            ),
             profile,
             recalled,
             skill_catalog: skill_catalog.map(str::to_owned),
@@ -788,6 +797,15 @@ impl<'a> Agent<'a> {
             input,
             intent_review.as_ref().and_then(|review| review.prior_user_intent),
         );
+        // The dates the user named are read from the user's own words,
+        // not from runtime context the caller wrapped them in.
+        let date_words = match self.config.request_text.as_deref() {
+            Some(request) => crate::intent_judge::base_user_intent(
+                request,
+                intent_review.as_ref().and_then(|review| review.prior_user_intent),
+            ),
+            None => base_intent.clone(),
+        };
         let mut turn_intent_digest = hatch_tools::intent::intent_digest(&base_intent);
         // Answers the user gave to `ask_user` questions so far in
         // this turn: trusted clarifications of the intent, refreshed
@@ -950,6 +968,9 @@ impl<'a> Agent<'a> {
         // identity available until a retry succeeds, including via use_tool.
         let mut successful_calls: std::collections::HashMap<(String, String), usize> =
             std::collections::HashMap::new();
+        // Scheduling proposals whose date the user named in no way are
+        // returned to the model once (see `date_guard`).
+        let mut date_guard = crate::date_guard::DateGuard::default();
         let is_read_only = |name: &str| {
             self.tools.get(name).is_some_and(|t| {
                 matches!(
@@ -1595,6 +1616,24 @@ impl<'a> Agent<'a> {
                 } else {
                     successful_calls.get(&dup_key).copied()
                 };
+                let date_refusal = if self.config.date_check
+                    && dup_of.is_none()
+                    && !blocked
+                    && crate::date_guard::proposed_date(identity, &self.config.tz).is_some()
+                {
+                    let answers = hatch_tools::builtin::ask_user::answered_clarifications(
+                        self.db, &origin, &turn_id, started_at,
+                    )
+                    .unwrap_or_default();
+                    let mut said: Vec<&str> = vec![date_words.as_str()];
+                    said.extend(answers.iter().map(|a| a.answer.as_str()));
+                    date_guard.check(identity, &dup_key, step, &said, now, &self.config.tz)
+                } else {
+                    None
+                };
+                // A returned call ran nothing: it is accounted for like a
+                // blocked one (no intent, no effect, no plan step).
+                let blocked = blocked || date_refusal.is_some();
                 let ctx = ToolContext {
                     db: self.db,
                     now: *now,
@@ -1620,7 +1659,7 @@ impl<'a> Agent<'a> {
                         mode: self.config.intent_gate,
                     }),
                 };
-                let effect_intent = if dup_of.is_some() || plan_refused {
+                let effect_intent = if dup_of.is_some() || plan_refused || date_refusal.is_some() {
                     None
                 } else {
                     crate::verification::intent(self, session, identity, now)?
@@ -1658,6 +1697,8 @@ impl<'a> Agent<'a> {
                         Vec::new(),
                         None,
                     )
+                } else if let Some(refusal) = date_refusal {
+                    (refusal, Trust::System, Vec::new(), None)
                 } else if crate::todo::is_todo_call(&call.name) && self.config.todo_tools {
                     let out = crate::todo::handle_todo_call(call);
                     let _ =

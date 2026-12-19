@@ -8,6 +8,7 @@
 //! * [`tokens`]  — CJK-aware token estimation for context budgeting.
 //! * [`secrets`] — detection and redaction of credentials / OTPs / card numbers.
 //! * [`time`]    — RFC3339 helpers and timezone parsing.
+//! * [`relative_dates`] — dates named in free text ("下周一", "next Friday") and the prompt's date reference.
 //! * [`netguard`] — destination rules (no private / loopback / metadata addresses).
 //! * [`client_tokens`] — per-client bearer-token registries (MCP HTTP server, product API).
 //!
@@ -22,6 +23,7 @@ pub mod error;
 pub mod ids;
 pub mod image;
 pub mod netguard;
+pub mod relative_dates;
 pub mod retry;
 pub mod secrets;
 pub mod time;

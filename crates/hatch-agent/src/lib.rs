@@ -30,6 +30,7 @@ pub mod compact_trigger;
 pub mod compaction;
 pub mod completeness;
 pub mod config;
+pub mod date_guard;
 pub mod independent_grader;
 pub mod intent_judge;
 pub mod context_budget;

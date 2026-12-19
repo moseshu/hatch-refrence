@@ -120,6 +120,16 @@ pub struct AgentConfig {
     /// can compare recall strategies with everything else held equal.
     /// Not exposed in user configuration.
     pub recall: RecallMode,
+    /// Check a proposed event's date against the dates the user named
+    /// this turn (see [`crate::date_guard`]). Product entry points turn
+    /// it on; the default stays off so scripted fixtures whose dates
+    /// were never tied to their wording keep their behaviour.
+    pub date_check: bool,
+    /// The user's own request, when the turn input wraps it in runtime
+    /// context (a scheduled task's trigger-time line). Checks of the
+    /// model's actions against what the user said (`date_check`) read
+    /// this instead of the input. `None`: the input is the user's text.
+    pub request_text: Option<String>,
 }
 
 /// How a turn's memory context is assembled beyond the fixed profile.
@@ -188,6 +198,8 @@ impl Default for AgentConfig {
             acceptance: Vec::new(),
             intent_gate: hatch_tools::IntentGateMode::Off,
             recall: RecallMode::Auto,
+            date_check: false,
+            request_text: None,
         }
     }
 }
