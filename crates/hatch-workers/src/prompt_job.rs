@@ -8,6 +8,7 @@
 use crate::triage_sync::scope_classes;
 use crate::{deliver, make_router, record_usage, RouterFactory, WorkerOutputs};
 use hatch_agent::{Agent, AgentConfig, RunOptions, SessionStore, StopReason};
+use hatch_core::time::fmt_local;
 use hatch_core::Error;
 use hatch_policy::{AttentionPolicy, Gatekeeper, PolicyConfig};
 use hatch_scheduler::{JobContext, JobHandler, JobOutcome};
@@ -49,8 +50,14 @@ impl JobHandler for PromptWorker {
                     "agent_prompt job '{}' has no prompt in params",
                     ctx.job.name
                 ))
-            })?
-            .to_string();
+            })?;
+        // A job reuses its session. Keep the local clock with each turn so
+        // earlier references to "today" retain their original meaning.
+        let prompt = format!(
+            "本次定时任务触发时间：{}，时区 {}。本轮的“今天”等相对日期以此为准。\n\n{prompt}",
+            fmt_local(&ctx.now, &ctx.tz),
+            ctx.tz.name(),
+        );
         let router = make_router(&self.router)
             .map_err(|why| Error::Config(format!("{why}，无法执行定时任务")))?;
         let gate = Gatekeeper::scoped(self.policy.clone(), scope_classes(&ctx.job.scope)?);
@@ -120,3 +127,7 @@ impl JobHandler for PromptWorker {
         Ok(JobOutcome::Done { summary })
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/prompt_job.rs"]
+mod tests;
