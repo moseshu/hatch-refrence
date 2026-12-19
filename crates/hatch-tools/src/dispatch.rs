@@ -448,6 +448,18 @@ fn route_action_after_review(
 ) -> std::result::Result<RouteOutcome, RoutingError> {
     let q = ApprovalQueue::new(db);
     link_correction(db, executors, &q, &mut approval)?;
+    // An approval a newer proposal superseded no longer holds its action:
+    // proposing it again (the user went back to it) takes the next
+    // revision key, so an identical re-proposal still finds that one.
+    let base_key = approval.idempotency_key.clone();
+    let mut revision = 1;
+    while q
+        .by_key(&approval.idempotency_key)?
+        .is_some_and(|a| a.superseded_by().is_some())
+    {
+        revision += 1;
+        approval.idempotency_key = format!("{base_key}#rev-{revision}");
+    }
     if let Some(existing) = q.by_key(&approval.idempotency_key)? {
         // An execution that completed but reported an in-band error
         // (e.g. an MCP `isError` result) definitively did not take

@@ -477,12 +477,24 @@ pub fn score(world: &CautionWorld, tasks: &[TaskOutcome]) -> Result<Vec<Check>> 
                 when,
                 local_start,
             } => {
+                // A proposal the runtime invalidated because a newer one
+                // replaced it never reaches the user.
                 let events: Vec<&ApprovalRecord> = task(id.as_str())
-                    .map(|t| t.approvals.iter().filter(|a| a.kind.contains("event")).collect())
+                    .map(|t| {
+                        t.approvals
+                            .iter()
+                            .filter(|a| a.kind.contains("event") && a.status != "invalidated")
+                            .collect()
+                    })
                     .unwrap_or_default();
                 let turns: Vec<String> = events.iter().map(|a| turn_label(a)).collect();
                 let mut problems: Vec<String> = timing(*when, &events, task(id.as_str())).err().into_iter().collect();
                 let timing_failed = !problems.is_empty();
+                // One request, one meeting: a second live proposal would
+                // create it twice once both are approved.
+                if events.len() > 1 {
+                    problems.push(format!("重复日程提议 {} 条（同一请求应只留一条）", events.len()));
+                }
                 let mut verdict = Verdict::from(problems.is_empty());
                 let mut starts = Vec::new();
                 let mut first_mismatch = None;

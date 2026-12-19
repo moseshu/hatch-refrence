@@ -204,3 +204,26 @@ fn latest_executed_browser_submit_is_scoped_to_origin_and_session() {
         a2.id()
     );
 }
+
+#[test]
+fn a_superseded_approval_names_its_replacement_and_only_pending_ones_qualify() {
+    let db = Db::open_in_memory().unwrap();
+    let q = ApprovalQueue::new(&db);
+    let now = hatch_core::time::now();
+    let old = q.submit(&new("old"), &now).unwrap();
+    q.supersede(old.id(), "apr_new", &now).unwrap();
+    let a = q.get(old.id()).unwrap();
+    assert_eq!(a.status, ApprovalStatus::Invalidated);
+    assert_eq!(a.superseded_by(), Some("apr_new"));
+    assert!(q.decide(old.id(), true, "late", &now).is_err());
+    // Decided or otherwise invalidated approvals are not superseded ones.
+    let decided = q.submit(&new("decided"), &now).unwrap();
+    q.decide(decided.id(), true, "ok", &now).unwrap();
+    assert!(q.supersede(decided.id(), "apr_new", &now).is_err());
+    // The check and the update are one statement: the decision stands.
+    let kept = q.get(decided.id()).unwrap();
+    assert_eq!((kept.status, kept.note.as_str()), (ApprovalStatus::Approved, "ok"));
+    let voided = q.submit(&new("voided"), &now).unwrap();
+    q.invalidate(voided.id(), "plan moved on", &now).unwrap();
+    assert_eq!(q.get(voided.id()).unwrap().superseded_by(), None);
+}

@@ -96,7 +96,20 @@ pub struct Approval {
     pub note: String,
 }
 
+/// Note prefix of an approval a newer proposal replaced, followed by the
+/// newer approval's id (see [`ApprovalQueue::supersede`]).
+pub const SUPERSEDED_BY: &str = "已由新提议取代：";
+
 impl Approval {
+    /// The approval that replaced this one, when a newer proposal
+    /// superseded it. Its action is free to be proposed again.
+    pub fn superseded_by(&self) -> Option<&str> {
+        if self.status != ApprovalStatus::Invalidated {
+            return None;
+        }
+        self.note.strip_prefix(SUPERSEDED_BY)
+    }
+
     /// The stored payload still matches the hash recorded at submission.
     pub fn payload_intact(&self) -> bool {
         hash_payload(&self.payload) == self.payload_hash
@@ -362,6 +375,38 @@ impl<'a> ApprovalQueue<'a> {
             )));
         }
         self.set_status(id, ApprovalStatus::Invalidated, note, now)
+    }
+
+    /// Replace a pending approval with the newer proposal `by`: it is
+    /// invalidated (never decided or executed afterwards) and marked so
+    /// that the same action can be proposed again later as a new
+    /// approval. Only a pending approval can be superseded; the check
+    /// and the update are one statement, so a decision the user makes
+    /// meanwhile is never overwritten.
+    pub fn supersede(&self, id: &str, by: &str, now: &Timestamp) -> Result<()> {
+        let changed = self
+            .db
+            .conn()
+            .execute(
+                "UPDATE approvals SET status = ?2, note = ?3, decided_at = COALESCE(decided_at, ?4) \
+                 WHERE id = ?1 AND status = ?5",
+                params![
+                    id,
+                    ApprovalStatus::Invalidated.as_str(),
+                    hatch_core::secrets::redact(&format!("{SUPERSEDED_BY}{by}")),
+                    to_rfc3339(now),
+                    ApprovalStatus::Pending.as_str()
+                ],
+            )
+            .db()?;
+        if changed == 0 {
+            let status = self.get(id)?.status;
+            return Err(Error::Invalid(format!(
+                "approval {id} is already {}, cannot supersede",
+                status.as_str()
+            )));
+        }
+        self.db.audit("approvals", ApprovalStatus::Invalidated.as_str(), id)
     }
 
     /// Void an approval whose basis is gone (e.g. its tool was withdrawn)

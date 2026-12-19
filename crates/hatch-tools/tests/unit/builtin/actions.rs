@@ -76,3 +76,37 @@ fn propose_event_routes_by_calendar() {
         )
         .is_err());
 }
+
+#[test]
+fn an_event_key_covers_the_whole_event() {
+    // A revised guest list is a new action, not the earlier approval
+    // returned with its old guests; the same event still matches.
+    let db = Db::open_in_memory().unwrap();
+    let ctx = ctx(&db);
+    let key = |args: serde_json::Value| ProposeEvent.to_approval(&args, &ctx).unwrap().unwrap().idempotency_key;
+    let one = json!({"title": "评审", "start": "2026-11-05 15:00", "calendar": "google", "attendees": ["a@corp.example"]});
+    let mut two = one.clone();
+    two["attendees"] = json!(["a@corp.example", "b@corp.example"]);
+    assert_eq!(key(one.clone()), key(one.clone()));
+    assert_ne!(key(one.clone()), key(two));
+    assert!(key(one).starts_with("google-event_"));
+}
+
+#[test]
+fn an_approval_under_the_old_event_key_is_reused_when_the_event_is_the_same() {
+    // Rows queued before keys covered the content are keyed by the event
+    // alone, and older ones have no `calendar` field.
+    let db = Db::open_in_memory().unwrap();
+    let ctx = ctx(&db);
+    let args = json!({"title": "评审", "start": "2026-11-05 15:00", "end": "2026-11-05 16:00"});
+    let mut old = ProposeEvent.to_approval(&args, &ctx).unwrap().unwrap();
+    let legacy = ids::stable_id("event", &[old.payload["uid"].as_str().unwrap()]);
+    old.idempotency_key = legacy.clone();
+    old.payload.as_object_mut().unwrap().remove("calendar");
+    hatch_policy::ApprovalQueue::new(&db).submit(&old, &now_ts()).unwrap();
+    let key = |args: &serde_json::Value| ProposeEvent.to_approval(args, &ctx).unwrap().unwrap().idempotency_key;
+    assert_eq!(key(&args), legacy);
+    // A changed event is a new action under the new key.
+    let longer = json!({"title": "评审", "start": "2026-11-05 15:00", "end": "2026-11-05 17:00"});
+    assert_ne!(key(&longer), legacy);
+}
