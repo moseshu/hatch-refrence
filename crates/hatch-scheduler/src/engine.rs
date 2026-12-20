@@ -20,9 +20,21 @@
 //!   for its next regular firing.
 //! * **Cancelled is its own state.** A run stopped by the daemon shutting
 //!   down is neither success nor failure; it is re-run on the next start.
+//! * **A firing is one operation.** A scheduled firing is recorded before
+//!   its run starts and stays open until a run of it ends done or skipped
+//!   ([`crate::Firing`]): its retries (after a failure, a cancellation, or
+//!   a process that stopped during it) carry the operation of the run that
+//!   began it ([`JobContext::operation`]), however many other runs happen
+//!   meanwhile. A manual run is an operation of its own and never touches
+//!   the firing or decides whether it is pending.
+//! * **A run ends in one step.** Its status, the firing completed or kept
+//!   open, and the job's next firing or retry are recorded in one
+//!   transaction ([`JobStore::settle_run`]): a firing is never closed
+//!   while its time is still due, so a run that took effect is never run
+//!   again as a new firing.
 
 use crate::job::{CatchUp, Job, RunStatus, Trigger};
-use crate::store::JobStore;
+use crate::store::{JobState, JobStore};
 use chrono::Duration;
 use chrono_tz::Tz;
 use hatch_core::time::Timestamp;
@@ -63,6 +75,21 @@ pub struct JobContext<'a> {
 }
 
 impl JobContext<'_> {
+    /// The operation this run carries out. A manual run is its own. A run
+    /// of a scheduled firing carries the operation of the run that began
+    /// the firing, recorded before the handler runs, so a retry continues
+    /// what a failed, cancelled or interrupted run of the same firing
+    /// already did instead of starting it over.
+    pub fn operation(&self) -> Result<String> {
+        if self.trigger == Trigger::Manual {
+            return Ok(self.run_id.clone());
+        }
+        Ok(JobStore::new(self.db)
+            .open_firing(&self.job.id)?
+            .map(|f| f.operation)
+            .unwrap_or_else(|| self.run_id.clone()))
+    }
+
     pub fn dedup_seen(&self, key: &str) -> Result<bool> {
         JobStore::new(self.db).dedup_seen(&self.job.id, key)
     }
@@ -190,7 +217,18 @@ impl<'a> Engine<'a> {
         let Some(first) = job.next_run_at else { return Ok(()) };
         let (firings, capped) = job.schedule.firings_between(&first, now, &job.anchor_at, &self.tz, MAX_FIRINGS_PER_TICK);
         let last = *firings.last().unwrap_or(&first);
-        let pending_retry = job.consecutive_failures > 0 || job.last_status == RunStatus::Cancelled.as_str();
+        // A firing not completed (failed, cancelled, or its process gone)
+        // is pending whatever ran since: a manual run never answers it.
+        // A retry must never create a new operation just because its
+        // firing row is missing. Recover it or leave the job paused.
+        let mut pending_retry = store.open_firing(&job.id)?.is_some();
+        if !pending_retry && job.consecutive_failures > 0 {
+            self.db.recover_unfinished_firings(Some(&job.id))?;
+            pending_retry = store.open_firing(&job.id)?.is_some();
+            if !pending_retry {
+                return Ok(());
+            }
+        }
         let (trigger, missed) = if pending_retry {
             (Some(Trigger::Retry), firings.len().saturating_sub(1))
         } else if *now - last <= self.grace {
@@ -216,18 +254,37 @@ impl<'a> Engine<'a> {
             store.set_state(&job.id, next, None, 0, None, RunStatus::Missed.as_str())?;
             return Ok(());
         };
-        let result = self.execute(&job, trigger, Some(last), now, cancel)?;
-        match result.status {
-            RunStatus::Ok | RunStatus::Skipped => {
-                store.set_state(&job.id, next, None, 0, Some(*now), result.status.as_str())?;
-            }
-            RunStatus::Cancelled => {
-                // Keep the firing pending; it is re-run on the next start.
-                store.set_state(&job.id, job.next_run_at, None, job.consecutive_failures, Some(*now), result.status.as_str())?;
-            }
+        // The scheduling state each ending leaves, recorded with the run's
+        // outcome and its firing in one transaction.
+        let after = |status: RunStatus| match status {
+            RunStatus::Ok | RunStatus::Skipped => JobState {
+                next_run_at: next,
+                retry_at: None,
+                failures: 0,
+                last_status: status.as_str().to_string(),
+            },
+            // Keep the firing pending; it is re-run on the next start.
+            RunStatus::Cancelled => JobState {
+                next_run_at: job.next_run_at,
+                retry_at: None,
+                failures: job.consecutive_failures,
+                last_status: status.as_str().to_string(),
+            },
             _ => {
                 let failures = job.consecutive_failures + 1;
-                store.set_state(&job.id, job.next_run_at, Some(*now + retry_delay(failures)), failures, Some(*now), "failed")?;
+                JobState {
+                    next_run_at: job.next_run_at,
+                    retry_at: Some(*now + retry_delay(failures)),
+                    failures,
+                    last_status: RunStatus::Failed.as_str().to_string(),
+                }
+            }
+        };
+        let result = self.execute(&job, trigger, Some(last), now, cancel, Some(&after))?;
+        match result.status {
+            RunStatus::Ok | RunStatus::Skipped | RunStatus::Cancelled => {}
+            _ => {
+                let failures = job.consecutive_failures + 1;
                 if failures >= job.max_failures {
                     let reason = format!("连续失败 {failures} 次，已自动禁用。最后一次错误：{}", result.error);
                     store.set_enabled(&job.id, false, &reason, now, &self.tz)?;
@@ -247,14 +304,29 @@ impl<'a> Engine<'a> {
     pub fn run_now(&self, id_or_name: &str, now: &Timestamp, cancel: &CancelToken) -> Result<RunResult> {
         let store = JobStore::new(self.db);
         let job = store.get(id_or_name)?;
-        let r = self.execute(&job, Trigger::Manual, None, now, cancel)?;
-        store.set_state(&job.id, job.next_run_at, job.retry_at, job.consecutive_failures, Some(*now), r.status.as_str())?;
-        Ok(r)
+        self.execute(&job, Trigger::Manual, None, now, cancel, None)
     }
 
-    fn execute(&self, job: &Job, trigger: Trigger, scheduled_for: Option<Timestamp>, now: &Timestamp, cancel: &CancelToken) -> Result<RunResult> {
+    /// Run `job` once and record how it ended (`after`: the job's
+    /// scheduling state for each ending) together with its firing, in one
+    /// transaction (see the module docs).
+    fn execute(
+        &self,
+        job: &Job,
+        trigger: Trigger,
+        scheduled_for: Option<Timestamp>,
+        now: &Timestamp,
+        cancel: &CancelToken,
+        after: Option<&dyn Fn(RunStatus) -> JobState>,
+    ) -> Result<RunResult> {
         let store = JobStore::new(self.db);
         let run_id = store.start_run(&job.id, trigger.as_str(), scheduled_for, now)?;
+        // A scheduled run answers the job's firing, recorded before the
+        // handler runs (see the module docs); a manual one does not.
+        let scheduled = trigger != Trigger::Manual;
+        if scheduled {
+            store.begin_firing(&job.id, &run_id, scheduled_for, now)?;
+        }
         // P1 D7: the ledger row for this run (kind `scheduler`, owner
         // `daemon`, idempotency key = the scheduler run id, so a
         // re-execution of the same run never creates a second row).
@@ -331,7 +403,7 @@ impl<'a> Engine<'a> {
             }
             Err(e) => (RunStatus::Failed, String::new(), e.to_string()),
         };
-        store.finish_run(&run_id, status, &summary, &error, now)?;
+        store.settle_run(&run_id, &job.id, status, &summary, &error, after.map(|f| f(status)), now)?;
         // Close the ledger row to match the run outcome: done / skipped
         // finish it, a failure fails it, a cancellation leaves it
         // waiting — the firing stays pending and is re-run on the next

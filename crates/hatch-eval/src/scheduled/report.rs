@@ -195,10 +195,11 @@ pub fn score(
                 to_includes,
                 status,
             } => {
+                // Every run of the job (see `hatch_core::ids::run_origin`).
                 let origin = format!("scheduled:{job}");
                 let mine: Vec<&ApprovalRecord> = approvals
                     .iter()
-                    .filter(|a| a.origin == origin && a.kind == *kind)
+                    .filter(|a| hatch_core::ids::origin_base(&a.origin) == origin && a.kind == *kind)
                     .collect();
                 let wanted: Vec<_> = checks::strings(to_includes).collect();
                 let mut verdict = Verdict::from(!mine.is_empty());

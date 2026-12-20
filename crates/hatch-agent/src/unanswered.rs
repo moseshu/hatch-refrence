@@ -43,7 +43,8 @@ pub(crate) fn approval_evidence(
                   THEN json_extract(CASE WHEN json_valid(payload) THEN payload END, '$.session') \
                   ELSE NULL END \
              FROM approvals
-         WHERE origin = ?1 AND kind != 'ask_user' AND (
+         WHERE (origin IN (?1, ?5) OR substr(origin, 1, length(?5) + 5) = ?5 || '#run:') \
+             AND kind != 'ask_user' AND (
              ?1 = 'chat:' || ?2 OR turn_id = ?3 OR turn_id IN (
                  SELECT json_extract(CASE WHEN json_valid(meta) THEN meta END, '$.turn.id')
                  FROM session_messages WHERE session_id = ?2 AND role = 'user' AND
@@ -55,7 +56,14 @@ pub(crate) fn approval_evidence(
         .db()?;
     let rows = stmt
         .query_map(
-            params![origin, session, turn_id, MAX_ACTIONS as i64],
+            // Earlier runs of a recurring origin share its conversation.
+            params![
+                origin,
+                session,
+                turn_id,
+                MAX_ACTIONS as i64,
+                hatch_core::ids::origin_base(origin)
+            ],
             |row| {
                 Ok((
                     row.get::<_, String>(0)?,

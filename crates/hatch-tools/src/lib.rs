@@ -11,6 +11,8 @@
 //! * [`dispatch`]  — gate → approval queue → executor, used by both the chat
 //!   agent and the triage workflow, so there is exactly one way to cause an
 //!   external effect.
+//! * [`dispatch_facts`] — what a dispatched call actually did, as structured
+//!   facts beside the text the model reads.
 
 pub mod ask_exec;
 pub mod browser_exec;
@@ -19,11 +21,14 @@ pub mod checkpoint;
 pub mod connector;
 pub mod diff;
 pub mod dispatch;
+pub mod dispatch_facts;
+pub mod execution;
 pub mod executors;
 mod evidence_readers;
 pub mod glob;
 pub mod google_event;
 pub mod intent;
+pub mod operation;
 pub mod schedule_exec;
 pub mod tool;
 pub mod web;
@@ -35,7 +40,12 @@ pub use ask_exec::AskUserExecutor;
 pub use browser_exec::{BrowserClickExecutor, BrowserOpenExecutor};
 pub use checkpoint::{Checkpoint, CheckpointStore};
 pub use connector::{connector_tool, connector_tools, ConnectorCallExecutor, ConnectorTool};
-pub use dispatch::{dispatch_call, route_action, route_action_with, DispatchResult, RouteOutcome};
+pub use dispatch::{
+    dispatch_call, dispatch_call_observed, dispatch_call_with_facts, dispatch_operation, route_action,
+    route_action_with, BeforeRun, DispatchResult, RouteOutcome, RunPath,
+};
+pub use dispatch_facts::{DispatchFacts, DispatchOutcome, EffectStatus, FailureStage};
+pub use execution::{Admission, RunBasis, StepScope};
 pub use executors::{
     execute_approved, execute_approved_with, ActionExecutor, CreateEventExecutor, CurrentVersion,
     EmailPayload, EventPayload, ExecContext, ExecOutcome, ExecutorRegistry, SendEmailExecutor,

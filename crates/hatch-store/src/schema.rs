@@ -33,6 +33,8 @@ pub const TABLES: &[&str] = &[
     "jobs",
     "job_runs",
     "job_dedup",
+    "job_firings",
+    "job_conversations",
     "briefs",
     "worker_outputs",
     "ideas",
@@ -42,6 +44,8 @@ pub const TABLES: &[&str] = &[
     "plan_steps",
     "verification_runs",
     "verification_reports",
+    "step_claims",
+    "reconciliations",
     "tasks",
     "task_steps",
     "task_events",
@@ -73,6 +77,40 @@ CREATE TABLE IF NOT EXISTS verification_runs (
     attempts INTEGER NOT NULL DEFAULT 0,
     updated_at TEXT NOT NULL,
     PRIMARY KEY(owner, version, step_id)
+);
+-- Which execution took each state-changing step of an approved plan
+-- version, and how far it got. One claim per step: a step is carried
+-- out once per version (see hatch_policy::step_claims).
+CREATE TABLE IF NOT EXISTS step_claims (
+    scope TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    step_id TEXT NOT NULL,
+    execution_id TEXT NOT NULL,
+    arguments_digest TEXT NOT NULL,
+    status TEXT NOT NULL,
+    approval_id TEXT NOT NULL DEFAULT '',
+    owner TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    -- The approved snapshot (plans.approved_hash) the claim was taken
+    -- under, and the caller's own id for the call that took it.
+    basis TEXT NOT NULL DEFAULT '',
+    call_ref TEXT NOT NULL DEFAULT '',
+    -- The operation a blocked step waits on (a direct intent key).
+    blocked_by TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY(scope, version, step_id)
+);
+CREATE INDEX IF NOT EXISTS step_claims_execution ON step_claims(execution_id);
+CREATE INDEX IF NOT EXISTS step_claims_approval ON step_claims(approval_id);
+-- A user's account of an action whose outcome was unknown, one per
+-- subject (an approval id or an execution id). Recorded in the same
+-- transaction as everything it settles, so the decision stands once and
+-- a repeated or conflicting one is recognised (see
+-- hatch_policy::reconciliation).
+CREATE TABLE IF NOT EXISTS reconciliations (
+    subject TEXT PRIMARY KEY,
+    applied INTEGER NOT NULL,
+    note TEXT NOT NULL DEFAULT '',
+    decided_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS verification_reports (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -467,6 +505,24 @@ CREATE TABLE IF NOT EXISTS job_runs (
     error        TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS job_runs_by_job ON job_runs(job_id, started_at);
+
+-- The scheduled firing of each job that has not completed (its run
+-- failed, was cancelled, or its process stopped during it): every run
+-- answering it carries the operation of the run that began it.
+CREATE TABLE IF NOT EXISTS job_firings (
+    job_id        TEXT PRIMARY KEY,
+    operation     TEXT NOT NULL,
+    scheduled_for TEXT,
+    state         TEXT NOT NULL,
+    attempts      INTEGER NOT NULL DEFAULT 1,
+    updated_at    TEXT NOT NULL
+);
+
+-- The conversation a job's runs share, bound by its handler.
+CREATE TABLE IF NOT EXISTS job_conversations (
+    job_id       TEXT PRIMARY KEY,
+    conversation TEXT NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS job_dedup (
     job_id      TEXT NOT NULL,

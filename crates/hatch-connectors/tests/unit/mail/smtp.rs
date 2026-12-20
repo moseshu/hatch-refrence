@@ -36,7 +36,40 @@ fn submission_dialogue() {
 fn auth_failure_is_reported_without_password() {
     let server = "220 hi\r\n250 hello\r\n334 a\r\n334 b\r\n535 bad\r\n";
     let mut c = SmtpClient::new(Scripted { input: Cursor::new(server.as_bytes().to_vec()), written: vec![] }).unwrap();
-    let e = c.submit("u", "secret-pass", "u", &["x@y".into()], "x").unwrap_err().to_string();
-    assert!(e.contains("authentication failed"));
-    assert!(!e.contains("secret-pass"));
+    let e = c.submit("u", "secret-pass", "u", &["x@y".into()], "x").unwrap_err();
+    assert!(matches!(e, Error::NotAttempted { .. }), "expected NotAttempted, got {e:?}");
+    assert!(e.to_string().contains("authentication failed"));
+    assert!(!e.to_string().contains("secret-pass"));
+}
+
+#[test]
+fn rcpt_refusal_is_not_attempted() {
+    let server = "220 hi\r\n250 hello\r\n334 a\r\n334 b\r\n235 ok\r\n250 ok\r\n550 refused\r\n";
+    let mut c = SmtpClient::new(Scripted { input: Cursor::new(server.as_bytes().to_vec()), written: vec![] }).unwrap();
+    let e = c.submit("u", "p", "u@a.test", &["x@y.test".into()], "Subject: hi\r\n\r\nbody\r\n").unwrap_err();
+    assert!(matches!(e, Error::NotAttempted { ref reason, .. } if reason.contains("550")), "got {e:?}");
+}
+
+#[test]
+fn missing_reply_after_data_is_unknown_outcome() {
+    let server = "220 hi\r\n250 hello\r\n334 a\r\n334 b\r\n235 ok\r\n250 ok\r\n250 ok\r\n354 go\r\n";
+    let mut c = SmtpClient::new(Scripted { input: Cursor::new(server.as_bytes().to_vec()), written: vec![] }).unwrap();
+    let e = c.submit("u", "p", "u@a.test", &["x@y.test".into()], "Subject: hi\r\n\r\nbody\r\n").unwrap_err();
+    assert!(matches!(e, Error::UnknownOutcome(_)), "got {e:?}");
+}
+
+#[test]
+fn post_data_weird_status_is_unknown_while_4xx_5xx_is_not_attempted() {
+    for code in ["299 unexpected", "000 weird"] {
+        let server = format!("220 hi\r\n250 hello\r\n334 a\r\n334 b\r\n235 ok\r\n250 ok\r\n250 ok\r\n354 go\r\n{code}\r\n");
+        let mut c = SmtpClient::new(Scripted { input: Cursor::new(server.into_bytes()), written: vec![] }).unwrap();
+        let e = c.submit("u", "p", "u@a.test", &["x@y.test".into()], "Subject: hi\r\n\r\nbody\r\n").unwrap_err();
+        assert!(matches!(e, Error::UnknownOutcome(_)), "{code}: got {e:?}");
+    }
+    for code in ["451 temporary", "550 rejected"] {
+        let server = format!("220 hi\r\n250 hello\r\n334 a\r\n334 b\r\n235 ok\r\n250 ok\r\n250 ok\r\n354 go\r\n{code}\r\n");
+        let mut c = SmtpClient::new(Scripted { input: Cursor::new(server.into_bytes()), written: vec![] }).unwrap();
+        let e = c.submit("u", "p", "u@a.test", &["x@y.test".into()], "Subject: hi\r\n\r\nbody\r\n").unwrap_err();
+        assert!(matches!(e, Error::NotAttempted { .. }), "{code}: got {e:?}");
+    }
 }

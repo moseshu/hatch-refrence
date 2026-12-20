@@ -100,6 +100,10 @@ pub struct Approval {
 /// newer approval's id (see [`ApprovalQueue::supersede`]).
 pub const SUPERSEDED_BY: &str = "已由新提议取代：";
 
+/// Note prefix of an approval a user reconciled as not applied: its
+/// attempt changed nothing, so the same action may be proposed again.
+pub const RECONCILED_NOT_APPLIED: &str = "用户对账：未生效";
+
 impl Approval {
     /// The approval that replaced this one, when a newer proposal
     /// superseded it. Its action is free to be proposed again.
@@ -108,6 +112,15 @@ impl Approval {
             return None;
         }
         self.note.strip_prefix(SUPERSEDED_BY)
+    }
+
+    /// The approval no longer holds its action: a newer proposal
+    /// superseded it, or a user reconciled its attempt as not applied.
+    /// Proposing the same action again takes a new key.
+    pub fn released(&self) -> bool {
+        self.superseded_by().is_some()
+            || (self.status == ApprovalStatus::Failed
+                && self.note.starts_with(RECONCILED_NOT_APPLIED))
     }
 
     /// The stored payload still matches the hash recorded at submission.
@@ -201,7 +214,7 @@ impl<'a> ApprovalQueue<'a> {
         if preview != a.preview {
             return Err(Error::SecretRejected("approval content contains secret material; refusing to queue it".into()));
         }
-        let id = ids::stable_id("apr", &[&a.idempotency_key]);
+        let id = Self::id_for_key(&a.idempotency_key);
         self.db
             .conn()
             .execute(
@@ -227,6 +240,19 @@ impl<'a> ApprovalQueue<'a> {
         Ok(SubmitOutcome::Created(id))
     }
 
+    /// The id an approval with this idempotency key has, or will have
+    /// once submitted. Lets a caller bind what authorizes the approval
+    /// (see `StepClaims::bind_approval`) in the transaction that inserts
+    /// it, so neither exists without the other.
+    pub fn id_for_key(key: &str) -> String {
+        ids::stable_id("apr", &[key])
+    }
+
+    /// What this approval's action did (see [`ActionEffect`]).
+    pub fn effect(&self, id: &str) -> Result<ActionEffect> {
+        action_effect(self.db, &self.get(id)?)
+    }
+
     pub fn get(&self, id: &str) -> Result<Approval> {
         self.db
             .conn()
@@ -242,6 +268,35 @@ impl<'a> ApprovalQueue<'a> {
             .query_row(&format!("SELECT {COLS} FROM approvals WHERE idempotency_key = ?1"), params![key], row_to_approval)
             .optional()
             .db()
+    }
+
+    /// An approval of action `kind` keyed `base_key` or one of its scoped
+    /// keys (`{base_key}#…`), of any origin, whose effect nobody knows yet:
+    /// approved and not finished, or attempted with an unknown outcome
+    /// ([`ActionEffect::Uncertain`]). Pending, refused and finished ones
+    /// are settled. The oldest such approval, if any.
+    pub fn unsettled_attempt(&self, kind: &str, base_key: &str) -> Result<Option<Approval>> {
+        let conn = self.db.conn();
+        let mut st = conn
+            .prepare(&format!(
+                "SELECT {COLS} FROM approvals WHERE kind = ?1 AND (idempotency_key = ?2 \
+                 OR substr(idempotency_key, 1, length(?2) + 1) = ?2 || '#') \
+                 ORDER BY created_at, id"
+            ))
+            .db()?;
+        let rows = st
+            .query_map(params![kind, base_key], row_to_approval)
+            .db()?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .db()?;
+        for a in rows {
+            if a.status == ApprovalStatus::Approved
+                || action_effect(self.db, &a)? == ActionEffect::Uncertain
+            {
+                return Ok(Some(a));
+            }
+        }
+        Ok(None)
     }
 
     /// Approvals with the given status (or all), newest first.
@@ -325,21 +380,144 @@ impl<'a> ApprovalQueue<'a> {
         self.db.audit("approvals", s.as_str(), id)
     }
 
+    /// Move `id` to `to` only while its status is one of `from`. The check
+    /// and the write are one statement, so two writers (a user deciding,
+    /// the agent superseding, a sweep expiring) can never both win: the
+    /// loser sees `false` and the winner's status stands.
+    fn transition(
+        &self,
+        id: &str,
+        from: &[ApprovalStatus],
+        to: ApprovalStatus,
+        note: &str,
+        now: &Timestamp,
+    ) -> Result<bool> {
+        // The statuses are fixed identifiers, never user input.
+        let allowed: Vec<String> = from.iter().map(|s| format!("'{}'", s.as_str())).collect();
+        let changed = self
+            .db
+            .conn()
+            .execute(
+                &format!(
+                    "UPDATE approvals SET status = ?2, note = ?3, decided_at = COALESCE(decided_at, ?4) \
+                     WHERE id = ?1 AND status IN ({})",
+                    allowed.join(", ")
+                ),
+                params![id, to.as_str(), hatch_core::secrets::redact(note), to_rfc3339(now)],
+            )
+            .db()?;
+        if changed > 0 {
+            self.db.audit("approvals", to.as_str(), id)?;
+        }
+        Ok(changed > 0)
+    }
+
+    /// The error for a transition another writer got to first.
+    fn already(&self, id: &str, action: &str) -> Error {
+        match self.get(id) {
+            Ok(a) => Error::Invalid(format!("approval {id} is already {}{action}", a.status.as_str())),
+            Err(e) => e,
+        }
+    }
+
     /// Record the user's decision. Expired approvals become `Expired` regardless of the decision.
+    /// Only a pending approval can be decided, checked in the same
+    /// statement that records the decision.
     pub fn decide(&self, id: &str, approve: bool, note: &str, now: &Timestamp) -> Result<ApprovalStatus> {
         let a = self.get(id)?;
         if a.status != ApprovalStatus::Pending {
             return Err(Error::Invalid(format!("approval {id} is already {}", a.status.as_str())));
         }
-        let status = if a.expires_at <= *now {
-            ApprovalStatus::Expired
-        } else if approve {
-            ApprovalStatus::Approved
+        // An approval proposed under a plan step carries that plan
+        // version's authority: approving it after the plan changed or
+        // lost its approval voids it instead.
+        let stale = if approve && a.expires_at > *now {
+            crate::step_claims::StepClaims::new(self.db).stale_basis(id)?
         } else {
-            ApprovalStatus::Rejected
+            None
         };
-        self.set_status(id, status, note, now)?;
+        let (status, note) = if a.expires_at <= *now {
+            (ApprovalStatus::Expired, note.to_string())
+        } else if let Some(why) = stale {
+            (ApprovalStatus::Invalidated, format!("授权依据已失效：{why}"))
+        } else if approve {
+            (ApprovalStatus::Approved, note.to_string())
+        } else {
+            (ApprovalStatus::Rejected, note.to_string())
+        };
+        if !self.transition(id, &[ApprovalStatus::Pending], status, &note, now)? {
+            return Err(self.already(id, ""));
+        }
+        // A decision that ends the approval without running it frees the
+        // plan step it held.
+        if status != ApprovalStatus::Approved {
+            crate::step_claims::StepClaims::new(self.db).settle_from_approval(id, now)?;
+        }
         Ok(status)
+    }
+
+    /// A user reconciled an attempt whose outcome was uncertain (see
+    /// [`ActionEffect::Uncertain`]) against the supplier. `applied`
+    /// records it as executed and done, keeping its identity (it is not
+    /// run again); otherwise it is recorded as failed and not run, so the
+    /// same action may be proposed again ([`Approval::released`]). The
+    /// plan step it held settles with it.
+    ///
+    /// One transaction: the decision record, the ledger entry, the
+    /// approval, the plan step and the audit entry change together or not
+    /// at all, so an interruption leaves the attempt as uncertain as it
+    /// was and the same reconciliation can simply be made again. The same
+    /// decision made twice is `AlreadySettled`; the opposite one is
+    /// refused (see [`crate::reconciliation`]). A caller that settles
+    /// more records of its own (an intent record, a verification row)
+    /// opens the enclosing transaction itself.
+    pub fn reconcile(
+        &self,
+        id: &str,
+        applied: bool,
+        note: &str,
+        now: &Timestamp,
+    ) -> Result<crate::reconciliation::Reconciled> {
+        self.db.transaction(|c| {
+            let a = self.get(id)?;
+            match crate::reconciliation::decision(c, id)? {
+                Some(prior) if prior == applied => {
+                    // Finish what an earlier, partial settlement may have
+                    // left: a step still held under the approval.
+                    crate::step_claims::StepClaims::new(self.db)
+                        .reconciled_approval(id, applied, now)?;
+                    return Ok(crate::reconciliation::Reconciled::AlreadySettled);
+                }
+                // The opposite decision: `record` refuses it below.
+                Some(_) => {}
+                None if action_effect(self.db, &a)? != ActionEffect::Uncertain => {
+                    return Err(Error::Invalid(format!(
+                        "approval {id} ({}) has no uncertain outcome to reconcile",
+                        a.status.as_str()
+                    )));
+                }
+                None => {}
+            }
+            crate::reconciliation::record(c, id, applied, note, now)?;
+            let ledger = crate::ledger::ActionLedger::new(self.db);
+            let (to, note) = if applied {
+                ledger.complete(&a.idempotency_key, note, now)?;
+                (ApprovalStatus::Executed, format!("用户对账：已生效 {note}"))
+            } else {
+                ledger.fail(&a.idempotency_key, note, now)?;
+                (ApprovalStatus::Failed, format!("{RECONCILED_NOT_APPLIED} {note}"))
+            };
+            if !self.transition(id, &[a.status], to, note.trim(), now)? {
+                return Err(self.already(id, ", cannot reconcile"));
+            }
+            crate::step_claims::StepClaims::new(self.db).reconciled_approval(id, applied, now)?;
+            self.db.audit(
+                &a.origin,
+                "approval_reconciled",
+                &format!("{id} {}", if applied { "applied" } else { "not_applied" }),
+            )?;
+            Ok(crate::reconciliation::Reconciled::Settled)
+        })
     }
 
     pub fn mark_executed(&self, id: &str, result: &str, now: &Timestamp) -> Result<()> {
@@ -364,17 +542,11 @@ impl<'a> ApprovalQueue<'a> {
     /// and a decided one keeps its decision. An invalidated approval
     /// can never be decided or executed afterwards.
     pub fn invalidate(&self, id: &str, note: &str, now: &Timestamp) -> Result<()> {
-        let a = self.get(id)?;
-        if !matches!(
-            a.status,
-            ApprovalStatus::Pending | ApprovalStatus::Approved
-        ) {
-            return Err(Error::Invalid(format!(
-                "approval {id} is already {}, cannot invalidate",
-                a.status.as_str()
-            )));
+        let from = [ApprovalStatus::Pending, ApprovalStatus::Approved];
+        if !self.transition(id, &from, ApprovalStatus::Invalidated, note, now)? {
+            return Err(self.already(id, ", cannot invalidate"));
         }
-        self.set_status(id, ApprovalStatus::Invalidated, note, now)
+        Ok(())
     }
 
     /// Replace a pending approval with the newer proposal `by`: it is
@@ -384,29 +556,11 @@ impl<'a> ApprovalQueue<'a> {
     /// and the update are one statement, so a decision the user makes
     /// meanwhile is never overwritten.
     pub fn supersede(&self, id: &str, by: &str, now: &Timestamp) -> Result<()> {
-        let changed = self
-            .db
-            .conn()
-            .execute(
-                "UPDATE approvals SET status = ?2, note = ?3, decided_at = COALESCE(decided_at, ?4) \
-                 WHERE id = ?1 AND status = ?5",
-                params![
-                    id,
-                    ApprovalStatus::Invalidated.as_str(),
-                    hatch_core::secrets::redact(&format!("{SUPERSEDED_BY}{by}")),
-                    to_rfc3339(now),
-                    ApprovalStatus::Pending.as_str()
-                ],
-            )
-            .db()?;
-        if changed == 0 {
-            let status = self.get(id)?.status;
-            return Err(Error::Invalid(format!(
-                "approval {id} is already {}, cannot supersede",
-                status.as_str()
-            )));
+        let note = format!("{SUPERSEDED_BY}{by}");
+        if !self.transition(id, &[ApprovalStatus::Pending], ApprovalStatus::Invalidated, &note, now)? {
+            return Err(self.already(id, ", cannot supersede"));
         }
-        self.db.audit("approvals", ApprovalStatus::Invalidated.as_str(), id)
+        Ok(())
     }
 
     /// Void an approval whose basis is gone (e.g. its tool was withdrawn)
@@ -423,7 +577,7 @@ impl<'a> ApprovalQueue<'a> {
         }
         let ledger = crate::ledger::ActionLedger::new(self.db);
         match ledger.status(&a.idempotency_key)?.as_deref() {
-            Some("done") => {
+            Some("done" | crate::ledger::REPORTED_ERROR) => {
                 let receipt = ledger.result(&a.idempotency_key)?.unwrap_or_default();
                 self.mark_executed(id, &format!("already done earlier: {receipt}"), now)?;
                 Ok(ApprovalStatus::Executed)
@@ -436,14 +590,17 @@ impl<'a> ApprovalQueue<'a> {
                 )?;
                 Ok(ApprovalStatus::NeedsReview)
             }
-            _ => {
-                self.invalidate(id, note, now)?;
-                Ok(ApprovalStatus::Invalidated)
-            }
+            // Decided meanwhile by someone else: that status stands.
+            _ => match self.invalidate(id, note, now) {
+                Ok(()) => Ok(ApprovalStatus::Invalidated),
+                Err(Error::Invalid(_)) => Ok(self.get(id)?.status),
+                Err(e) => Err(e),
+            },
         }
     }
 
     /// Expire every pending approval past its deadline. Returns how many.
+    /// One decided after the list was read keeps its decision.
     pub fn expire_due(&self, now: &Timestamp) -> Result<usize> {
         let due: Vec<String> = self
             .list(Some(ApprovalStatus::Pending))?
@@ -451,13 +608,82 @@ impl<'a> ApprovalQueue<'a> {
             .filter(|a| a.expires_at <= *now)
             .map(|a| a.id)
             .collect();
+        let mut expired = 0;
         for id in &due {
-            self.set_status(id, ApprovalStatus::Expired, "deadline passed", now)?;
+            if self.transition(id, &[ApprovalStatus::Pending], ApprovalStatus::Expired, "deadline passed", now)? {
+                expired += 1;
+            }
         }
-        Ok(due.len())
+        Ok(expired)
     }
 }
 
 #[cfg(test)]
 #[path = "../tests/unit/approvals.rs"]
 mod tests;
+
+/// What an approval's action did to the world. The one reading of an
+/// approval and its ledger entry that every consumer shares: plan
+/// coverage, step claims, plan runs and the turn loop's facts. An action
+/// that was attempted is never read as "not run" because it reported an
+/// error: only a refusal before the executor attempted it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActionEffect {
+    /// Not decided yet, or approved and not yet run.
+    Waiting,
+    /// Ended without running anything: rejected, expired, voided, or
+    /// refused before the executor attempted it.
+    NotRun,
+    /// Ran, and its executor reported success.
+    Applied,
+    /// Attempted, and nobody can tell what (or how much) took effect:
+    /// an unknown outcome, an error reply, an executor error, or an
+    /// attempt that never closed.
+    Uncertain,
+}
+
+/// [`ActionEffect`] of `a`, read from its status and its ledger entry.
+pub fn action_effect(db: &Db, a: &Approval) -> Result<ActionEffect> {
+    let ledger = crate::ledger::ActionLedger::new(db).status(&a.idempotency_key)?;
+    Ok(effect_of(a.status, ledger.as_deref()))
+}
+
+/// [`ActionEffect`] of approval `id` on an open connection (inside a
+/// transaction); `None` when there is no such approval.
+pub(crate) fn effect_on(c: &hatch_store::Connection, id: &str) -> Result<Option<ActionEffect>> {
+    let row: Option<(String, Option<String>)> = c
+        .query_row(
+            "SELECT a.status, l.status FROM approvals a \
+             LEFT JOIN action_ledger l ON l.idempotency_key = a.idempotency_key WHERE a.id = ?1",
+            params![id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .db()?;
+    row.map(|(status, ledger)| Ok(effect_of(ApprovalStatus::parse(&status)?, ledger.as_deref())))
+        .transpose()
+}
+
+/// The rule itself: an approval's status and its ledger status.
+pub fn effect_of(status: ApprovalStatus, ledger: Option<&str>) -> ActionEffect {
+    match status {
+        ApprovalStatus::Pending | ApprovalStatus::Approved => ActionEffect::Waiting,
+        ApprovalStatus::Rejected | ApprovalStatus::Expired | ApprovalStatus::Invalidated => {
+            ActionEffect::NotRun
+        }
+        ApprovalStatus::NeedsReview => ActionEffect::Uncertain,
+        // Ran: what it reported decides. A legacy row with no ledger
+        // entry ran before the ledger existed and counts as applied.
+        ApprovalStatus::Executed => match ledger {
+            Some("done") | None => ActionEffect::Applied,
+            Some(_) => ActionEffect::Uncertain,
+        },
+        // Failed before the ledger recorded an attempt, or the executor
+        // closed the attempt as not attempted (`failed`): nothing ran.
+        // An attempt that reported an error, or never closed, may have.
+        ApprovalStatus::Failed => match ledger {
+            None | Some("failed") => ActionEffect::NotRun,
+            Some(_) => ActionEffect::Uncertain,
+        },
+    }
+}

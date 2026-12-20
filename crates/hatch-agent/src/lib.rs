@@ -19,6 +19,8 @@
 //! * [`report`]     — stop reasons (answered / step limit / budget / error / cancelled) and receipts.
 //! * [`progress`]   — short live progress lines for the CLI and the run store.
 //! * [`subagent`]   — delegation: types, runs, parallel execution, handoffs.
+//! * [`resolved_call`] — a model call resolved to the call it runs (direct
+//!   or through `use_tool`), read by every consumer of call identity.
 
 pub mod agent;
 pub mod assemble;
@@ -40,6 +42,7 @@ pub mod prompt;
 pub mod reanchor;
 pub mod recall;
 pub mod report;
+pub mod resolved_call;
 pub mod session;
 pub mod streak;
 pub mod subagent;

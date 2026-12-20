@@ -256,6 +256,7 @@ pub fn run_workspace_eval(
             let r = agent.run_turn(&sid, &input, &hatch_core::time::now())?;
             outcome.steps += r.steps;
             outcome.tool_calls.extend(r.tool_calls.clone());
+            outcome.calls.extend(r.calls.clone());
             outcome.answer = r.answer.clone().unwrap_or_default();
             outcome.stop = format!("{:?}", r.stop);
             match harness.decide(&origin, &mut outcome)? {

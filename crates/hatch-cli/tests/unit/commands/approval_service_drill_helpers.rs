@@ -118,7 +118,7 @@ pub(crate) struct RejectingSender {
 impl MailSender for RejectingSender {
     fn send(&self, _mail: &OutgoingMail) -> Result<String> {
         self.sent.fetch_add(1, Ordering::SeqCst);
-        Err(Error::Invalid("supplier refused: 550 rejected".into()))
+        Err(Error::not_attempted("supplier refused: 550 rejected"))
     }
 }
 

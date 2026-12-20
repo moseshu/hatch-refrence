@@ -1,7 +1,9 @@
-//! Persistence for job definitions (`jobs`), execution records (`job_runs`)
-//! and per-job dedup keys (`job_dedup`) — three tables, never mixed.
+//! Persistence for job definitions (`jobs`), execution records (`job_runs`),
+//! per-job dedup keys (`job_dedup`), the scheduled firing each job has not
+//! completed (`job_firings`) and the conversation a job's runs share
+//! (`job_conversations`), never mixed.
 
-use crate::job::{CatchUp, Delivery, Job, JobRun, NewJob, RunStatus};
+use crate::job::{CatchUp, Delivery, Firing, Job, JobRun, NewJob, RunStatus};
 use crate::schedule::Schedule;
 use chrono_tz::Tz;
 use hatch_core::time::{parse_rfc3339, to_rfc3339, Timestamp};
@@ -66,6 +68,16 @@ fn run_from_row(r: &Row) -> rusqlite::Result<JobRun> {
 
 pub struct JobStore<'a> {
     db: &'a Db,
+}
+
+/// A job's scheduling state once a run of it ended (see
+/// [`JobStore::settle_run`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JobState {
+    pub next_run_at: Option<Timestamp>,
+    pub retry_at: Option<Timestamp>,
+    pub failures: u32,
+    pub last_status: String,
 }
 
 impl<'a> JobStore<'a> {
@@ -162,18 +174,23 @@ impl<'a> JobStore<'a> {
     }
 
     /// Enable (re-anchoring intervals at `now` and clearing failures) or disable.
+    /// Enabling gives up the firing that was pending (the next one is
+    /// computed afresh), so its record is closed with it: the next run
+    /// answers a new firing, as its own operation.
     pub fn set_enabled(&self, id: &str, enabled: bool, reason: &str, now: &Timestamp, tz: &Tz) -> Result<Job> {
         let job = self.get(id)?;
         if enabled {
             let next = job.schedule.next_after(now, now, tz);
-            self.db
-                .conn()
-                .execute(
+            self.db.transaction(|c| {
+                c.execute(
                     "UPDATE jobs SET enabled = 1, disabled_reason = '', anchor_at = ?2, next_run_at = ?3, retry_at = NULL,
                      consecutive_failures = 0 WHERE id = ?1",
                     params![job.id, to_rfc3339(now), next.map(|t| to_rfc3339(&t))],
                 )
                 .db()?;
+                c.execute("DELETE FROM job_firings WHERE job_id = ?1", params![job.id]).db()?;
+                Ok(())
+            })?;
         } else {
             self.db
                 .conn()
@@ -216,6 +233,8 @@ impl<'a> JobStore<'a> {
         let c = self.db.conn();
         c.execute("DELETE FROM jobs WHERE id = ?1", params![job.id]).db()?;
         c.execute("DELETE FROM job_dedup WHERE job_id = ?1", params![job.id]).db()?;
+        c.execute("DELETE FROM job_firings WHERE job_id = ?1", params![job.id]).db()?;
+        c.execute("DELETE FROM job_conversations WHERE job_id = ?1", params![job.id]).db()?;
         drop(c);
         self.db.audit("scheduler", "job_removed", &job.name)?;
         Ok(())
@@ -272,6 +291,50 @@ impl<'a> JobStore<'a> {
         Ok(())
     }
 
+    /// Record how run `run_id` of job `job_id` ended, in one transaction:
+    /// the run's status, the job's scheduling state after it, and, for a
+    /// run answering the job's scheduled firing (`Some(state)`), the firing
+    /// completed (done or skipped) or kept open for its retry. All of it
+    /// is recorded or none of it: if this fails, the run stays `running`,
+    /// the firing stays open and the job stays due, so the firing is
+    /// retried as the same operation and never mistaken for a new one.
+    #[allow(clippy::too_many_arguments)]
+    pub fn settle_run(
+        &self,
+        run_id: &str,
+        job_id: &str,
+        status: RunStatus,
+        summary: &str,
+        error: &str,
+        state: Option<JobState>,
+        now: &Timestamp,
+    ) -> Result<()> {
+        self.db.transaction(|c| {
+            self.finish_run(run_id, status, summary, error, now)?;
+            let Some(state) = state else {
+                // A manual run owns no schedule. Even its display fields
+                // must not replace a more recent run's outcome.
+                let at = to_rfc3339(now);
+                c.execute(
+                    "UPDATE jobs SET last_run_at = ?2, last_status = ?3
+                     WHERE id = ?1 AND (last_run_at IS NULL OR last_run_at < ?2)",
+                    params![job_id, at, status.as_str()],
+                )
+                .db()?;
+                return Ok(());
+            };
+            self.end_firing(job_id, status, now)?;
+            self.set_state(
+                job_id,
+                state.next_run_at,
+                state.retry_at,
+                state.failures,
+                Some(*now),
+                &state.last_status,
+            )
+        })
+    }
+
     /// Record `count` firings that never ran.
     pub fn record_missed(&self, job_id: &str, count: u32, first: &Timestamp, last: &Timestamp, now: &Timestamp) -> Result<()> {
         let id = ids::random_id("jrun");
@@ -282,6 +345,112 @@ impl<'a> JobStore<'a> {
                 "INSERT INTO job_runs(id, job_id, trigger, scheduled_for, started_at, finished_at, status, missed, summary)
                  VALUES(?1,?2,'missed',?3,?4,?4,'missed',?5,?6)",
                 params![id, job_id, to_rfc3339(first), to_rfc3339(now), count as i64, summary],
+            )
+            .db()?;
+        Ok(())
+    }
+
+    /// The scheduled firing of a job that has not completed, if any (see
+    /// [`Firing`]).
+    pub fn open_firing(&self, job_id: &str) -> Result<Option<Firing>> {
+        self.db
+            .conn()
+            .query_row(
+                "SELECT operation, scheduled_for, state, attempts FROM job_firings WHERE job_id = ?1",
+                params![job_id],
+                |r| {
+                    Ok(Firing {
+                        operation: r.get(0)?,
+                        scheduled_for: opt_ts(r.get(1)?),
+                        state: r.get(2)?,
+                        attempts: r.get::<_, i64>(3)? as u32,
+                    })
+                },
+            )
+            .optional()
+            .db()
+    }
+
+    /// Run `run_id` answers the job's scheduled firing: the one not yet
+    /// completed, or a new one (`scheduled_for`) begun by this run.
+    /// Returns the operation the run carries out. Recorded before the
+    /// handler runs, so a process that stops during it leaves the firing
+    /// open for its retry.
+    pub fn begin_firing(
+        &self,
+        job_id: &str,
+        run_id: &str,
+        scheduled_for: Option<Timestamp>,
+        now: &Timestamp,
+    ) -> Result<String> {
+        self.db.transaction(|c| {
+            let open: Option<String> = c
+                .query_row(
+                    "SELECT operation FROM job_firings WHERE job_id = ?1",
+                    params![job_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .db()?;
+            if let Some(operation) = open {
+                c.execute(
+                    "UPDATE job_firings SET state = 'running', attempts = attempts + 1, updated_at = ?2 WHERE job_id = ?1",
+                    params![job_id, to_rfc3339(now)],
+                )
+                .db()?;
+                return Ok(operation);
+            }
+            c.execute(
+                "INSERT INTO job_firings(job_id, operation, scheduled_for, state, attempts, updated_at)
+                 VALUES(?1, ?2, ?3, 'running', 1, ?4)",
+                params![job_id, run_id, scheduled_for.map(|t| to_rfc3339(&t)), to_rfc3339(now)],
+            )
+            .db()?;
+            Ok(run_id.to_string())
+        })
+    }
+
+    /// A run of the job's scheduled firing ended with `status`: done or
+    /// skipped completes the firing; otherwise it stays open, for a retry
+    /// that carries on its operation.
+    pub fn end_firing(&self, job_id: &str, status: RunStatus, now: &Timestamp) -> Result<()> {
+        let c = self.db.conn();
+        match status {
+            RunStatus::Ok | RunStatus::Skipped => {
+                c.execute("DELETE FROM job_firings WHERE job_id = ?1", params![job_id]).db()?
+            }
+            _ => c
+                .execute(
+                    "UPDATE job_firings SET state = ?2, updated_at = ?3 WHERE job_id = ?1",
+                    params![job_id, status.as_str(), to_rfc3339(now)],
+                )
+                .db()?,
+        };
+        Ok(())
+    }
+
+    /// The conversation the job's runs share, once its handler bound one.
+    pub fn conversation(&self, job_id: &str) -> Result<Option<String>> {
+        self.db
+            .conn()
+            .query_row(
+                "SELECT conversation FROM job_conversations WHERE job_id = ?1",
+                params![job_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .db()
+    }
+
+    /// Bind the conversation the job's runs share (replacing one that is
+    /// gone).
+    pub fn bind_conversation(&self, job_id: &str, conversation: &str) -> Result<()> {
+        self.db
+            .conn()
+            .execute(
+                "INSERT INTO job_conversations(job_id, conversation) VALUES(?1, ?2)
+                 ON CONFLICT(job_id) DO UPDATE SET conversation = excluded.conversation",
+                params![job_id, conversation],
             )
             .db()?;
         Ok(())

@@ -228,7 +228,6 @@ pub(crate) fn run_react_turn(
             acceptance,
             intent_gate: intent_mode,
             origin: Some(origin.clone()),
-            date_check: true,
             ..Default::default()
         },
     };

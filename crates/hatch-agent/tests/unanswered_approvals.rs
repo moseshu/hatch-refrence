@@ -244,13 +244,14 @@ fn decided_approval_is_not_annotated_again() {
     ApprovalQueue::new(&h.db)
         .decide(&r1.approvals[0], true, "test", &now)
         .unwrap();
-    // Turn 2: the same action hits the already-handled path.
+    // Turn 2: the same action again, in another turn. Whether that is the
+    // same email or another one is not guessed: no approval is reused or
+    // queued, and the model is told which approval holds the action.
     let model = Arc::new(ScriptedModel::ok(
         "m",
         vec![ChatResponse::calls(vec![email_call("1")]), ChatResponse::text("好的。")],
     ));
     let r2 = run_on(&h, Router::single(model), AgentConfig::default(), &s, "再发一次");
-    // The second call hits the already-handled path and returns the same id.
-    assert_eq!(r2.approvals, r1.approvals);
+    assert!(r2.approvals.is_empty(), "{:?}", r2.approvals);
     assert_eq!(annotation_rows(&h, &s).len(), 1, "decided approval must not be annotated again");
 }

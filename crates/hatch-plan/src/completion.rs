@@ -236,7 +236,18 @@ pub(crate) fn finish_task(
         .map(|(_, _, r)| r.mode)
         .map(Ok)
         .unwrap_or_else(VerificationMode::configured)?;
-    if store.begin(&plan.id, plan.version as i64, key, &contract, mode, now)? {
+    store.begin(&plan.id, plan.version as i64, key, &contract, mode, now)?;
+    let mut record = store.get(&plan.id, plan.version as i64, key)?.unwrap();
+    if record.contract != contract {
+        return Err(hatch_core::Error::Invalid(
+            "任务验收契约变化，需新计划版本".into(),
+        ));
+    }
+    // The task-level check carries out nothing: it only reads back what
+    // the steps left. A record still `dispatching` (just begun, or left by
+    // a run interrupted before it moved on) is safe to move on to
+    // observation; there is no effect whose outcome could be unknown.
+    if record.phase == "dispatching" {
         store.executed(&verification::Executed {
             owner: &plan.id,
             version: plan.version as i64,
@@ -246,12 +257,7 @@ pub(crate) fn finish_task(
             approval: "",
             now,
         })?;
-    }
-    let record = store.get(&plan.id, plan.version as i64, key)?.unwrap();
-    if record.contract != contract {
-        return Err(hatch_core::Error::Invalid(
-            "任务验收契约变化，需新计划版本".into(),
-        ));
+        record = store.get(&plan.id, plan.version as i64, key)?.unwrap();
     }
     let mut latest = store.latest(&plan.id, plan.version as i64, key)?;
     if !latest.as_ref().is_some_and(|r| r.accepted()) {

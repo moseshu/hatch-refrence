@@ -49,7 +49,7 @@ impl Tool for DirectEvent {
     ) -> hatch_core::Result<ToolOutput> {
         if let Some(attempts) = &self.fail_once {
             if attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
-                return Err(hatch_core::Error::Invalid("transient failure".into()));
+                return Err(hatch_core::Error::not_attempted("transient failure"));
             }
         }
         Ok(ToolOutput::system("created"))

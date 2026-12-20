@@ -4,7 +4,7 @@
 //! stale version is rejected, a successful edit bumps the version
 //! and invalidates old approvals.
 
-use super::task_version::{bump_version, check_expected_version, finalize_command};
+use super::task_version::{bump_task_version, check_expected_version, finalize_command};
 use super::task_view::approval_status;
 use hatch_core::time::Timestamp;
 use hatch_core::{Error, Result};
@@ -21,10 +21,11 @@ use hatch_tasks::{ExecStatus, StepEdit, TaskStore, UnitStore};
 /// can touch any step.
 ///
 /// Order: version check → pre-check the step (pending, plan
-/// editable) → bump → edit the plan step (when the task runs one)
-/// → edit the mirror step → invalidate + record. The pre-checks make
-/// a bumped version with no edit possible only on a storage error
-/// mid-edit.
+/// editable) → edit the plan step (when the task runs one; the plan
+/// store commits the plan's new version in the same transaction, with
+/// the version the user saw as the condition) → bump the task version
+/// → edit the mirror step → invalidate + record. The plan version
+/// moves exactly once, in the plan store, whichever entry point edits.
 #[allow(clippy::too_many_arguments)]
 pub fn edit_step(
     db: &Db,
@@ -106,29 +107,27 @@ pub fn edit_step(
             )));
         }
     }
-    let new_version = bump_version(
-        db,
-        task_id,
-        expected_version,
-        &summary,
-        user_id,
-        "步骤已编辑",
-        now,
-    )?;
-    if has_plan {
-        PlanStore::new(db).edit_step(
-            &task.plan_id,
-            step_id,
-            PlanStepEdit {
-                title: edit.title.clone(),
-                tool: edit.tool.clone(),
-                arguments: edit.arguments.clone(),
-                expected: edit.expected.clone(),
-                ..Default::default()
-            },
-            now,
-        )?;
-    }
+    // The plan's new version and the task's move together: a plan edit
+    // that is refused (its step's effect is unsettled) or a task bump
+    // that loses a race leaves both where they were.
+    let new_version = db.transaction(|_| {
+        if has_plan {
+            PlanStore::new(db).edit_step_at(
+                &task.plan_id,
+                step_id,
+                PlanStepEdit {
+                    title: edit.title.clone(),
+                    tool: edit.tool.clone(),
+                    arguments: edit.arguments.clone(),
+                    expected: edit.expected.clone(),
+                    ..Default::default()
+                },
+                Some(expected_version),
+                now,
+            )?;
+        }
+        bump_task_version(db, task_id, expected_version, &summary, user_id, now)
+    })?;
     units.update_step(task_id, step_id, edit, now)?;
     let invalidated = finalize_command(
         db,

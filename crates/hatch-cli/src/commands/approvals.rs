@@ -2,7 +2,7 @@
 
 use crate::app::App;
 use anyhow::Result;
-use clap::Subcommand;
+use clap::{Subcommand, ValueEnum};
 use hatch_core::time::fmt_local;
 use hatch_policy::{ApprovalQueue, ApprovalStatus};
 use std::path::Path;
@@ -36,6 +36,28 @@ pub enum ApprovalsCmd {
         #[arg(long, default_value_t = 20)]
         limit: usize,
     },
+    /// 列出执行中或结果未知、等待你对账的动作（审批、直接动作、计划步骤；相同动作在对账前不会再次执行）
+    Unsettled,
+    /// 对账一个结果未知的动作：核实后说明它是否已生效（按 unsettled 列出的审批 ID 或执行 ID）
+    Settle {
+        key: String,
+        /// applied：已生效（保留原动作身份，之后读回核验）；not-applied：未生效（相同动作可再次执行）
+        outcome: Option<Settled>,
+        /// 该动作仍显示为执行中，但执行它的进程已不在：先将其标为结果未知
+        #[arg(long)]
+        interrupted: bool,
+        /// 所属会话（多个会话有同名动作时必填，见 unsettled 的输出）
+        #[arg(long)]
+        owner: Option<String>,
+        #[arg(long, default_value = "")]
+        note: String,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum Settled {
+    Applied,
+    NotApplied,
 }
 
 pub fn run(home: Option<&Path>, cmd: ApprovalsCmd) -> Result<()> {
@@ -105,6 +127,58 @@ pub fn run(home: Option<&Path>, cmd: ApprovalsCmd) -> Result<()> {
         ApprovalsCmd::Reject { id, note } => {
             let s = q.decide(&id, false, &note, &now)?;
             println!("{id} → {}", s.as_str());
+        }
+        ApprovalsCmd::Unsettled => {
+            let open = hatch_plan::reconcile::unsettled(&app.db)?;
+            if open.is_empty() {
+                println!("没有结果未知的动作。");
+            }
+            for u in open {
+                println!("{}  [{}]  {}  {}  {}", u.subject, u.owner, u.state, u.detail, u.since);
+            }
+        }
+        ApprovalsCmd::Settle {
+            key,
+            outcome,
+            interrupted,
+            owner,
+            note,
+        } => {
+            // One entry for every kind of action (an approval, a direct
+            // action, a plan step carried out directly), named by its
+            // approval id or execution id; each settles every record it
+            // left in one transaction, and repeating it is harmless.
+            if interrupted {
+                let execution =
+                    hatch_plan::reconcile::interrupted(&app.db, &key, owner.as_deref(), &now)?;
+                println!("{execution} → 结果未知（执行进程已中断）");
+            }
+            let Some(outcome) = outcome else {
+                if interrupted {
+                    return Ok(());
+                }
+                anyhow::bail!("请说明 {key} 是否已生效：applied 或 not-applied");
+            };
+            let applied = outcome == Settled::Applied;
+            let (subject, done) = hatch_plan::reconcile::reconcile(
+                &app.db,
+                &key,
+                owner.as_deref(),
+                applied,
+                &note,
+                &now,
+            )?;
+            let words = if applied {
+                "已生效（保留原动作，不会重复执行）"
+            } else {
+                "未生效（相同动作可再次执行）"
+            };
+            match done {
+                hatch_policy::Reconciled::Settled => println!("{subject} → {words}"),
+                hatch_policy::Reconciled::AlreadySettled => {
+                    println!("{subject} 此前已对账为{words}，未作改动")
+                }
+            }
         }
         ApprovalsCmd::History { limit } => {
             for a in q.list(None)?.into_iter().take(limit) {

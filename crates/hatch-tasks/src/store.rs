@@ -422,6 +422,21 @@ impl<'a> TaskStore<'a> {
         st.query_row(params![id], row).optional().db()
     }
 
+    /// The task that runs plan `plan_id`, if any (the newest, should
+    /// several name it).
+    pub fn by_plan(&self, plan_id: &str) -> Result<Option<Task>> {
+        if plan_id.is_empty() {
+            return Ok(None);
+        }
+        let conn = self.db.conn();
+        let mut st = conn
+            .prepare(&format!(
+                "SELECT {COLS} FROM tasks WHERE plan_id = ?1 ORDER BY created_at DESC, rowid DESC LIMIT 1"
+            ))
+            .db()?;
+        st.query_row(params![plan_id], row).optional().db()
+    }
+
     pub fn get_by_key(&self, key: &str) -> Result<Option<Task>> {
         let conn = self.db.conn();
         let mut st = conn

@@ -656,9 +656,43 @@ fn write_dispatching_record_still_needs_human_on_recovery() {
     db.conn().execute("UPDATE verification_runs SET phase='dispatching' WHERE owner=?1", params![plan.id]).unwrap();
     db.conn().execute("UPDATE plan_steps SET status='pending' WHERE plan_id=?1", params![plan.id]).unwrap();
     db.conn().execute("UPDATE plans SET status='executing' WHERE id=?1", params![plan.id]).unwrap();
+    // With no step claim either (a run from before claims, or one that
+    // lost it), nothing says what the write did: a human checks it.
+    db.conn().execute("DELETE FROM step_claims", []).unwrap();
     let failed = run_plan(&d, &plan.id, &now()).unwrap();
     assert_eq!(failed.outcome, RunOutcome::StoppedOnFailure);
     assert_eq!(failed.steps[0].failure_kind, Some(hatch_plan::FailureKind::NeedsHuman));
     assert!(failed.steps[0].ambiguous);
     assert_eq!(writes.load(std::sync::atomic::Ordering::SeqCst), 1, "only the approved execution ran; recovery never re-dispatched the write");
+}
+
+/// The same crash, with the step's claim in place: the claim and the
+/// approval's ledger entry record that the write ran and succeeded, so
+/// recovery takes its receipt from there and checks it, without running
+/// the write again and without asking a human what is already recorded.
+#[test]
+fn write_dispatching_record_recovers_from_its_step_claim() {
+    let db = Db::open_in_memory().unwrap();
+    let ws = TempDir::new().unwrap();
+    let plan = approved_plan(
+        &db,
+        vec![step("write", "fs_write", json!({"path":"result.txt","content":"approved"}))],
+    );
+    let registry = file_registry(&ws);
+    let writes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let executors = ExecutorRegistry::new().with(Arc::new(CountingWrite {
+        writes: writes.clone(),
+        apply: true,
+    }));
+    let gate = Gatekeeper::new(PolicyConfig::default());
+    let rubber_stamp = |_: &PlanStep, _: &str| StepVerify::Pass(None);
+    let d = deps(&db, &registry, &executors, &gate, Some(ws.path().into()), Some(&rubber_stamp));
+    assert_eq!(run_plan(&d, &plan.id, &now()).unwrap().outcome, RunOutcome::Completed);
+    db.conn().execute("DELETE FROM verification_reports WHERE owner=?1", params![plan.id]).unwrap();
+    db.conn().execute("UPDATE verification_runs SET phase='dispatching',attempts=0 WHERE owner=?1", params![plan.id]).unwrap();
+    db.conn().execute("UPDATE plan_steps SET status='pending' WHERE plan_id=?1", params![plan.id]).unwrap();
+    db.conn().execute("UPDATE plans SET status='executing' WHERE id=?1", params![plan.id]).unwrap();
+    let recovered = run_plan(&d, &plan.id, &now()).unwrap();
+    assert_eq!(recovered.outcome, RunOutcome::Completed, "{:?}", recovered.steps);
+    assert_eq!(writes.load(std::sync::atomic::Ordering::SeqCst), 1, "recovery re-dispatched the write");
 }

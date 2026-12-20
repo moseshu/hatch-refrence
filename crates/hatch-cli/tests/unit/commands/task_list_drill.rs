@@ -477,11 +477,10 @@ fn edit_gated_step_then_resume_fails_visibly_on_stale_approval() {
     );
 
     // The edit dropped the plan back to pending_approval with a
-    // fresh plan approval queued; approve it, then resume. The plan
-    // step still carries the old (now invalidated) send approval,
-    // so the resume fails the send step visibly instead of
-    // re-dispatching — no fresh send approval, no mail, no silent
-    // retry.
+    // fresh plan approval queued; approve it, then resume. The old
+    // send approval stays invalidated and can never run; the resume
+    // proposes a fresh approval for the edited step and waits for
+    // the user to approve it before sending anything.
     approve_plan(&db, &plan_id, now);
     let third = run_worker(
         &db,
@@ -492,11 +491,7 @@ fn edit_gated_step_then_resume_fails_visibly_on_stale_approval() {
     .unwrap();
     assert_eq!(third.model_calls, 0, "续跑不得再调模型");
     assert_eq!(third.steps_done, 2);
-    assert!(
-        third.blocked.as_deref().is_some_and(|b| b.contains("已随计划版本失效")),
-        "续跑应在失效审批上可见失败，实际 {:?}",
-        third.blocked
-    );
+    assert!(third.blocked.is_some(), "续跑应在新发送审批上暂停");
     let task = TaskStore::new(&db).get(&task_id).unwrap().unwrap();
     assert_eq!(task.status, TaskStatus::Blocked);
     assert_eq!(task.plan_version, 2);
@@ -504,23 +499,23 @@ fn edit_gated_step_then_resume_fails_visibly_on_stale_approval() {
         .get_step(&task_id, "send-invite")
         .unwrap()
         .unwrap();
-    assert_eq!(send.status, hatch_tasks::ExecStatus::Failed);
-    assert_eq!(send.failure_kind, "needs_human");
-    assert!(send.output.contains("已随计划版本失效"), "失败原因须说明审批已失效，实际 {}", send.output);
+    assert_ne!(send.status, hatch_tasks::ExecStatus::Failed, "不应在旧失效审批上失败");
     assert_eq!(send.title, "发邀请（已修订）", "编辑本身应已应用");
-    assert!(send.approval_id.is_empty(), "失效步骤不得再挂审批引用");
+    assert_ne!(send.approval_id, old_id, "新步骤不得再挂旧审批引用");
+    assert!(
+        !send.approval_id.is_empty(),
+        "续跑应为修订后的步骤创建新审批"
+    );
     assert_eq!(
         ApprovalQueue::new(&db).get(&old_id).unwrap().status,
         ApprovalStatus::Invalidated,
         "旧发送审批应随版本失效"
     );
-    assert!(
-        ApprovalQueue::new(&db)
-            .list(Some(ApprovalStatus::Pending))
-            .unwrap()
-            .is_empty(),
-        "失效后不得再排新审批"
-    );
-    assert!(outbox_mails(&out).is_empty(), "失效审批不得发邮件");
+    let pending = ApprovalQueue::new(&db)
+        .list(Some(ApprovalStatus::Pending))
+        .unwrap();
+    assert_eq!(pending.len(), 1, "新版本下应有且仅有一张待审批");
+    assert_eq!(pending[0].id, send.approval_id);
+    assert!(outbox_mails(&out).is_empty(), "新审批批准前不得发邮件");
 }
 

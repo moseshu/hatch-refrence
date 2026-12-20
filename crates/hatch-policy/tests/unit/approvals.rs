@@ -227,3 +227,70 @@ fn a_superseded_approval_names_its_replacement_and_only_pending_ones_qualify() {
     q.invalidate(voided.id(), "plan moved on", &now).unwrap();
     assert_eq!(q.get(voided.id()).unwrap().superseded_by(), None);
 }
+
+#[test]
+fn a_decision_and_a_supersede_in_either_order_leave_one_outcome() {
+    let db = Db::open_in_memory().unwrap();
+    let q = ApprovalQueue::new(&db);
+    let now = hatch_core::time::now();
+    // Superseded first: it can no longer be approved.
+    let first = q.submit(&new("superseded-first"), &now).unwrap();
+    q.supersede(first.id(), "apr_new", &now).unwrap();
+    assert!(q.decide(first.id(), true, "late", &now).is_err());
+    assert_eq!(q.get(first.id()).unwrap().superseded_by(), Some("apr_new"));
+    // Approved first: neither a supersede nor an expiry sweep undoes it.
+    let second = q.submit(&new("approved-first"), &now).unwrap();
+    q.decide(second.id(), true, "ok", &now).unwrap();
+    assert!(q.supersede(second.id(), "apr_new", &now).is_err());
+    assert_eq!(q.expire_due(&(now + Duration::days(30))).unwrap(), 0);
+    assert_eq!(q.get(second.id()).unwrap().status, ApprovalStatus::Approved);
+    // Rejected: not invalidated afterwards either.
+    let third = q.submit(&new("rejected"), &now).unwrap();
+    q.decide(third.id(), false, "no", &now).unwrap();
+    assert!(q.invalidate(third.id(), "plan moved on", &now).is_err());
+    assert_eq!(q.get(third.id()).unwrap().status, ApprovalStatus::Rejected);
+}
+
+/// Runs `op` on every id from its own connection once both sides are ready.
+fn race(
+    path: std::path::PathBuf,
+    ids: Vec<String>,
+    start: std::sync::Arc<std::sync::Barrier>,
+    op: fn(&ApprovalQueue, &str, &Timestamp) -> bool,
+) -> std::thread::JoinHandle<Vec<bool>> {
+    std::thread::spawn(move || {
+        let db = Db::open(&path).unwrap();
+        let q = ApprovalQueue::new(&db);
+        let now = hatch_core::time::now();
+        start.wait();
+        ids.iter().map(|id| op(&q, id, &now)).collect()
+    })
+}
+
+#[test]
+fn a_concurrent_decision_and_supersede_never_both_succeed() {
+    // Two handles on one database, as a user approving from the CLI while
+    // the agent supersedes from its own process.
+    let dir = std::env::temp_dir().join(hatch_core::ids::random_id("approvals-race"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("hatch.db");
+    let ids: Vec<String> = {
+        let db = Db::open(&path).unwrap();
+        let q = ApprovalQueue::new(&db);
+        let now = hatch_core::time::now();
+        (0..200).map(|i| q.submit(&new(&format!("race-{i}")), &now).unwrap().id().to_string()).collect()
+    };
+    let start = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let approve = race(path.clone(), ids.clone(), start.clone(), |q, id, now| q.decide(id, true, "ok", now).is_ok());
+    let replace = race(path.clone(), ids.clone(), start, |q, id, now| q.supersede(id, "apr_new", now).is_ok());
+    let (approved, replaced) = (approve.join().unwrap(), replace.join().unwrap());
+    let db = Db::open(&path).unwrap();
+    let q = ApprovalQueue::new(&db);
+    for (i, id) in ids.iter().enumerate() {
+        assert_ne!(approved[i], replaced[i], "exactly one writer wins {id}");
+        let want = if approved[i] { ApprovalStatus::Approved } else { ApprovalStatus::Invalidated };
+        assert_eq!(q.get(id).unwrap().status, want, "{id}");
+    }
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -217,7 +217,7 @@ fn bound_turn_hides_and_refuses_delegation_but_can_pause_and_cancel() {
 }
 
 #[test]
-fn unbound_missing_and_draft_plans_still_allow_delegation() {
+fn only_a_turn_that_names_no_plan_allows_delegation() {
     let (db, exec) = env();
     let now = now();
     let draft = PlanStore::new(&db)
@@ -248,6 +248,7 @@ fn unbound_missing_and_draft_plans_still_allow_delegation() {
                 )])
             }
         });
+        let named = plan_id.is_some();
         let mut a = agent(&db, &router, &exec, &gate, &tools, plan_id);
         let mut delegation =
             hatch_agent::Delegation::root(Arc::new(hatch_agent::TypeRegistry::builtin()));
@@ -258,13 +259,22 @@ fn unbound_missing_and_draft_plans_still_allow_delegation() {
         let report = a.run_turn(&session, "查资料", &now).unwrap();
         assert_eq!(report.stop, StopReason::Answered);
         assert!(report.plan.is_none());
-        assert!(seen.lock().unwrap()[0]
+        let offered = seen.lock().unwrap()[0]
             .tools
             .iter()
-            .any(|tool| tool.name == "delegate"));
+            .any(|tool| tool.name == "delegate");
         let runs = RunStore::new(&db).list(Some(&session), 10).unwrap();
-        assert_eq!(runs.len(), 1, "{report:?}");
-        assert_eq!(runs[0].status, RunStatus::Completed);
+        if named {
+            // A named plan that cannot bind (missing, draft) is not "no
+            // plan": work that could run outside the turn's trace stays
+            // unavailable, as under a bound plan.
+            assert!(!offered);
+            assert!(runs.is_empty(), "{report:?}");
+        } else {
+            assert!(offered);
+            assert_eq!(runs.len(), 1, "{report:?}");
+            assert_eq!(runs[0].status, RunStatus::Completed);
+        }
     }
 }
 
@@ -399,7 +409,8 @@ fn unbound_and_inactive_plans_run_as_before() {
     let r = a.run_turn(&s, "随便记点", &now).unwrap();
     assert_eq!(r.stop, StopReason::Answered);
     assert!(r.plan.is_none());
-    // A draft plan bound: inactive, so the turn runs unbound too.
+    // A draft plan named: it cannot anchor the turn, and it authorizes
+    // nothing either: the write is refused, and the plan is left alone.
     let draft = PlanStore::new(&db)
         .create("草稿任务", "", "m", steps(), true, &now)
         .unwrap();

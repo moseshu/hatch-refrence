@@ -7,6 +7,7 @@
 //!                                            └─ external effect ─► approval (auto-approved, audited) ─► executor
 //! ```
 
+use crate::dispatch_facts::{DispatchFacts, DispatchOutcome, FailureStage};
 use crate::executors::{execute_approved_with, ExecOutcome, ExecutorRegistry};
 use crate::intent::{
     action_digest, intent_digest, project_fields, rules_digest, run_judge, Counterfactual,
@@ -148,19 +149,15 @@ fn review_intent(
     // records that it was skipped, and why.
     if let Some(a) = deferred {
         if let Ok(Some(existing)) = ApprovalQueue::new(ctx.db).by_key(&a.idempotency_key) {
-            let retryable = existing.status == ApprovalStatus::Executed
-                && crate::verification::result_reports_error(&existing.note);
-            if !retryable {
-                record.counterfactual = match existing.status {
-                    ApprovalStatus::Pending => Counterfactual::ExistingApproval,
-                    _ => Counterfactual::AlreadyHandled,
-                }
-                .as_str()
-                .to_string();
-                record.reason = "已有审批或已处理，沿用原路由".into();
-                save(&record);
-                return None;
+            record.counterfactual = match existing.status {
+                ApprovalStatus::Pending => Counterfactual::ExistingApproval,
+                _ => Counterfactual::AlreadyHandled,
             }
+            .as_str()
+            .to_string();
+            record.reason = "已有审批或已处理，沿用原路由".into();
+            save(&record);
+            return None;
         }
     }
     // Pre-judgment 2: the deterministic decision, floor included.
@@ -299,22 +296,45 @@ pub fn route_action_with(
     now: &Timestamp,
     cancel: Option<&CancelToken>,
 ) -> Result<RouteOutcome> {
-    route_action_after_review(db, gate, executors, req, approval, now, cancel, None)
+    route_action_after_review(db, gate, executors, req, approval, now, cancel, None, None)
         .map_err(|error| match error {
             RoutingError::Policy(error) => error,
             RoutingError::Intent(result) => Error::Denied(result.content),
+            // No caller of this entry can declare a separate operation.
+            RoutingError::Unclear(existing) => {
+                let effect = hatch_policy::action_effect(db, &existing)
+                    .unwrap_or(hatch_policy::ActionEffect::Uncertain);
+                Error::Denied(unclear_operation(&existing, effect, false).content)
+            }
         })
 }
 
+#[derive(Debug)]
 enum RoutingError {
     Policy(Error),
     Intent(DispatchResult),
+    /// The action is already held by another operation of the same origin
+    /// (see [`same_operation`]); nothing was queued or run.
+    Unclear(Box<hatch_policy::Approval>),
 }
 
 impl From<Error> for RoutingError {
     fn from(error: Error) -> Self {
         Self::Policy(error)
     }
+}
+
+/// Whether an approval ran and its supplier reported an error in the
+/// reply: execution recorded that on the action ledger, once. Decided from
+/// that record alone, never by reading the receipt again: a receipt that
+/// merely mentions an error is a success, and an approval executed before
+/// the ledger recorded this does not qualify. A reported error is no proof
+/// that nothing changed, so it never reopens the action by itself; it only
+/// lets a correction the user reviews follow it.
+fn reported_error(db: &Db, a: &hatch_policy::Approval) -> Result<bool> {
+    Ok(matches!(a.status, ApprovalStatus::Executed | ApprovalStatus::Failed)
+        && ActionLedger::new(db).status(&a.idempotency_key)?.as_deref()
+            == Some(hatch_policy::ledger::REPORTED_ERROR))
 }
 
 /// Validate an explicit `payload.corrects` link declared by the model.
@@ -378,10 +398,7 @@ fn link_correction(
     if !targets_match {
         return reject(approval, "target_mismatch");
     }
-    let receipt = ActionLedger::new(db)
-        .result(&prior.idempotency_key)?
-        .unwrap_or_default();
-    if receipt.trim().is_empty() || !crate::verification::result_reports_error(&receipt) {
+    if !reported_error(db, &prior)? {
         return reject(approval, "prior_not_errored");
     }
     let base = prior
@@ -405,34 +422,251 @@ fn link_correction(
     Ok(())
 }
 
-/// Intent review can outlive a tool's trust epoch. Check the exact request
-/// and payload against the stored version under the write lock, both before
-/// grant selection (which can revoke conflicts) and before queue insertion.
-/// Neither the judge nor the executor runs inside these transactions.
-fn with_current_submission<T>(
+/// Intent review can outlive a tool's trust epoch. The exact request and
+/// payload are checked against the stored version under the write lock,
+/// both before grant selection (which can revoke conflicts) and before
+/// queue insertion. Neither the judge nor the executor runs inside these
+/// transactions.
+///
+/// What is checked is read from the request and the payload once, into
+/// owned values, so the guarded writes are free to update the approval
+/// (its key, its reasons) without holding a borrow of it.
+struct SubmissionCheck {
+    /// `(server, tool, version)` of an MCP call; `None` for other kinds.
+    mcp: Option<(String, String, String)>,
+}
+
+impl SubmissionCheck {
+    fn new(req: &ActionRequest, approval: &NewApproval) -> Result<Self> {
+        if approval.kind != "mcp_call" {
+            return Ok(SubmissionCheck { mcp: None });
+        }
+        let field = |key: &str| {
+            approval
+                .payload
+                .get(key)
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+                .ok_or_else(|| Error::Invalid(format!("mcp_call payload missing {key}")))
+        };
+        let server = field("server")?;
+        let tool = field("tool")?;
+        let version = field(crate::executors::PAYLOAD_VERSION_KEY)?;
+        let subject = hatch_policy::tool_subject(&hatch_policy::mcp_target(&server, &tool));
+        if req.versions.get(&subject) != Some(&version) {
+            return Err(Error::Denied("MCP 请求与审批的工具版本不一致，未提交审批".into()));
+        }
+        Ok(SubmissionCheck {
+            mcp: Some((server, tool, version)),
+        })
+    }
+
+    /// Run `write` while the reviewed tool version is still the stored one.
+    fn write<T>(&self, db: &Db, write: impl FnOnce() -> Result<T>) -> Result<T> {
+        let Some((server, tool, version)) = &self.mcp else {
+            return write();
+        };
+        db.transaction(|_| {
+            hatch_policy::grants::require_mcp_version(db, server, tool, version)?;
+            write()
+        })
+    }
+}
+
+/// The first key from `base` on whose approval, if any, still holds its
+/// action: an approval that no longer does (a newer proposal superseded
+/// it, or the user reconciled its attempt as not applied) passes to the
+/// next revision key, so an identical re-proposal still finds that one.
+fn open_key(q: &ApprovalQueue, base: &str) -> Result<String> {
+    let mut key = base.to_string();
+    let mut revision = 1;
+    while q.by_key(&key)?.is_some_and(|a| a.released()) {
+        revision += 1;
+        key = format!("{base}#rev-{revision}");
+    }
+    Ok(key)
+}
+
+/// Pick the idempotency key for `(base_key, origin, step_claim)` inside
+/// the caller's transaction so concurrent callers cannot both claim the
+/// same free key. This only picks which chain of keys the call lives on;
+/// whether an approval found on it is this call's own operation is
+/// [`same_operation`]'s question.
+///
+/// * If `base_key` is free, use it.
+/// * If `base_key` is held from the same origin (for plan steps: by the
+///   same `(scope, step_id, version)`, or by an unbound approval of the
+///   same origin), stay on `base_key`, past any released revisions.
+/// * Otherwise `base_key` belongs to another owner or plan operation
+///   (active or already released), so route this caller to its own stable
+///   scoped key (`#step:{scope}:{step_id}:v{version}` or
+///   `#origin:{origin}`), advancing only past its own released revisions.
+fn resolve_idempotency_key(
     db: &Db,
-    req: &ActionRequest,
-    approval: &NewApproval,
-    write: impl FnOnce() -> Result<T>,
-) -> Result<T> {
-    if approval.kind != "mcp_call" {
-        return write();
-    }
-    let field = |key: &str| {
-        approval.payload.get(key).and_then(serde_json::Value::as_str)
-            .ok_or_else(|| Error::Invalid(format!("mcp_call payload missing {key}")))
+    q: &ApprovalQueue,
+    base_key: &str,
+    origin: &str,
+    step_claim: Option<&str>,
+) -> Result<String> {
+    let Some(existing) = q.by_key(base_key)? else {
+        return Ok(base_key.to_string());
     };
-    let server = field("server")?;
-    let tool = field("tool")?;
-    let version = field(crate::executors::PAYLOAD_VERSION_KEY)?;
-    let subject = hatch_policy::tool_subject(&hatch_policy::mcp_target(server, tool));
-    if req.versions.get(&subject).map(String::as_str) != Some(version) {
-        return Err(Error::Denied("MCP 请求与审批的工具版本不一致，未提交审批".into()));
+    let claims = hatch_policy::StepClaims::new(db);
+    let mine = match step_claim {
+        Some(execution) => claims.by_execution(execution)?,
+        None => None,
+    };
+    let (shared, scoped) = match mine {
+        Some(mine) => {
+            let execution = step_claim.unwrap_or_default();
+            let shared = match claims.for_approval(&existing.id)? {
+                Some(theirs) if theirs.execution_id == execution => true,
+                Some(theirs) => {
+                    theirs.scope == mine.scope
+                        && theirs.step_id == mine.step_id
+                        && theirs.version == mine.version
+                }
+                None => existing.origin == origin,
+            };
+            let scoped = format!(
+                "{base_key}#step:{}:{}:v{}",
+                mine.scope, mine.step_id, mine.version
+            );
+            (shared, scoped)
+        }
+        None => (
+            existing.origin == origin,
+            format!("{base_key}#origin:{origin}"),
+        ),
+    };
+    if shared {
+        open_key(q, base_key)
+    } else {
+        open_key(q, &scoped)
     }
-    db.transaction(|_| {
-        hatch_policy::grants::require_mcp_version(db, server, tool, version)?;
-        write()
+}
+
+/// Whether `existing`, found on the key a call resolved to, holds that
+/// call's own operation, rather than another operation that proposed the
+/// same action:
+///
+/// * two plan-step calls are one operation when they are the same
+///   execution, or the same step of the same plan version;
+/// * two standalone calls are one operation when they come from the same
+///   origin in the same turn: a call repeated within a turn (a retry, a
+///   resumed turn) is that turn's operation again. Callers without turns
+///   (an empty turn id: workflows, the MCP server) keep one operation per
+///   origin, as before;
+/// * anything else that reaches the same key — the same conversation in
+///   another turn, or a plan step against a standalone approval of its own
+///   conversation — may be the same request repeated or a new, separate
+///   one. The origin, the arguments and the payload cannot tell which, so
+///   it is not guessed: the caller neither reuses the approval nor writes
+///   again, and asks (see [`unclear_operation`]).
+fn same_operation(
+    db: &Db,
+    existing: &hatch_policy::Approval,
+    origin: &str,
+    turn_id: &str,
+    step_claim: Option<&str>,
+) -> Result<bool> {
+    let claims = hatch_policy::StepClaims::new(db);
+    let mine = match step_claim {
+        Some(execution) => claims.by_execution(execution)?,
+        None => None,
+    };
+    let theirs = claims.for_approval(&existing.id)?;
+    Ok(match (mine, theirs) {
+        (Some(mine), Some(theirs)) => {
+            theirs.execution_id == mine.execution_id
+                || (theirs.scope == mine.scope
+                    && theirs.step_id == mine.step_id
+                    && theirs.version == mine.version)
+        }
+        (None, None) => existing.origin == origin && existing.turn_id == turn_id,
+        _ => false,
     })
+}
+
+/// How a call's declaration of a separate operation was judged (see
+/// [`crate::operation`]).
+enum Declared {
+    /// Accepted: the call gets this key of its own.
+    Key(String),
+    /// Refused because this attempt at the same action has an outcome
+    /// nobody knows yet; nothing may be queued or run until it is settled.
+    Unsettled(Box<hatch_policy::Approval>),
+    /// Not a valid declaration: audited, and the call is judged as if it
+    /// declared nothing.
+    Ignored,
+}
+
+/// The key for a call the model declared a new operation alongside the
+/// approval `prior_id` (see [`crate::operation`]). Only a proposal of the
+/// same action from the same origin qualifies; any other reference is
+/// audited and ignored, so the call is judged as if it declared nothing.
+/// While any attempt at the same action is unsettled (approved and running,
+/// or with an unknown outcome) no declaration is accepted: whether the
+/// first one took effect must be known before another may be proposed.
+/// The key is derived from the prior approval and the turn, so the same
+/// declaration retried within the turn finds its own approval again.
+fn separate_key(
+    db: &Db,
+    q: &ApprovalQueue,
+    approval: &NewApproval,
+    base_key: &str,
+    prior_id: &str,
+) -> Result<Declared> {
+    let reject = |reason: &str| -> Result<()> {
+        db.audit(
+            &approval.origin,
+            "separate_operation_rejected",
+            &format!("{} -> {prior_id} ({reason})", approval.kind),
+        )
+    };
+    let prior = match q.get(prior_id) {
+        Ok(prior) => prior,
+        Err(Error::NotFound(_)) => {
+            reject("not_found")?;
+            return Ok(Declared::Ignored);
+        }
+        Err(error) => return Err(error),
+    };
+    if prior.origin != approval.origin {
+        reject("origin_mismatch")?;
+        return Ok(Declared::Ignored);
+    }
+    let same_action = prior.kind == approval.kind
+        && (prior.idempotency_key == base_key
+            || prior.idempotency_key.starts_with(&format!("{base_key}#")));
+    if !same_action {
+        reject("other_action")?;
+        return Ok(Declared::Ignored);
+    }
+    if let Some(open) = q.unsettled_attempt(&approval.kind, base_key)? {
+        reject(&format!("unsettled {}", open.id))?;
+        return Ok(Declared::Unsettled(Box::new(open)));
+    }
+    let op = hatch_core::ids::stable_id("op", &[&prior.id, &approval.turn_id]);
+    Ok(Declared::Key(format!("{base_key}#op:{op}")))
+}
+
+/// What already holds the key a call resolved to.
+enum Held {
+    /// The call's own operation, queued or handled before.
+    Same(RouteOutcome),
+    /// The same action under another operation of this origin (see
+    /// [`same_operation`]).
+    Unclear(Box<hatch_policy::Approval>),
+}
+
+impl Held {
+    fn route(self) -> std::result::Result<RouteOutcome, RoutingError> {
+        match self {
+            Held::Same(outcome) => Ok(outcome),
+            Held::Unclear(existing) => Err(RoutingError::Unclear(existing)),
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -441,60 +675,148 @@ fn route_action_after_review(
     gate: &Gatekeeper,
     executors: &ExecutorRegistry,
     req: &ActionRequest,
+    approval: NewApproval,
+    now: &Timestamp,
+    cancel: Option<&CancelToken>,
+    auto_send_block: Option<DispatchResult>,
+    step_claim: Option<&str>,
+) -> std::result::Result<RouteOutcome, RoutingError> {
+    route_operation(
+        db,
+        gate,
+        executors,
+        req,
+        approval,
+        now,
+        cancel,
+        auto_send_block,
+        step_claim,
+        None,
+    )
+}
+
+/// [`route_action_after_review`] for a call that may declare itself a new
+/// operation alongside an existing approval (`separate_from`, see
+/// [`crate::operation`]).
+#[allow(clippy::too_many_arguments)]
+fn route_operation(
+    db: &Db,
+    gate: &Gatekeeper,
+    executors: &ExecutorRegistry,
+    req: &ActionRequest,
     mut approval: NewApproval,
     now: &Timestamp,
     cancel: Option<&CancelToken>,
     auto_send_block: Option<DispatchResult>,
+    step_claim: Option<&str>,
+    separate_from: Option<&str>,
 ) -> std::result::Result<RouteOutcome, RoutingError> {
     let q = ApprovalQueue::new(db);
     link_correction(db, executors, &q, &mut approval)?;
-    // An approval a newer proposal superseded no longer holds its action:
-    // proposing it again (the user went back to it) takes the next
-    // revision key, so an identical re-proposal still finds that one.
-    let base_key = approval.idempotency_key.clone();
-    let mut revision = 1;
-    while q
-        .by_key(&approval.idempotency_key)?
-        .is_some_and(|a| a.superseded_by().is_some())
-    {
-        revision += 1;
-        approval.idempotency_key = format!("{base_key}#rev-{revision}");
+    let mut base_key = approval.idempotency_key.clone();
+    // A declared operation is only the model's word: it gets a key of its
+    // own, never the grant or the autonomy that would run it unasked.
+    let mut declared = None;
+    if let Some(prior) = separate_from {
+        match separate_key(db, &q, &approval, &base_key, prior)? {
+            Declared::Key(key) => {
+                base_key = key;
+                declared = Some(prior.to_string());
+            }
+            Declared::Unsettled(open) => return Err(RoutingError::Unclear(open)),
+            Declared::Ignored => {}
+        }
     }
-    if let Some(existing) = q.by_key(&approval.idempotency_key)? {
-        // An execution that completed but reported an in-band error
-        // (e.g. an MCP `isError` result) definitively did not take
-        // effect, so an identical re-submission is a legitimate retry,
-        // not a duplicate. Give it a distinct key and route it fresh.
-        // `Failed` stays handled: its outcome may be ambiguous.
-        let retryable = existing.status == ApprovalStatus::Executed
-            && crate::verification::result_reports_error(&existing.note);
-        if !retryable {
-            return Ok(match existing.status {
-                ApprovalStatus::Pending => RouteOutcome::Queued {
+    if let Some(prior) = &declared {
+        approval.preview = format!(
+            "{}\n（与审批 {prior} 为同一动作的另一笔独立操作，批准后会再执行一次）",
+            approval.preview
+        );
+    }
+    // Bind only a brand-new approval or one already bound to this exact
+    // execution. Never adopt a pre-existing standalone approval into a
+    // plan step.
+    let bind = |key: &str| -> Result<()> {
+        if let Some(execution) = step_claim {
+            let bindable = match q.by_key(key)? {
+                None => true,
+                Some(a) if a.status == ApprovalStatus::Pending => {
+                    hatch_policy::StepClaims::new(db)
+                        .for_approval(&a.id)?
+                        .is_some_and(|c| c.execution_id == execution)
+                }
+                Some(_) => false,
+            };
+            if bindable {
+                hatch_policy::StepClaims::new(db).bind_approval(
+                    execution,
+                    &ApprovalQueue::id_for_key(key),
+                    now,
+                )?;
+            }
+        }
+        Ok(())
+    };
+    let existing_outcome = |existing: hatch_policy::Approval| -> Result<RouteOutcome> {
+        Ok(match existing.status {
+            ApprovalStatus::Pending => {
+                bind(&existing.idempotency_key)?;
+                RouteOutcome::Queued {
                     id: existing.id,
                     reasons: existing.reasons,
                     existed: true,
-                },
-                s => RouteOutcome::AlreadyHandled {
-                    id: existing.id,
-                    status: s,
-                },
-            });
-        }
-        approval.idempotency_key = format!(
-            "{}#retry-{}",
-            approval.idempotency_key,
-            hatch_core::ids::random_id("r")
-        );
+                }
+            }
+            s => RouteOutcome::AlreadyHandled {
+                id: existing.id,
+                status: s,
+            },
+        })
+    };
+    // Resolve the key and judge what holds it, if anything. Always called
+    // inside a transaction, so concurrent callers cannot both claim it.
+    let claim = |a: &mut NewApproval| -> Result<Option<Held>> {
+        a.idempotency_key = resolve_idempotency_key(db, &q, &base_key, &a.origin, step_claim)?;
+        let Some(existing) = q.by_key(&a.idempotency_key)? else {
+            return Ok(None);
+        };
+        Ok(Some(
+            if same_operation(db, &existing, &a.origin, &a.turn_id, step_claim)? {
+                Held::Same(existing_outcome(existing)?)
+            } else {
+                Held::Unclear(Box::new(existing))
+            },
+        ))
+    };
+    if let Some(held) = db.transaction(|_| claim(&mut approval))? {
+        return held.route();
     }
     let class = req.class.unwrap_or(approval.class);
     // Grants bound to another version of the policy or tool are void.
     let versions = gate.versions_for(req);
-    let grants = with_current_submission(db, req, &approval, || {
-        GrantStore::new(db).usable_for(class, &versions, now)
-    })?;
-    let submit = |a: &NewApproval| with_current_submission(db, req, a, || q.submit(a, now));
-    let decision = apply_floor(class, req, gate.evaluate(req, &grants, now));
+    let check = SubmissionCheck::new(req, &approval)?;
+    let grants = check.write(db, || GrantStore::new(db).usable_for(class, &versions, now))?;
+    // Re-resolve the key atomically right before insert: another
+    // connection may have claimed `base_key` since the check above.
+    let submit = |a: &mut NewApproval| -> Result<std::result::Result<SubmitOutcome, Held>> {
+        check.write(db, || {
+            db.transaction(|_| {
+                if let Some(held) = claim(a)? {
+                    return Ok(Err(held));
+                }
+                bind(&a.idempotency_key)?;
+                Ok(Ok(q.submit(a, now)?))
+            })
+        })
+    };
+    let decision = match (apply_floor(class, req, gate.evaluate(req, &grants, now)), &declared) {
+        (Decision::Allow { .. }, Some(prior)) => Decision::RequireApproval {
+            reasons: vec![format!(
+                "与审批 {prior} 是同一动作，被声明为另一笔独立操作；这类声明不能代替你的确认"
+            )],
+        },
+        (decision, _) => decision,
+    };
     match decision {
         Decision::Deny { reason } => {
             db.audit(
@@ -506,12 +828,14 @@ fn route_action_after_review(
         }
         Decision::RequireApproval { reasons } => {
             approval.reasons = reasons.clone();
-            let out = submit(&approval)?;
-            Ok(RouteOutcome::Queued {
-                id: out.id().to_string(),
-                reasons,
-                existed: matches!(out, SubmitOutcome::Existing(..)),
-            })
+            match submit(&mut approval)? {
+                Ok(out) => Ok(RouteOutcome::Queued {
+                    id: out.id().to_string(),
+                    reasons,
+                    existed: matches!(out, SubmitOutcome::Existing(..)),
+                }),
+                Err(held) => held.route(),
+            }
         }
         Decision::Allow { grant, .. } => {
             // Check the actual dispatch decision after reviewing. A grant
@@ -526,12 +850,14 @@ fn route_action_after_review(
                 if !GrantStore::new(db).consume_under(g, &versions, now)? {
                     let reasons = vec![format!("常设授权 {g} 在使用时已失效或已用完，此动作需要你确认")];
                     approval.reasons = reasons.clone();
-                    let out = submit(&approval)?;
-                    return Ok(RouteOutcome::Queued {
-                        id: out.id().to_string(),
-                        reasons,
-                        existed: matches!(out, SubmitOutcome::Existing(..)),
-                    });
+                    return match submit(&mut approval)? {
+                        Ok(out) => Ok(RouteOutcome::Queued {
+                            id: out.id().to_string(),
+                            reasons,
+                            existed: matches!(out, SubmitOutcome::Existing(..)),
+                        }),
+                        Err(held) => held.route(),
+                    };
                 }
             }
             let why = match &grant {
@@ -539,11 +865,20 @@ fn route_action_after_review(
                 None => "自动执行：该类动作的自主度允许".to_string(),
             };
             approval.reasons = vec![why.clone()];
-            let id = with_current_submission(db, req, &approval, || {
-                let id = q.submit(&approval, now)?.id().to_string();
-                q.decide(&id, true, &why, now)?;
-                Ok(id)
-            })?;
+            let id = match check.write(db, || {
+                db.transaction(|_| {
+                    if let Some(held) = claim(&mut approval)? {
+                        return Ok(Err(held));
+                    }
+                    bind(&approval.idempotency_key)?;
+                    let id = q.submit(&approval, now)?.id().to_string();
+                    q.decide(&id, true, &why, now)?;
+                    Ok(Ok(id))
+                })
+            })? {
+                Ok(id) => id,
+                Err(held) => return held.route(),
+            };
             Ok(
                 match execute_approved_with(db, executors, &id, now, cancel)? {
                     ExecOutcome::Executed(r) | ExecOutcome::AlreadyDone(r) => {
@@ -597,7 +932,7 @@ fn err_kind(kind: &str, m: String) -> DispatchResult {
         "denied" | "sandbox" | "secret_rejected" | "config" | "quota_exceeded" => {
             "。环境限制：换参数重试无效，请停止对该目标的尝试，向用户汇报阻塞原因与所需条件。"
         }
-        "unknown_outcome" => "。结果未知：不要自动重试，等待人工对账。",
+        "unknown_outcome" | "partially_applied" => "。结果未知：不要自动重试，等待人工对账。",
         "transient" => "。临时故障：同一调用稍后重试通常就能成功，先重试再下结论；连续多次仍失败再向用户说明。",
         _ => "",
     };
@@ -608,6 +943,49 @@ fn err_kind(kind: &str, m: String) -> DispatchResult {
         widget: None,
         image: None,
     }
+}
+
+/// The answer to a call whose action an approval of another operation
+/// already holds (see [`same_operation`]), or whose declared separate
+/// operation was refused because an attempt at the action is unsettled.
+/// Nothing was queued or run. What it tells the model depends on that
+/// approval's effect: an unknown outcome must be reconciled before
+/// anything else; otherwise report it, and declare a new operation with
+/// [`crate::operation::SEPARATE_FROM_ARG`] only while that protocol is on
+/// (`protocol`).
+fn unclear_operation(
+    existing: &hatch_policy::Approval,
+    effect: hatch_policy::ActionEffect,
+    protocol: bool,
+) -> DispatchResult {
+    let id = &existing.id;
+    let what = format!("审批 {id}（{}，状态 {}）", existing.title, existing.status.as_str());
+    let unsettled = existing.status == ApprovalStatus::Approved
+        || effect == hatch_policy::ActionEffect::Uncertain;
+    let message = if unsettled {
+        format!(
+            "这次调用的动作与{what}完全相同，而 {id} 的结果还未确认（正在执行，或可能已部分生效）。\
+             在确认它的结果之前，不能再提交或执行同一动作，也不能声明另一笔。\
+             本次既未提交也未执行。向用户说明 {id} 的结果未知，请用户核对实际结果后用 `hatch approvals show {id}` 处理。"
+        )
+    } else if protocol {
+        format!(
+            "这次调用与{what}的动作完全相同，但 {id} 来自另一次操作（另一轮对话，或计划步骤与计划外的调用）。\
+             无法判断这是同一笔操作的重复，还是另一笔独立的新操作，所以本次既未提交也未执行。\
+             若用户指的就是 {id} 这一笔：不要再提交，向用户说明它的状态；\
+             若用户明确要求另外再做一笔：在参数中加上 \"{}\": \"{id}\" 重新调用（新的一笔总是要用户确认）；\
+             判断不了时先问用户。",
+            crate::operation::SEPARATE_FROM_ARG,
+        )
+    } else {
+        format!(
+            "这次调用与{what}的动作完全相同，但 {id} 来自另一次操作（另一轮对话，或计划步骤与计划外的调用）。\
+             无法判断这是同一笔操作的重复，还是另一笔独立的新操作，所以本次既未提交也未执行。\
+             不要换参数或换方式重试同一动作：向用户说明 {id} 的状态；\
+             若用户确实要另外再做一笔，说明这次无法自动提交，请用户把它作为新任务提出。"
+        )
+    };
+    err_kind("unclear_operation", message)
 }
 
 fn err_from(e: &Error) -> DispatchResult {
@@ -659,19 +1037,160 @@ pub fn dispatch_call(
     call: &ToolCall,
     ctx: &ToolContext,
 ) -> DispatchResult {
+    dispatch_call_with_facts(reg, executors, gate, call, ctx).0
+}
+
+/// The facts of a call that went through approval `id` and ran (or was
+/// voided) right away, read from the approval and its ledger entry.
+fn approval_facts(db: &Db, class: ActionClass, id: &str, content: &str) -> DispatchFacts {
+    let q = ApprovalQueue::new(db);
+    match q.get(id) {
+        Ok(a) => {
+            let effect = hatch_policy::action_effect(db, &a)
+                .unwrap_or(hatch_policy::ActionEffect::Uncertain);
+            DispatchFacts::of_approval(class, id.to_string(), effect, a.status, content)
+        }
+        // Unreadable: nothing can be shown, so nothing is assumed.
+        Err(_) => DispatchFacts::of_approval(
+            class,
+            id.to_string(),
+            hatch_policy::ActionEffect::Uncertain,
+            ApprovalStatus::NeedsReview,
+            content,
+        ),
+    }
+}
+
+/// A call that ran nothing, with the kind its refusal carries.
+fn refused(class: Option<ActionClass>, result: DispatchResult) -> (DispatchResult, DispatchFacts) {
+    let kind = rendered_kind(&result.content);
+    (result, DispatchFacts::not_executed(class, kind))
+}
+
+/// A call that failed at `stage`. Whether it may have changed something
+/// follows from where it failed and what the tool declared: inside the
+/// tool only an explicit "not attempted" shows nothing changed (see
+/// [`crate::EffectStatus`]).
+fn failed(
+    class: Option<ActionClass>,
+    stage: FailureStage,
+    result: DispatchResult,
+) -> (DispatchResult, DispatchFacts) {
+    let kind = rendered_kind(&result.content);
+    (result, DispatchFacts::failed(class, kind, stage))
+}
+
+/// The kind tag [`err_kind`] put in front of a result this module
+/// rendered. Only ever applied to those results, never to tool output.
+fn rendered_kind(content: &str) -> Option<String> {
+    let rest = content.strip_prefix("ERROR: [")?;
+    Some(rest[..rest.find(']')?].to_string())
+}
+
+/// [`dispatch_call`], plus the structured facts of what the call did.
+/// The result text is unchanged; the facts are filled in by the branch
+/// that handled the call.
+pub fn dispatch_call_with_facts(
+    reg: &Registry,
+    executors: &ExecutorRegistry,
+    gate: &Gatekeeper,
+    call: &ToolCall,
+    ctx: &ToolContext,
+) -> (DispatchResult, DispatchFacts) {
+    dispatch_call_observed(reg, executors, gate, call, ctx, &mut |_| Ok(RunBasis::default()))
+}
+
+/// Where a call is about to go once it is past planning and review.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunPath {
+    /// The gate allowed it and the tool runs now, in this call.
+    Direct,
+    /// It becomes an approval: queued for the user (and run whenever they
+    /// approve it), or approved and run at once under a grant or the
+    /// class's autonomy. Approvals keep their own durable ledger.
+    Approval,
+}
+
+pub use crate::execution::RunBasis;
+
+/// What dispatch tells its caller right before a call takes its path:
+/// the class dispatch decided on (the plan's class, rechecked), so the
+/// caller need not plan the call a second time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BeforeRun {
+    pub class: ActionClass,
+    pub path: RunPath,
+}
+
+/// [`dispatch_call_with_facts`] with a hook that runs before anything
+/// can take effect: on the direct path once the gate allowed the call
+/// and right before the tool runs; on the approval path right before the
+/// approval is routed (queued, or approved and run at once). Nothing has
+/// been queued or run when it fires. If the hook fails, nothing is
+/// queued or run and the call is reported as not executed. The hook
+/// returns what authorizes the call ([`RunBasis`]): a plan step's claim
+/// is bound to the approval the call queues, before it is inserted.
+pub fn dispatch_call_observed(
+    reg: &Registry,
+    executors: &ExecutorRegistry,
+    gate: &Gatekeeper,
+    call: &ToolCall,
+    ctx: &ToolContext,
+    before_run: &mut dyn FnMut(BeforeRun) -> Result<RunBasis>,
+) -> (DispatchResult, DispatchFacts) {
+    dispatch_operation(reg, executors, gate, call, ctx, before_run, None)
+}
+
+/// [`dispatch_call_observed`] for a caller that already took the operation
+/// marker off the call (see [`crate::operation`]) and passes what it named
+/// as `separate_from`. A marker still in `call` is removed here too, so the
+/// tool never sees it and the call's identity is always its plain payload;
+/// `separate_from` wins over it. Either is honoured only while the protocol
+/// is switched on ([`crate::operation::separate_operations_enabled`]).
+pub fn dispatch_operation(
+    reg: &Registry,
+    executors: &ExecutorRegistry,
+    gate: &Gatekeeper,
+    call: &ToolCall,
+    ctx: &ToolContext,
+    before_run: &mut dyn FnMut(BeforeRun) -> Result<RunBasis>,
+    separate_from: Option<&str>,
+) -> (DispatchResult, DispatchFacts) {
+    // The operation marker is the runtime's, never the tool's: it is taken
+    // off before the tool plans or sees the call.
+    let marked = crate::operation::split_marker(&call.arguments);
+    let (unmarked, inline) = match marked {
+        Some((arguments, named)) => (
+            Some(ToolCall {
+                id: call.id.clone(),
+                name: call.name.clone(),
+                arguments,
+            }),
+            named,
+        ),
+        None => (None, None),
+    };
+    let call = unmarked.as_ref().unwrap_or(call);
+    let separate_from = separate_from
+        .map(str::to_string)
+        .or(inline)
+        .filter(|_| crate::operation::separate_operations_enabled());
     let Some(tool) = reg.get(&call.name) else {
-        return err_kind(
-            "invalid",
-            format!(
-                "unknown tool `{}`; available: {}",
-                call.name,
-                reg.names().join(", ")
+        return refused(
+            None,
+            err_kind(
+                "invalid",
+                format!(
+                    "unknown tool `{}`; available: {}",
+                    call.name,
+                    reg.names().join(", ")
+                ),
             ),
         );
     };
     let plan = match tool.plan(&call.arguments, ctx) {
         Ok(p) => p,
-        Err(e) => return err_from(&e),
+        Err(e) => return refused(None, err_from(&e)),
     };
     let class = plan.class.unwrap_or_else(|| tool.class());
     // P0 #5: the plan class is the tool's own claim about its effect —
@@ -692,7 +1211,7 @@ pub fn dispatch_call(
     };
     let deferred = match tool.to_approval(&call.arguments, ctx) {
         Ok(d) => d,
-        Err(e) => return err_from(&e),
+        Err(e) => return refused(Some(class), err_from(&e)),
     };
     let intent_mode = ctx.intent_review.as_ref().map(|review| review.mode);
     match deferred {
@@ -703,7 +1222,7 @@ pub fn dispatch_call(
             let verdict = review_intent(ctx, gate, call, &plan, class, &req, Some(&approval));
             if intent_mode == Some(IntentGateMode::Enforce) {
                 if let Some(blocked) = verdict.as_ref().and_then(enforce_block) {
-                    return blocked;
+                    return refused(Some(class), blocked);
                 }
             }
             let auto_send_block = if intent_mode == Some(IntentGateMode::EnforceAutoSendEmail)
@@ -714,6 +1233,13 @@ pub fn dispatch_call(
             } else {
                 None
             };
+            let basis = match before_run(BeforeRun {
+                class,
+                path: RunPath::Approval,
+            }) {
+                Ok(basis) => basis,
+                Err(e) => return refused(Some(class), err_from(&e)),
+            };
             let queued_title = approval.title.clone();
             let result_trust =
                 if crate::ws_exec::UNTRUSTED_RESULT_KINDS.contains(&approval.kind.as_str()) {
@@ -721,61 +1247,134 @@ pub fn dispatch_call(
                 } else {
                     Trust::System
                 };
-            match route_action_after_review(
-                ctx.db, gate, executors, &req, approval, &ctx.now, Some(&ctx.cancel), auto_send_block,
+            match route_operation(
+                ctx.db,
+                gate,
+                executors,
+                &req,
+                approval,
+                &ctx.now,
+                Some(&ctx.cancel),
+                auto_send_block,
+                basis.step_claim.as_deref(),
+                separate_from.as_deref(),
             ) {
-            Ok(RouteOutcome::Queued { id, reasons, .. }) => DispatchResult {
-                content: format!(
-                    "已提交审批 {id}（{queued_title}），尚未执行。需要用户确认的原因：{}。请告诉用户可用 `hatch approvals show {id}` 查看并批准。",
-                    reasons.join("；")
-                ),
-                trust: Trust::System,
-                approval_id: Some(id),
-                widget: None,
-                image: None,
-            },
-            Ok(RouteOutcome::Executed { id, result }) => {
-                DispatchResult { content: format!("已执行（{id}）：{result}"), trust: result_trust, approval_id: Some(id), widget: None, image: None }
+            Ok(RouteOutcome::Queued { id, reasons, existed }) => {
+                let facts = DispatchFacts {
+                    outcome: DispatchOutcome::PendingApproval,
+                    approval_id: Some(id.clone()),
+                    existed,
+                    ..DispatchFacts::not_executed(Some(class), None)
+                };
+                (
+                    DispatchResult {
+                        content: format!(
+                            "已提交审批 {id}（{queued_title}），尚未执行。需要用户确认的原因：{}。请告诉用户可用 `hatch approvals show {id}` 查看并批准。",
+                            reasons.join("；")
+                        ),
+                        trust: Trust::System,
+                        approval_id: Some(id),
+                        widget: None,
+                        image: None,
+                    },
+                    facts,
+                )
             }
-            Ok(RouteOutcome::AlreadyHandled { id, status }) => DispatchResult {
-                content: format!("相同动作此前已处理（{id}，状态 {}），未重复执行。", status.as_str()),
-                trust: Trust::System,
-                approval_id: Some(id),
-                widget: None,
-                image: None,
-            },
-            Ok(RouteOutcome::Denied { reason }) => err_kind("denied", format!("被策略拒绝：{reason}")),
-            Ok(RouteOutcome::Failed { id, error }) => err_kind("error", format!("执行失败（{id}）：{error}")),
-            Err(RoutingError::Intent(blocked)) => blocked,
-            Err(RoutingError::Policy(e)) => err_from(&e),
+            Ok(RouteOutcome::Executed { id, result }) => {
+                let facts = approval_facts(ctx.db, class, &id, &result);
+                (
+                    DispatchResult { content: format!("已执行（{id}）：{result}"), trust: result_trust, approval_id: Some(id), widget: None, image: None },
+                    facts,
+                )
+            }
+            Ok(RouteOutcome::AlreadyHandled { id, status }) => {
+                let facts = DispatchFacts {
+                    outcome: DispatchOutcome::AlreadyHandled(status),
+                    approval_id: Some(id.clone()),
+                    existed: true,
+                    ..DispatchFacts::not_executed(Some(class), None)
+                };
+                (
+                    DispatchResult {
+                        content: format!("相同动作此前已处理（{id}，状态 {}），未重复执行。", status.as_str()),
+                        trust: Trust::System,
+                        approval_id: Some(id),
+                        widget: None,
+                        image: None,
+                    },
+                    facts,
+                )
+            }
+            Ok(RouteOutcome::Denied { reason }) => refused(Some(class), err_kind("denied", format!("被策略拒绝：{reason}"))),
+            Ok(RouteOutcome::Failed { id, error }) => {
+                // The executor path collapses several endings into one
+                // failure; the approval and its ledger entry tell them
+                // apart, with the same rule every consumer uses.
+                let facts = approval_facts(ctx.db, class, &id, "");
+                (err_kind("error", format!("执行失败（{id}）：{error}")), facts)
+            }
+            Err(RoutingError::Intent(blocked)) => refused(Some(class), blocked),
+            Err(RoutingError::Unclear(existing)) => {
+                let effect = hatch_policy::action_effect(ctx.db, &existing)
+                    .unwrap_or(hatch_policy::ActionEffect::Uncertain);
+                refused(
+                    Some(class),
+                    unclear_operation(&existing, effect, crate::operation::separate_operations_enabled()),
+                )
+            }
+            // Routing refuses before the executor is entered; an error
+            // after it (e.g. storing its result) is not a refusal kind
+            // and stays unknown.
+            Err(RoutingError::Policy(e)) => failed(Some(class), FailureStage::BeforeRun, err_from(&e)),
             }
         }
         None => {
             let verdict = review_intent(ctx, gate, call, &plan, class, &req, None);
             if intent_mode == Some(IntentGateMode::Enforce) {
                 if let Some(blocked) = verdict.as_ref().and_then(enforce_block) {
-                    return blocked;
+                    return refused(Some(class), blocked);
                 }
             }
             let grants = GrantStore::new(ctx.db)
                 .usable_for(class, &gate.versions_for(&req), &ctx.now)
                 .unwrap_or_default();
             match gate.evaluate(&req, &grants, &ctx.now) {
-                Decision::Allow { .. } => match tool.call(&call.arguments, ctx) {
-                    Ok(o) => DispatchResult {
-                        content: o.content,
-                        trust: o.trust,
-                        approval_id: None,
-                        widget: o.widget,
-                        image: o.image,
-                    },
-                    Err(e) => err_from(&e),
-                },
-                Decision::RequireApproval { reasons } => err_kind(
-                    "denied",
-                    format!("此操作需要用户确认但无法排队：{}", reasons.join("；")),
+                Decision::Allow { .. } => {
+                    // A direct run is reconciled through its intent
+                    // record, which shares the claim's execution id.
+                    if let Err(e) = before_run(BeforeRun {
+                        class,
+                        path: RunPath::Direct,
+                    }) {
+                        return refused(Some(class), err_from(&e));
+                    }
+                    match tool.call(&call.arguments, ctx) {
+                        Ok(o) => {
+                            let facts = DispatchFacts::finished(class, None, &o.content, o.trust);
+                            (
+                                DispatchResult {
+                                    content: o.content,
+                                    trust: o.trust,
+                                    approval_id: None,
+                                    widget: o.widget,
+                                    image: o.image,
+                                },
+                                facts,
+                            )
+                        }
+                        Err(e) => failed(Some(class), FailureStage::InRun, err_from(&e)),
+                    }
+                }
+                Decision::RequireApproval { reasons } => refused(
+                    Some(class),
+                    err_kind(
+                        "denied",
+                        format!("此操作需要用户确认但无法排队：{}", reasons.join("；")),
+                    ),
                 ),
-                Decision::Deny { reason } => err_kind("denied", format!("被策略拒绝：{reason}")),
+                Decision::Deny { reason } => {
+                    refused(Some(class), err_kind("denied", format!("被策略拒绝：{reason}")))
+                }
             }
         }
     }

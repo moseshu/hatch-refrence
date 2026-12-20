@@ -1,6 +1,6 @@
 //! Run an approved plan, one step at a time.
 //!
-//! Execution goes through the same [`dispatch_call`] gate path as the chat
+//! Execution goes through the same [`hatch_tools::dispatch_call`] gate path as the chat
 //! agent — a plan never bypasses the gate, and a step whose action needs
 //! consent is queued in the approval queue exactly like a chat tool call.
 //!
@@ -14,6 +14,17 @@
 //! approval) leaves the plan `executing` with per-step results recorded, so
 //! `hatch plan run` resumes from the first unfinished step instead of
 //! re-running completed ones.
+//!
+//! A state-changing step is carried out under the plan's shared step
+//! claims (`hatch_tools::execution`), the same ones a chat turn bound to
+//! the plan takes: a step another entry point already carried out, is
+//! waiting on, or left with an unknown outcome is never dispatched again
+//! here, and what this run does is settled with the same rule. What a
+//! step's call did is read from dispatch's structured facts (or, through
+//! an approval, from the approval and its ledger entry), never from the
+//! reply text, and never depending on the verification mode: a call whose
+//! effect is unknown waits for reconciliation (`crate::reconcile`) in
+//! every mode.
 
 use crate::plan::{PlanStatus, RiskLevel, StepOutcome, StepStatus};
 use crate::store::PlanStore;
@@ -23,10 +34,17 @@ use chrono_tz::Tz;
 use hatch_core::time::Timestamp;
 use hatch_core::{CancelToken, Result};
 use hatch_llm::ToolCall;
-use hatch_policy::{ActionLedger, ApprovalQueue, ApprovalStatus, Gatekeeper};
+use hatch_policy::{
+    ActionEffect, ActionLedger, ApprovalQueue, ApprovalStatus, ClaimStatus, Gatekeeper, StepClaim,
+    StepClaims,
+};
 use hatch_snapshots::SnapshotStore;
 use hatch_store::Db;
-use hatch_tools::{dispatch_call, ExecutorRegistry, Registry, ToolContext, Workspace};
+use crate::verification_store::{match_blocker, ActionMatch};
+use hatch_tools::{
+    dispatch_call_observed, Admission, DispatchFacts, DispatchOutcome, ExecutorRegistry, Registry,
+    StepScope, ToolContext, Workspace,
+};
 use std::path::PathBuf;
 
 /// What the per-step receipt verifier says about one executed step
@@ -213,7 +231,13 @@ pub fn run_plan(deps: &RunDeps, plan_id: &str, now: &Timestamp) -> Result<RunRep
                 }
                 continue;
             }
-            if record.phase == "dispatching" {
+            // A step some execution holds is read from its claim below:
+            // the claim (and its approval) says what happened, and a
+            // reconciliation settles it there.
+            let claimed = StepClaims::new(deps.db)
+                .step(&hatch_policy::plan_scope(plan_id), plan.version as i64, &step.id)?
+                .is_some();
+            if record.phase == "dispatching" && !claimed {
                 // A crash between dispatch and receipt may have applied
                 // an effect. For a read-only step nothing can have been
                 // applied, so the stale dispatch record is cleared and
@@ -339,78 +363,58 @@ pub fn run_plan(deps: &RunDeps, plan_id: &str, now: &Timestamp) -> Result<RunRep
                 continue;
             }
             StepStatus::AwaitingApproval => {
-                match resolve_awaiting(deps.db, approval_id)? {
-                    Resolve::Done { result, receipt } => {
-                        verification_store.executed(&crate::verification::Executed {
-                            owner: plan_id,
-                            version: plan.version as i64,
-                            step: &step.id,
-                            output: &result,
-                            receipt: &receipt,
-                            approval: approval_id.unwrap_or(""),
-                            now,
-                        })?;
-                        let checked = crate::completion::finish(deps, &plan, step, idx, now)?;
-                        let done = checked.status == StepStatus::Done;
-                        outcomes.push(checked);
-                        if !done {
-                            outcome = RunOutcome::StoppedOnFailure;
-                            break;
-                        }
-                        continue;
-                    }
-                    Resolve::StillWaiting => {
-                        outcome = RunOutcome::PausedAwaitingApproval;
-                        outcomes.push(StepOutcome::plain(
-                            step.id.clone(),
-                            StepStatus::AwaitingApproval,
-                            "等待审批".into(),
-                            approval_id.map(str::to_string),
-                        ));
-                        break;
-                    }
-                    Resolve::Unknown(detail) => {
-                        store.record_step_classified(
-                            plan_id,
-                            idx,
-                            StepStatus::Failed,
-                            &detail,
-                            None,
-                            Some(crate::FailureKind::NeedsHuman),
-                            now,
-                        )?;
-                        outcomes.push(StepOutcome {
-                            ambiguous: true,
-                            ..StepOutcome::failed(
-                                step.id.clone(),
-                                detail,
-                                crate::FailureKind::NeedsHuman,
-                            )
-                        });
-                        outcome = RunOutcome::StoppedOnFailure;
-                        break;
-                    }
-                    Resolve::Rejected(detail) => {
-                        // Task 6: a rejected / expired / invalidated
-                        // approval is needs-human, never a silent retry
-                        // — the classifier reads it off the detail.
-                        let kind = crate::failure::classify_failure(&detail, false);
-                        store.record_step_classified(
-                            plan_id,
-                            idx,
-                            StepStatus::Failed,
-                            &detail,
-                            None,
-                            Some(kind),
-                            now,
-                        )?;
-                        outcomes.push(StepOutcome::failed(step.id.clone(), detail, kind));
-                        outcome = RunOutcome::StoppedOnFailure;
+                let resolved = resolve_awaiting(deps.db, approval_id)?;
+                let at = StepAt { deps, plan: &plan, step, idx, now };
+                match at.apply(resolved, approval_id, None, &mut outcomes)? {
+                    Flow::Next => continue,
+                    Flow::Stop(o) => {
+                        outcome = o;
                         break;
                     }
                 }
             }
             StepStatus::Pending | StepStatus::Failed => {
+                // Another entry point (a chat turn bound to this plan, an
+                // earlier run) may already hold this step: what it got to
+                // decides, and nothing is dispatched a second time.
+                let scope = hatch_policy::plan_scope(plan_id);
+                let claims = StepClaims::new(deps.db);
+                // A blocked step whose operation turned out not to have
+                // taken effect is free: it is carried out now, once. So is
+                // one redefined (in a later version) as another action
+                // than the one it was refused for.
+                let held = match claims.step(&scope, plan.version as i64, &step.id)? {
+                    Some(h) if h.status == ClaimStatus::Blocked => {
+                        match claims.effective_step(&scope, plan.version as i64, &step.id)? {
+                            Some(h) if match_blocker(deps.db, &h.blocked_by, step)? != ActionMatch::Different => Some(h),
+                            _ => None,
+                        }
+                    }
+                    other => other,
+                };
+                if let Some(held) = held {
+                    // Read with the same rule every entry point uses: a
+                    // claim held through an approval follows the approval
+                    // (rejected, expired, voided, executed, unknown).
+                    let resolved = resolve_held(deps.db, &held, step)?;
+                    let approval = (!held.approval_id.is_empty()).then_some(held.approval_id.as_str());
+                    if matches!(resolved, Resolve::Rejected(_)) {
+                        verification_store.rejected(plan_id, plan.version as i64, &step.id)?;
+                    }
+                    let at = StepAt { deps, plan: &plan, step, idx, now };
+                    match at.apply(
+                        resolved,
+                        approval,
+                        Some("该步骤已提交审批，等待用户确认"),
+                        &mut outcomes,
+                    )? {
+                        Flow::Next => continue,
+                        Flow::Stop(o) => {
+                            outcome = o;
+                            break;
+                        }
+                    }
+                }
                 // D11: snapshot the step's files before a high-risk step
                 // runs. Best-effort — a skipped snapshot never fails the step.
                 if let Some(id) = snapshot_step_files(deps, plan_id, step, now) {
@@ -441,8 +445,40 @@ pub fn run_plan(deps: &RunDeps, plan_id: &str, now: &Timestamp) -> Result<RunRep
                     cancel: CancelToken::new(),
                     intent_review: None,
                 };
-                let result = dispatch_call(deps.registry, deps.executors, deps.gate, &call, &ctx);
-                match settle_dispatched(deps.db, &result)? {
+                // Claimed right before the effect, under the same protocol
+                // a chat turn uses; a queued approval is bound to the
+                // claim in the transaction that inserts it.
+                let claim_scope = StepScope {
+                    scope,
+                    version: plan.version as i64,
+                    candidates: vec![step.id.clone()],
+                    arguments_digest: verification::digest(step.arguments.to_string().as_bytes()),
+                    owner: format!("plan:{plan_id}"),
+                    call_ref: call.id.clone(),
+                };
+                let mut claim: Option<String> = None;
+                let (result, facts) = dispatch_call_observed(
+                    deps.registry,
+                    deps.executors,
+                    deps.gate,
+                    &call,
+                    &ctx,
+                    &mut |run| {
+                        match hatch_tools::execution::admit(deps.db, Some(&claim_scope), run.class, now)? {
+                            Admission::Run(basis) => {
+                                claim = basis.step_claim.clone();
+                                Ok(basis)
+                            }
+                            refused => Err(hatch_tools::execution::refusal(&refused, &step.tool)
+                                .unwrap_or_else(|| hatch_core::Error::Invalid("not admitted".into()))),
+                        }
+                    },
+                );
+                if let Some(execution) = &claim {
+                    hatch_tools::execution::settle(deps.db, execution, &facts, now)?;
+                }
+                let this_step = (claim_scope.scope.as_str(), step.id.as_str());
+                match settle_dispatched(deps.db, &result, &facts, claim.as_deref(), this_step)? {
                     Settle::Done { output, receipt } => {
                         verification_store.executed(&crate::verification::Executed {
                             owner: plan_id,
@@ -486,21 +522,28 @@ pub fn run_plan(deps: &RunDeps, plan_id: &str, now: &Timestamp) -> Result<RunRep
                         outcome = RunOutcome::PausedAwaitingApproval;
                         break;
                     }
-                    Settle::Unknown { approval_id } => {
-                        verification_store.waiting(
-                            plan_id,
-                            plan.version as i64,
-                            &step.id,
-                            &approval_id,
-                            now,
-                        )?;
-                        let reason = "外部执行结果不明，需要人工对账；不会自动重复操作";
+                    Settle::Unknown {
+                        approval_id,
+                        reason,
+                    } => {
+                        // Through an approval, the step waits on it; a
+                        // direct call keeps its dispatch record, which its
+                        // step claim answers for until it is reconciled.
+                        if let Some(id) = &approval_id {
+                            verification_store.waiting(
+                                plan_id,
+                                plan.version as i64,
+                                &step.id,
+                                id,
+                                now,
+                            )?;
+                        }
                         store.record_step_classified(
                             plan_id,
                             idx,
                             StepStatus::Failed,
-                            reason,
-                            Some(&approval_id),
+                            &reason,
+                            approval_id.as_deref(),
                             Some(crate::FailureKind::NeedsHuman),
                             now,
                         )?;
@@ -508,10 +551,32 @@ pub fn run_plan(deps: &RunDeps, plan_id: &str, now: &Timestamp) -> Result<RunRep
                             ambiguous: true,
                             ..StepOutcome::failed(
                                 step.id.clone(),
-                                reason.into(),
+                                reason,
                                 crate::FailureKind::NeedsHuman,
                             )
                         });
+                        outcome = RunOutcome::StoppedOnFailure;
+                        break;
+                    }
+                    Settle::Held(reason) => {
+                        // Nothing ran for this step, and what another
+                        // operation did is not this step's result: a
+                        // person decides whether it already covers it.
+                        verification_store.rejected(plan_id, plan.version as i64, &step.id)?;
+                        store.record_step_classified(
+                            plan_id,
+                            idx,
+                            StepStatus::Failed,
+                            &reason,
+                            None,
+                            Some(crate::FailureKind::NeedsHuman),
+                            now,
+                        )?;
+                        outcomes.push(StepOutcome::failed(
+                            step.id.clone(),
+                            reason,
+                            crate::FailureKind::NeedsHuman,
+                        ));
                         outcome = RunOutcome::StoppedOnFailure;
                         break;
                     }
@@ -607,7 +672,9 @@ enum Resolve {
     Unknown(String),
 }
 
-/// What happened to a step that was waiting on a gate approval.
+/// What happened to a step that was waiting on a gate approval, read
+/// with the shared rule ([`hatch_policy::effect_of`]): an attempt that
+/// replied with an error, or never closed, is unknown, never done.
 fn resolve_awaiting(db: &Db, approval_id: Option<&str>) -> Result<Resolve> {
     let Some(id) = approval_id else {
         return Ok(Resolve::Rejected(
@@ -615,8 +682,8 @@ fn resolve_awaiting(db: &Db, approval_id: Option<&str>) -> Result<Resolve> {
         ));
     };
     let approval = ApprovalQueue::new(db).get(id)?;
-    match approval.status {
-        ApprovalStatus::Executed => {
+    match hatch_policy::action_effect(db, &approval)? {
+        ActionEffect::Applied => {
             let result = ActionLedger::new(db)
                 .result(&approval.idempotency_key)?
                 .unwrap_or_default();
@@ -625,28 +692,35 @@ fn resolve_awaiting(db: &Db, approval_id: Option<&str>) -> Result<Resolve> {
                 receipt: approval.idempotency_key.clone(),
             })
         }
-        ApprovalStatus::Pending | ApprovalStatus::Approved => Ok(Resolve::StillWaiting),
-        // The action was attempted but its outcome is unknown: the
-        // step waits for a human to reconcile it against the
-        // supplier instead of failing as if it had not happened.
-        ApprovalStatus::NeedsReview => Ok(Resolve::Unknown(format!(
-            "审批 {id} 的外部执行结果不明，需要人工对账"
+        ActionEffect::Waiting => Ok(Resolve::StillWaiting),
+        // Attempted, outcome unknown: the step waits for a human to
+        // reconcile it against the supplier instead of failing as if it
+        // had not happened.
+        ActionEffect::Uncertain => Ok(Resolve::Unknown(format!(
+            "审批 {id} 的外部执行结果不明（{}），需要人工对账：核实后用 `hatch approvals settle {id}` 说明是否已生效",
+            approval.status.as_str()
         ))),
-        ApprovalStatus::Rejected => Ok(Resolve::Rejected(format!("审批 {id} 已被拒绝"))),
-        ApprovalStatus::Expired => Ok(Resolve::Rejected(format!("审批 {id} 已过期"))),
-        ApprovalStatus::Invalidated => Ok(Resolve::Rejected(format!("审批 {id} 已随计划版本失效"))),
-        // A failed approval carries its executor's error in the
-        // note: the step failure names the reason (e.g. a time-slot
-        // conflict), so the failure classifier can route it to a
-        // human instead of failing the task on a bare "执行失败".
-        ApprovalStatus::Failed => Ok(Resolve::Rejected(format!(
+        ActionEffect::NotRun => Ok(Resolve::Rejected(not_run(id, &approval))),
+    }
+}
+
+/// Why an approval that ran nothing ended. A failed approval carries
+/// its executor's error in the note: the step failure names the reason
+/// (e.g. a time-slot conflict), so the failure classifier can route it
+/// to a human instead of failing the task on a bare "执行失败".
+fn not_run(id: &str, approval: &hatch_policy::Approval) -> String {
+    match approval.status {
+        ApprovalStatus::Rejected => format!("审批 {id} 已被拒绝"),
+        ApprovalStatus::Expired => format!("审批 {id} 已过期"),
+        ApprovalStatus::Invalidated => format!("审批 {id} 已随计划版本失效"),
+        _ => format!(
             "审批 {id} 执行失败{}",
             if approval.note.is_empty() {
                 String::new()
             } else {
                 format!("：{}", approval.note)
             }
-        ))),
+        ),
     }
 }
 
@@ -660,18 +734,55 @@ enum Settle {
         approval_id: String,
     },
     Failed(String),
+    /// The call was answered by an approval this step does not own (it
+    /// holds another plan step, or ran outside any): its receipt is not
+    /// this step's, so the step is neither done nor retried on its own.
+    Held(String),
+    /// Attempted, and what it did is unknown: held for reconciliation.
     Unknown {
-        approval_id: String,
+        approval_id: Option<String>,
+        reason: String,
     },
 }
 
-/// Interpret a [`dispatch_call`] result. When an approval id is present the
-/// approval queue is the source of truth (not the message prefix).
-fn settle_dispatched(db: &Db, result: &hatch_tools::DispatchResult) -> Result<Settle> {
+/// What a dispatched step did. Through an approval, the approval and its
+/// ledger entry decide, read with the shared rule; otherwise the facts
+/// dispatch recorded do ([`DispatchFacts::effect`]). The reply text only
+/// supplies the output and the error message.
+///
+/// An approval answers only for the step it was proposed under
+/// (`step` is this one's scope and id): one held by another step, or one
+/// that ran outside any plan step and was found again, never completes
+/// this step with its receipt.
+fn settle_dispatched(
+    db: &Db,
+    result: &hatch_tools::DispatchResult,
+    facts: &DispatchFacts,
+    execution: Option<&str>,
+    step: (&str, &str),
+) -> Result<Settle> {
     if let Some(id) = &result.approval_id {
         let approval = ApprovalQueue::new(db).get(id)?;
-        return Ok(match approval.status {
-            ApprovalStatus::Executed => {
+        let effect = hatch_policy::action_effect(db, &approval)?;
+        match StepClaims::new(db).for_approval(id)? {
+            Some(owner) if (owner.scope.as_str(), owner.step_id.as_str()) != step => {
+                return Ok(Settle::Held(format!(
+                    "审批 {id} 属于计划步骤 {}，不能用来完成本步骤；本步骤未执行，请人工确认",
+                    owner.step_id
+                )));
+            }
+            None if matches!(facts.outcome, DispatchOutcome::AlreadyHandled(_))
+                && matches!(effect, ActionEffect::Applied | ActionEffect::Uncertain) =>
+            {
+                return Ok(Settle::Held(format!(
+                    "同一操作此前已在本计划步骤之外执行（审批 {id}，{}），本步骤未重复执行；请人工确认它是否已完成本步骤",
+                    approval.status.as_str()
+                )));
+            }
+            _ => {}
+        }
+        return Ok(match effect {
+            ActionEffect::Applied => {
                 let out = ActionLedger::new(db)
                     .result(&approval.idempotency_key)?
                     .unwrap_or_else(|| result.content.clone());
@@ -680,25 +791,200 @@ fn settle_dispatched(db: &Db, result: &hatch_tools::DispatchResult) -> Result<Se
                     receipt: Some(approval.idempotency_key.clone()),
                 }
             }
-            ApprovalStatus::Pending | ApprovalStatus::Approved => Settle::Queued {
+            ActionEffect::Waiting => Settle::Queued {
                 approval_id: id.clone(),
             },
             // Attempted, outcome unknown: the step waits for human
             // reconciliation — it did not fail, and nothing retries it.
-            ApprovalStatus::NeedsReview => Settle::Unknown {
-                approval_id: id.clone(),
+            ActionEffect::Uncertain => Settle::Unknown {
+                approval_id: Some(id.clone()),
+                reason: format!(
+                    "外部执行结果不明，需要人工对账；不会自动重复操作（核实后用 `hatch approvals settle {id}` 说明是否已生效）"
+                ),
             },
-            ApprovalStatus::Rejected => Settle::Failed(format!("审批 {id} 已被拒绝")),
-            ApprovalStatus::Expired => Settle::Failed(format!("审批 {id} 已过期")),
-            ApprovalStatus::Invalidated => Settle::Failed(format!("审批 {id} 已随计划版本失效")),
-            ApprovalStatus::Failed => Settle::Failed(format!("审批 {id} 执行失败")),
+            ActionEffect::NotRun => Settle::Failed(not_run(id, &approval)),
         });
     }
-    if let Some(error) = result.content.strip_prefix("ERROR: ") {
-        return Ok(Settle::Failed(error.to_string()));
+    if facts.effect.uncertain() {
+        let how = match execution {
+            Some(e) => format!("（核实后用 `hatch approvals settle {e}` 说明是否已生效）"),
+            None => String::new(),
+        };
+        return Ok(Settle::Unknown {
+            approval_id: None,
+            reason: format!("外部执行结果不明，需要人工对账；不会自动重复操作{how}"),
+        });
     }
-    Ok(Settle::Done {
-        output: result.content.clone(),
-        receipt: None,
+    Ok(match facts.outcome {
+        DispatchOutcome::Executed | DispatchOutcome::Discovered | DispatchOutcome::Intercepted => {
+            Settle::Done {
+                output: result.content.clone(),
+                receipt: None,
+            }
+        }
+        // Nothing ran, or it failed with nothing changed.
+        _ => {
+            let text = result.content.trim();
+            Settle::Failed(text.strip_prefix("ERROR: ").unwrap_or(text).to_string())
+        }
     })
+}
+
+/// What the execution holding a step got to, read with the shared rule: a
+/// claim held through an approval follows the approval; one carried out
+/// directly is what it recorded.
+fn resolve_held(db: &Db, held: &StepClaim, step: &crate::plan::PlanStep) -> Result<Resolve> {
+    if !held.blocked_by.is_empty() && match_blocker(db, &held.blocked_by, step)? != ActionMatch::Same {
+        return Ok(Resolve::Unknown("无法确认原操作与当前步骤一致，需核对后再继续".into()));
+    }
+    if !held.approval_id.is_empty() {
+        match ApprovalQueue::new(db).get(&held.approval_id) {
+            Ok(_) => return resolve_awaiting(db, Some(&held.approval_id)),
+            Err(hatch_core::Error::NotFound(_)) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    let subject = hatch_tools::execution::settle_subject(held);
+    Ok(match held.status {
+        // A user accepted the operation the step waited on as covering it.
+        ClaimStatus::Done if held.approval_id.is_empty() && !held.blocked_by.is_empty() => {
+            Resolve::Done {
+                result: String::new(),
+                receipt: format!("covered:{}", held.blocked_by),
+            }
+        }
+        ClaimStatus::Done if held.approval_id.is_empty() => Resolve::Done {
+            result: String::new(),
+            receipt: format!("execution:{}", held.execution_id),
+        },
+        // Nothing ran for the step: it waits on the identical operation
+        // carried out outside it, and is never retried on its own.
+        ClaimStatus::Blocked => {
+            let operation = held.blocked_by.as_str();
+            let named = hatch_tools::execution::execution_of_intent(operation).unwrap_or(operation);
+            let state = hatch_policy::step_claims::blocker_state(&db.conn(), operation)?;
+            Resolve::Unknown(match state {
+                hatch_policy::Blocker::Applied => format!(
+                    "该步骤未执行：同一操作 {named} 已在本步骤之外生效，再执行会重复生效。若它已完成本步骤，用 `hatch approvals settle {} applied` 记为完成；若确需再做一次，请修订计划",
+                    held.execution_id
+                ),
+                _ => format!(
+                    "该步骤未执行：同一操作 {named} 的结果尚未确定；先核实并对账它（`hatch approvals settle {named} applied|not-applied`），确认未生效后本步骤才会执行"
+                ),
+            })
+        }
+        ClaimStatus::Claimed => Resolve::Unknown(format!(
+            "该步骤正由 {} 执行（执行 {}），尚未报告结果；不会重复执行。若执行进程已不在，用 `hatch approvals settle {subject} --interrupted` 标记后再对账",
+            held.owner, held.execution_id
+        )),
+        _ => Resolve::Unknown(format!(
+            "该步骤已由 {} 执行，结果尚未确定；不会重复执行，核实后用 `hatch approvals settle {subject}` 说明是否已生效",
+            held.owner
+        )),
+    })
+}
+
+enum Flow {
+    /// The step is done: go on to the next one.
+    Next,
+    /// The run stops here.
+    Stop(RunOutcome),
+}
+
+/// The step a run is at, for recording what resolved it.
+struct StepAt<'a, 'd> {
+    deps: &'a RunDeps<'d>,
+    plan: &'a crate::plan::Plan,
+    step: &'a crate::plan::PlanStep,
+    idx: usize,
+    now: &'a Timestamp,
+}
+
+impl StepAt<'_, '_> {
+    /// Record what resolved the step, the same way whichever path found
+    /// it: done → executed and checked; still waiting → paused (recorded
+    /// as waiting when `wait` gives the message, i.e. when the step was
+    /// not already recorded so); unknown → needs a human; ended without
+    /// running → failed, classified.
+    fn apply(
+        &self,
+        resolved: Resolve,
+        approval_id: Option<&str>,
+        wait: Option<&str>,
+        outcomes: &mut Vec<StepOutcome>,
+    ) -> Result<Flow> {
+        let (deps, plan, step, idx, now) = (self.deps, self.plan, self.step, self.idx, self.now);
+        let plan_id = plan.id.as_str();
+        let version = plan.version as i64;
+        let store = PlanStore::new(deps.db);
+        let verification_store = VerificationStore::with_fence(deps.db, deps.lease_fence.clone());
+        match resolved {
+            Resolve::Done { result, receipt } => {
+                verification_store.executed(&crate::verification::Executed {
+                    owner: plan_id,
+                    version,
+                    step: &step.id,
+                    output: &result,
+                    receipt: &receipt,
+                    approval: approval_id.unwrap_or(""),
+                    now,
+                })?;
+                let checked = crate::completion::finish(deps, plan, step, idx, now)?;
+                let done = checked.status == StepStatus::Done;
+                outcomes.push(checked);
+                Ok(if done {
+                    Flow::Next
+                } else {
+                    Flow::Stop(RunOutcome::StoppedOnFailure)
+                })
+            }
+            Resolve::StillWaiting => {
+                let message = wait.unwrap_or("等待审批");
+                if let (Some(message), Some(id)) = (wait, approval_id) {
+                    verification_store.waiting(plan_id, version, &step.id, id, now)?;
+                    store.record_step(plan_id, idx, StepStatus::AwaitingApproval, message, Some(id), now)?;
+                }
+                outcomes.push(StepOutcome::plain(
+                    step.id.clone(),
+                    StepStatus::AwaitingApproval,
+                    message.into(),
+                    approval_id.map(str::to_string),
+                ));
+                Ok(Flow::Stop(RunOutcome::PausedAwaitingApproval))
+            }
+            Resolve::Unknown(detail) => {
+                store.record_step_classified(
+                    plan_id,
+                    idx,
+                    StepStatus::Failed,
+                    &detail,
+                    None,
+                    Some(crate::FailureKind::NeedsHuman),
+                    now,
+                )?;
+                outcomes.push(StepOutcome {
+                    ambiguous: true,
+                    ..StepOutcome::failed(step.id.clone(), detail, crate::FailureKind::NeedsHuman)
+                });
+                Ok(Flow::Stop(RunOutcome::StoppedOnFailure))
+            }
+            Resolve::Rejected(detail) => {
+                // Task 6: a rejected / expired / invalidated approval is
+                // needs-human, never a silent retry — the classifier
+                // reads it off the detail.
+                let kind = crate::failure::classify_failure(&detail, false);
+                store.record_step_classified(
+                    plan_id,
+                    idx,
+                    StepStatus::Failed,
+                    &detail,
+                    None,
+                    Some(kind),
+                    now,
+                )?;
+                outcomes.push(StepOutcome::failed(step.id.clone(), detail, kind));
+                Ok(Flow::Stop(RunOutcome::StoppedOnFailure))
+            }
+        }
+    }
 }

@@ -11,7 +11,7 @@ use hatch_agent::{Agent, AgentConfig, RunOptions, SessionStore, StopReason};
 use hatch_core::time::fmt_local;
 use hatch_core::Error;
 use hatch_policy::{AttentionPolicy, Gatekeeper, PolicyConfig};
-use hatch_scheduler::{JobContext, JobHandler, JobOutcome};
+use hatch_scheduler::{JobContext, JobHandler, JobOutcome, JobStore};
 use hatch_tools::{ExecutorRegistry, Registry};
 use std::sync::Arc;
 
@@ -62,16 +62,7 @@ impl JobHandler for PromptWorker {
         let router = make_router(&self.router)
             .map_err(|why| Error::Config(format!("{why}，无法执行定时任务")))?;
         let gate = Gatekeeper::scoped(self.policy.clone(), scope_classes(&ctx.job.scope)?);
-        let sessions = SessionStore::new(ctx.db);
-        let title = format!("scheduled:{}", ctx.job.name);
-        let session = match sessions
-            .list(false, 200)?
-            .into_iter()
-            .find(|s| s.title == title)
-        {
-            Some(s) => s.id,
-            None => sessions.create(&title, &ctx.now)?,
-        };
+        let session = job_session(ctx)?;
         let agent = Agent {
             db: ctx.db,
             router: &router,
@@ -86,12 +77,21 @@ impl JobHandler for PromptWorker {
                 max_tokens: self.max_tokens,
                 skills: self.skills.clone(),
                 skill_tools: self.skill_tools.clone(),
-                origin: Some(format!("scheduled:{}", ctx.job.name)),
+                // Each firing is an operation of its own: what yesterday's
+                // run did never stands for what today's is asked to do,
+                // while the conversation (and its history) is shared. A
+                // retry of a firing carries on its operation (recorded by
+                // the engine, see `JobContext::operation`).
+                origin: Some(hatch_core::ids::run_origin(
+                    &format!("scheduled:{}", ctx.job.name),
+                    &ctx.operation()?,
+                )),
                 system_note: Some(
                     "你正在执行一个定时任务：用户不在场，你的回答会作为任务结果保存并按任务设置送达。不要向用户提问；不确定的事直接说明。超出授权范围的对外动作会进入审批队列，不要声称已经完成。".into(),
                 ),
-                date_check: true,
-                // The trigger-time line is not a date the user asked for.
+                // The trigger-time line is not a date the user asked for:
+                // checks of the model's actions against the user's words
+                // read this (none is on until T10b replaces DateGuard).
                 request_text: Some(request),
                 ..AgentConfig::default()
             },
@@ -130,6 +130,28 @@ impl JobHandler for PromptWorker {
         deliver(ctx.db, &self.attention, ctx.job, &summary, &out_id, &ctx.now)?;
         Ok(JobOutcome::Done { summary })
     }
+}
+
+/// The conversation every run of the job shares: the one bound to the
+/// job, so what its runs did is found again however many other
+/// conversations exist. A job from before conversations were bound gets
+/// its newest conversation titled for it; a job whose conversation is
+/// gone gets a new one. Either way it is bound from then on.
+fn job_session(ctx: &JobContext<'_>) -> hatch_core::Result<String> {
+    let jobs = JobStore::new(ctx.db);
+    let sessions = SessionStore::new(ctx.db);
+    if let Some(bound) = jobs.conversation(&ctx.job.id)? {
+        if sessions.exists(&bound)? {
+            return Ok(bound);
+        }
+    }
+    let title = format!("scheduled:{}", ctx.job.name);
+    let session = match sessions.latest_with_title(&title, &ctx.now)? {
+        Some(id) => id,
+        None => sessions.create(&title, &ctx.now)?,
+    };
+    jobs.bind_conversation(&ctx.job.id, &session)?;
+    Ok(session)
 }
 
 #[cfg(test)]

@@ -4,7 +4,10 @@ use hatch_core::{Error, Result};
 use hatch_tools::verification::{EvidenceCheck, Verdict};
 use serde::{Deserialize, Serialize};
 
-pub use crate::verification_store::{Executed, ExecutionRecord, LeaseFence, VerificationStore};
+pub use crate::verification_store::{
+    DirectBegin, Executed, ExecutionRecord, LeaseFence, OpenIntent, Replay, VerificationStore,
+    CONTRACT_ORIGIN, RECONCILED_APPLIED,
+};
 pub use hatch_tools::verification::{
     EffectState, EvidenceCheck as Check, Layer, Verdict as CheckVerdict,
 };

@@ -12,7 +12,16 @@
 //!   replay of the old receipt);
 //! * unaffected steps are left entirely alone — a done step keeps its
 //!   status, output and receipt, and the executor skips it, so no
-//!   completed side effect ever runs twice because of a replan;
+//!   completed side effect ever runs twice because of a replan. Their
+//!   operations move to the new version under their own identity
+//!   ([`PlanStore::bump_version_changing`]): a step another entry point
+//!   carried out, one still running, and one whose effect is unknown are
+//!   all still held under the new version, never dispatched again; only
+//!   an approval still waiting is voided, to be proposed again once the
+//!   new version is approved;
+//! * an affected step whose effect is running or unknown is refused, and
+//!   nothing moves: it is reconciled first, so a redo never races or
+//!   repeats an effect nobody has accounted for;
 //! * the approved snapshot is cleared and the plan returns to
 //!   `pending_approval`, so the new version needs a fresh approval
 //!   round (the §10.2 rule: a changed plan is never executed on the
@@ -138,6 +147,19 @@ pub fn replan_local(
     reason: &str,
     now: &Timestamp,
 ) -> Result<PlanDiff> {
+    // One transaction: a refused step, or any failure, leaves the plan
+    // at the version the caller expected with nothing moved.
+    db.transaction(|_| replan_in(db, plan_id, expected_version, affected, reason, now))
+}
+
+fn replan_in(
+    db: &Db,
+    plan_id: &str,
+    expected_version: u64,
+    affected: &[ReplanStep],
+    reason: &str,
+    now: &Timestamp,
+) -> Result<PlanDiff> {
     let store = PlanStore::new(db);
     let plan = store
         .get(plan_id)?
@@ -164,8 +186,11 @@ pub fn replan_local(
         }
     }
     // The version bump is conditional on the expected version, so two
-    // replans racing on the same version cannot both win.
-    let bumped = store.bump_version(plan_id, expected_version, now)?;
+    // replans racing on the same version cannot both win. It carries the
+    // unaffected steps' operations to the new version and refuses an
+    // affected step whose effect is running or unknown.
+    let changed: Vec<String> = affected.iter().map(|a| a.step_id.clone()).collect();
+    let bumped = store.bump_version_changing(plan_id, expected_version, &changed, now)?;
     let to_version = bumped.version;
     let mut changes: Vec<StepChange> = Vec::new();
     let mut first_reset: Option<String> = None;
@@ -228,7 +253,9 @@ fn step_kept_detail(step: &PlanStep) -> String {
         StepStatus::Done => "已完成，回执保留，本次不动".to_string(),
         StepStatus::Pending => "未执行，本次不动".to_string(),
         StepStatus::Failed => "已失败，本次不动（失败原因见步骤记录）".to_string(),
-        StepStatus::AwaitingApproval => "等待审批中，本次不动".to_string(),
+        StepStatus::AwaitingApproval => {
+            "定义不变；原审批随旧版本失效，新版本批准后重新提交审批".to_string()
+        }
     }
 }
 

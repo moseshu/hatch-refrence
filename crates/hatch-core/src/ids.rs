@@ -43,6 +43,29 @@ pub fn random_id(prefix: &str) -> String {
     format!("{prefix}_{}", &digest(&[&seed])[..16])
 }
 
+/// Separator between a recurring origin (a scheduled job, say) and one run
+/// of it: `scheduled:daily#run:r1`. Each run is an operation of its own;
+/// what one run did never stands for what the next one is asked to do.
+pub const RUN_MARK: &str = "#run:";
+
+/// The origin of run `run` of the recurring origin `base`.
+pub fn run_origin(base: &str, run: &str) -> String {
+    format!("{base}{RUN_MARK}{run}")
+}
+
+/// `origin` without the run it names, if any (see [`RUN_MARK`]).
+pub fn origin_base(origin: &str) -> &str {
+    origin.split_once(RUN_MARK).map_or(origin, |(base, _)| base)
+}
+
+/// Whether two origins of work in one conversation are the same run: the
+/// same origin, or two origins neither of which names a run (a chat turn
+/// and a later wake-up of the same conversation, say). Runs of a recurring
+/// origin are distinct from each other and from everything else.
+pub fn same_run(a: &str, b: &str) -> bool {
+    a == b || (!a.contains(RUN_MARK) && !b.contains(RUN_MARK))
+}
+
 #[cfg(test)]
 #[path = "../tests/unit/ids.rs"]
 mod tests;

@@ -36,6 +36,10 @@ pub enum Error {
     /// stays false): a retry could duplicate the side effect.
     #[error("outcome unknown: {0}")]
     UnknownOutcome(String),
+    /// The action ran and part of it took effect: some items landed,
+    /// others did not. Never safe to replay as a whole.
+    #[error("partially applied: {0}")]
+    PartiallyApplied(String),
     /// Refused right before the effect, with nothing sent: the executor's
     /// last check found that what was approved may no longer be current
     /// (a definition, an identity or a trust record changed after the
@@ -82,6 +86,7 @@ impl Error {
             Error::Cancelled(_) => "cancelled",
             Error::QuotaExceeded(_) => "quota_exceeded",
             Error::UnknownOutcome(_) => "unknown_outcome",
+            Error::PartiallyApplied(_) => "partially_applied",
             Error::NotAttempted { .. } => "not_attempted",
             Error::Connector(_) => "connector",
             Error::Config(_) => "config",

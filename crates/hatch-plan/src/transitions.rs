@@ -3,13 +3,19 @@
 //! Kept separate from [`crate::store`] so each file stays small. These are
 //! the methods that change a plan's status: approve / reject / cancel /
 //! edit (which re-requires approval) / deviation flagging / run bookkeeping.
+//!
+//! Every change to what a plan authorizes commits a new version through
+//! [`PlanStore::bump_version_changing`], which moves the plan's step
+//! operations to it in the same transaction: an edit, a local replan and
+//! a task command all go through it, so no entry point can change a plan
+//! without voiding what the old version authorized.
 
 use crate::failure::FailureKind;
 use crate::plan::{Plan, PlanStatus, StepEdit, StepStatus};
 use crate::store::PlanStore;
 use hatch_core::time::{to_rfc3339, Timestamp};
 use hatch_core::{Error, Result};
-use hatch_policy::ApprovalStatus;
+use hatch_policy::{plan_scope, ApprovalStatus, ClaimStatus, StepClaims};
 use hatch_store::{params, DbResultExt};
 
 impl<'a> PlanStore<'a> {
@@ -106,38 +112,85 @@ impl<'a> PlanStore<'a> {
         Ok(self.get(id)?.unwrap())
     }
 
+    /// §10.2: commit a new plan version that changes no step's
+    /// definition (see [`bump_version_changing`](Self::bump_version_changing)).
+    pub fn bump_version(&self, id: &str, expected: u64, now: &Timestamp) -> Result<Plan> {
+        self.bump_version_changing(id, expected, &[], now)
+    }
+
     /// §10.2: commit a new plan version, but only when the caller
     /// expected the current one — one conditional UPDATE, so two
     /// commands racing on the same expected version cannot both win.
-    /// The caller invalidates the old version's approvals and records
-    /// the command; this only moves the version.
-    pub fn bump_version(&self, id: &str, expected: u64, now: &Timestamp) -> Result<Plan> {
-        let plan = self
-            .get(id)?
-            .ok_or_else(|| Error::NotFound(format!("plan {id} 不存在")))?;
-        if plan.status.is_terminal() {
-            return Err(Error::Invalid(format!(
-                "plan {} 处于 {}，不能变更版本",
-                id,
-                plan.status.as_str()
-            )));
-        }
-        let changed = self
-            .db
-            .conn()
-            .execute(
-                "UPDATE plans SET version = version + 1, updated_at = ?2 WHERE id = ?1 AND version = ?3",
-                params![id, to_rfc3339(now), expected as i64],
-            )
-            .db()?;
-        if changed == 0 {
-            return Err(Error::Invalid(format!(
-                "plan {} 的版本已是 v{}，不是期望的 v{}（版本已推进，指令过期）",
-                id, plan.version, expected
-            )));
-        }
-        self.get(id)?
-            .ok_or_else(|| Error::NotFound(format!("plan {id} 不存在")))
+    ///
+    /// Every plan change that affects what may run goes through here, so
+    /// the authorization version and the operations it covers move
+    /// together, in one transaction
+    /// ([`StepClaims::advance`](hatch_policy::StepClaims::advance)):
+    /// approvals still waiting under the old version are voided (and a
+    /// plan step waiting on one goes back to pending, to be proposed
+    /// again under the new version); a step not in `changed` keeps its
+    /// operation — done, running or unknown — under its own identity, so
+    /// it is never carried out again because of the new version; a step
+    /// in `changed` is carried out afresh, and is refused while its old
+    /// effect is running or unknown. The caller changes the steps and
+    /// records the command.
+    pub fn bump_version_changing(
+        &self,
+        id: &str,
+        expected: u64,
+        changed: &[String],
+        now: &Timestamp,
+    ) -> Result<Plan> {
+        self.db.transaction(|_| {
+            let plan = self
+                .get(id)?
+                .ok_or_else(|| Error::NotFound(format!("plan {id} 不存在")))?;
+            if plan.status.is_terminal() {
+                return Err(Error::Invalid(format!(
+                    "plan {} 处于 {}，不能变更版本",
+                    id,
+                    plan.status.as_str()
+                )));
+            }
+            let bumped = self
+                .db
+                .conn()
+                .execute(
+                    "UPDATE plans SET version = version + 1, updated_at = ?2 WHERE id = ?1 AND version = ?3",
+                    params![id, to_rfc3339(now), expected as i64],
+                )
+                .db()?;
+            if bumped == 0 {
+                return Err(Error::Invalid(format!(
+                    "plan {} 的版本已是 v{}，不是期望的 v{}（版本已推进，指令过期）",
+                    id, plan.version, expected
+                )));
+            }
+            let to = expected + 1;
+            let advanced = StepClaims::new(self.db).advance(
+                &plan_scope(id),
+                expected as i64,
+                to as i64,
+                changed,
+                now,
+            )?;
+            for approval in &advanced.voided {
+                self.release_approval(approval, now)?;
+            }
+            if !advanced.carried.is_empty() || !advanced.voided.is_empty() {
+                self.db.audit(
+                    &format!("plan:{id}"),
+                    "plan_version_advanced",
+                    &format!(
+                        "计划 v{expected} → v{to}：沿用步骤 {}（原执行身份与回执不变）；失效审批 {}",
+                        if advanced.carried.is_empty() { "无".to_string() } else { advanced.carried.join("、") },
+                        if advanced.voided.is_empty() { "无".to_string() } else { advanced.voided.join("、") },
+                    ),
+                )?;
+            }
+            self.get(id)?
+                .ok_or_else(|| Error::NotFound(format!("plan {id} 不存在")))
+        })
     }
 
     /// Reject a plan (from draft / pending / needs-reapproval / approved).
@@ -201,9 +254,8 @@ impl<'a> PlanStore<'a> {
         Ok(self.get(id)?.unwrap())
     }
 
-    /// Edit one step. An approved / needs-reapproval plan drops back to
-    /// `pending_approval` and its approved snapshot is cleared — editing
-    /// always re-requires approval. A draft stays a draft.
+    /// Edit one step (see [`edit_step_at`](Self::edit_step_at)), at
+    /// whatever version the plan is now.
     pub fn edit_step(
         &self,
         id: &str,
@@ -211,9 +263,49 @@ impl<'a> PlanStore<'a> {
         edit: StepEdit,
         now: &Timestamp,
     ) -> Result<Plan> {
+        self.edit_step_at(id, step_id, edit, None, now)
+    }
+
+    /// Edit one step, in one transaction. The edit commits a new plan
+    /// version ([`bump_version_changing`](Self::bump_version_changing),
+    /// conditional on `expected` when given, else on the version read):
+    /// nothing proposed or approved under the old version can run under
+    /// the new one, and the other steps keep their operations. The edited
+    /// step starts over — its status, output and approval reference are
+    /// cleared, so no earlier receipt is ever read as the new definition's
+    /// — and an edit is refused while its old effect is running or
+    /// unknown, or after it took effect (redoing a done step is a replan).
+    /// An approved / needs-reapproval plan drops back to
+    /// `pending_approval` and its approved snapshot is cleared — editing
+    /// always re-requires approval. A draft stays a draft.
+    pub fn edit_step_at(
+        &self,
+        id: &str,
+        step_id: &str,
+        edit: StepEdit,
+        expected: Option<u64>,
+        now: &Timestamp,
+    ) -> Result<Plan> {
+        self.db.transaction(|_| self.edit_step_in(id, step_id, edit, expected, now))
+    }
+
+    fn edit_step_in(
+        &self,
+        id: &str,
+        step_id: &str,
+        edit: StepEdit,
+        expected: Option<u64>,
+        now: &Timestamp,
+    ) -> Result<Plan> {
         let plan = self
             .get(id)?
             .ok_or_else(|| Error::NotFound(format!("plan {id} 不存在")))?;
+        if let Some(v) = expected.filter(|v| *v != plan.version) {
+            return Err(Error::Invalid(format!(
+                "plan {} 的版本已是 v{}，不是期望的 v{}（版本已推进，指令过期）",
+                id, plan.version, v
+            )));
+        }
         if matches!(plan.status, PlanStatus::Executing | PlanStatus::Completed) {
             return Err(Error::Invalid(format!(
                 "plan {} 处于 {}，不能编辑（先取消）",
@@ -233,6 +325,20 @@ impl<'a> PlanStore<'a> {
             .iter()
             .position(|s| s.id == step_id)
             .ok_or_else(|| Error::NotFound(format!("plan {id} 中没有步骤 {step_id}")))?;
+        // A step that already took effect is not rewritten: the receipt
+        // answers for the definition that ran. Redoing it is a replan.
+        let took_effect = plan.steps[idx].status == StepStatus::Done
+            || StepClaims::new(self.db)
+                .effective_step(&plan_scope(id), plan.version as i64, step_id)?
+                .is_some_and(|c| c.status == ClaimStatus::Done);
+        if took_effect {
+            return Err(Error::Invalid(format!(
+                "步骤 {step_id} 已执行完成，不能编辑；如需按新内容重做，请重规划该步骤"
+            )));
+        }
+        // The new version: the other steps keep their operations; this
+        // one is refused while its old effect is running or unknown.
+        self.bump_version_changing(id, plan.version, &[step_id.to_string()], now)?;
         let mut step = plan.steps[idx].clone();
         if let Some(t) = edit.tool {
             step.tool = t;
@@ -252,10 +358,14 @@ impl<'a> PlanStore<'a> {
         if let Some(r) = edit.risk {
             step.risk = r;
         }
+        // The new definition starts over: nothing an earlier attempt left
+        // on the row (a waiting approval, a failure, an output) answers
+        // for it.
         self.db
             .conn()
             .execute(
-                "UPDATE plan_steps SET title = ?3, tool = ?4, arguments = ?5, files = ?6, expected = ?7, risk = ?8, updated_at = ?9 WHERE plan_id = ?1 AND idx = ?2",
+                "UPDATE plan_steps SET title = ?3, tool = ?4, arguments = ?5, files = ?6, expected = ?7, risk = ?8, updated_at = ?9, \
+                 status = 'pending', output = '', approval_id = '', failure_kind = '' WHERE plan_id = ?1 AND idx = ?2",
                 params![
                     id,
                     idx as i64,
@@ -283,7 +393,12 @@ impl<'a> PlanStore<'a> {
         self.db.audit(
             &format!("plan:{id}"),
             "plan_edited",
-            &format!("编辑步骤 {step_id}，计划回到 {}", new_status.as_str()),
+            &format!(
+                "编辑步骤 {step_id}，计划 v{} → v{}，回到 {}",
+                plan.version,
+                plan.version + 1,
+                new_status.as_str()
+            ),
         )?;
         // Edited plans re-enter the queue: approving the old version must
         // not approve the new one. Submitting a fresh entry rejects the
@@ -359,6 +474,26 @@ impl<'a> PlanStore<'a> {
             "plan_completed",
             "计划全部步骤执行完毕",
         )?;
+        Ok(())
+    }
+
+    /// An approval a step was waiting on was reconciled as not applied:
+    /// a step that still refers to it (waiting on it, or failed on it)
+    /// goes back to pending, so a resumed run carries it out again instead
+    /// of waiting on the old approval. A step referring to another
+    /// approval (a newer attempt) is left alone.
+    pub fn release_approval(&self, approval_id: &str, now: &Timestamp) -> Result<()> {
+        if approval_id.is_empty() {
+            return Ok(());
+        }
+        self.db
+            .conn()
+            .execute(
+                "UPDATE plan_steps SET status = 'pending', approval_id = '', failure_kind = '', updated_at = ?2 \
+                 WHERE approval_id = ?1 AND status IN ('awaiting_approval', 'failed')",
+                params![approval_id, to_rfc3339(now)],
+            )
+            .db()?;
         Ok(())
     }
 

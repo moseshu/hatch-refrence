@@ -335,7 +335,7 @@ impl ActionExecutor for CreateEventExecutor {
             .into_iter()
             .find(|e| e.uid != p.uid);
         if let Some(e) = clash {
-            return Err(Error::Invalid(format!(
+            return Err(Error::not_attempted(format!(
                 "时段冲突：{}–{} 已有日程《{}》，不会重复建日程；请另选时间",
                 hatch_core::time::to_rfc3339(&e.starts_at),
                 hatch_core::time::to_rfc3339(&e.ends_at),
@@ -438,6 +438,22 @@ pub fn execute_approved_with(
     now: &Timestamp,
     cancel: Option<&CancelToken>,
 ) -> Result<ExecOutcome> {
+    let outcome = execute_approved_inner(db, reg, approval_id, now, cancel)?;
+    // The plan step this approval holds records what its action did, read
+    // from the approval and its ledger entry with the shared rule (an
+    // error reply is uncertain, not done; a refusal before the attempt
+    // frees the step).
+    hatch_policy::StepClaims::new(db).settle_from_approval(approval_id, now)?;
+    Ok(outcome)
+}
+
+fn execute_approved_inner(
+    db: &Db,
+    reg: &ExecutorRegistry,
+    approval_id: &str,
+    now: &Timestamp,
+    cancel: Option<&CancelToken>,
+) -> Result<ExecOutcome> {
     if let Some(c) = cancel {
         c.check()?;
     }
@@ -463,6 +479,12 @@ pub fn execute_approved_with(
         q.mark_failed(approval_id, "no executor configured", now)?;
         return Ok(ExecOutcome::Failed(format!("no executor for {}", a.kind)));
     };
+    // An approval proposed under a plan step carries that plan version's
+    // authority, checked once more right before the effect: a plan that
+    // changed or lost its approval since voids it, whoever runs it.
+    if let Some(why) = hatch_policy::step_claims::void_if_stale(db, approval_id, now)? {
+        return Ok(ExecOutcome::Invalidated(format!("授权依据已失效：{why}")));
+    }
     hatch_core::audit::json("executor.payload", &a.payload);
     let ledger = ActionLedger::new(db);
     let ctx = ExecContext {
@@ -477,14 +499,52 @@ pub fn execute_approved_with(
     // the ledger keeps its own outcome below.
     let attempted = matches!(
         ledger.status(&a.idempotency_key)?.as_deref(),
-        Some("done" | "in_progress")
+        Some("done" | "reported_error" | "in_progress")
     );
     if !attempted {
         if let Some(outcome) = apply_version_gate(db, &a, version_gate(&*exec, &a.payload, &ctx), now)? {
             return Ok(outcome);
         }
     }
-    match ledger.begin(&a.idempotency_key, &a.kind, now)? {
+    // Final admission, after everything that may take time or read the
+    // outside (the version gate above): in one transaction, the approval
+    // must still be approved, the plan version it was proposed under must
+    // still authorize it, and the attempt is recorded on the ledger. A
+    // plan that changed or lost its approval while the gate ran voids the
+    // approval here, before anything is sent. Once the transaction commits
+    // the attempt is the executor's: a cancellation from then on is the
+    // executor's to honour and report, and a process lost from then on
+    // leaves the ledger `in_progress`, which a later run reads as unknown
+    // (needs review), never as "not sent".
+    if let Some(c) = cancel {
+        c.check()?;
+    }
+    let admitted = db.transaction(|_| {
+        let current = q.get(approval_id)?;
+        if current.status != ApprovalStatus::Approved {
+            return Ok(Err(current.status));
+        }
+        if let Some(why) = hatch_policy::step_claims::void_if_stale(db, approval_id, now)? {
+            return Ok(Ok(Err(why)));
+        }
+        Ok(Ok(Ok(ledger.begin(&a.idempotency_key, &a.kind, now)?)))
+    })?;
+    let state = match admitted {
+        Ok(Ok(state)) => state,
+        Ok(Err(why)) => return Ok(ExecOutcome::Invalidated(format!("授权依据已失效：{why}"))),
+        Err(ApprovalStatus::Invalidated) => {
+            return Ok(ExecOutcome::Invalidated(format!(
+                "approval {approval_id} was invalidated before it ran"
+            )))
+        }
+        Err(status) => {
+            return Err(Error::Invalid(format!(
+                "approval {approval_id} is {}, not approved",
+                status.as_str()
+            )))
+        }
+    };
+    match state {
         LedgerState::AlreadyDone(r) => {
             q.mark_executed(approval_id, &format!("already done earlier: {r}"), now)?;
             Ok(ExecOutcome::AlreadyDone(r))
@@ -501,7 +561,20 @@ pub fn execute_approved_with(
         }
         LedgerState::Fresh => match exec.execute(&a.payload, &ctx) {
             Ok(r) => {
-                ledger.complete(&a.idempotency_key, &r, now)?;
+                // A reply that is itself an error envelope (an MCP
+                // `isError` result) is the supplier reporting a failure.
+                // That is no proof nothing changed (a batch may fail after
+                // its first item), so the attempt is not reopened: it is
+                // recorded, once, as a reported error. A later identical
+                // proposal stays handled; only a correction the user
+                // reviews (`corrects`) may follow it, decided on this
+                // record, never on what a receipt's text seems to say.
+                // The approval shows as executed (it ran), with the reply.
+                if crate::dispatch_facts::output_reports_error(&r, hatch_core::Trust::Untrusted) {
+                    ledger.reported_error(&a.idempotency_key, &r, now)?;
+                } else {
+                    ledger.complete(&a.idempotency_key, &r, now)?;
+                }
                 q.mark_executed(approval_id, &r, now)?;
                 Ok(ExecOutcome::Executed(r))
             }
@@ -538,7 +611,14 @@ pub fn execute_approved_with(
                 }
             }
             Err(e) => {
-                ledger.fail(&a.idempotency_key, &e.to_string(), now)?;
+                // An error from inside the executor is no proof nothing
+                // changed (a batch may fail after its first item, a
+                // partial failure says so outright): the attempt is
+                // recorded as a reported error, so it is neither retried
+                // as a fresh attempt nor read as "not run". Only the
+                // executor's explicit "not attempted" (above) closes it
+                // as failed.
+                ledger.reported_error(&a.idempotency_key, &e.to_string(), now)?;
                 q.mark_failed(approval_id, &e.to_string(), now)?;
                 Ok(ExecOutcome::Failed(e.to_string()))
             }

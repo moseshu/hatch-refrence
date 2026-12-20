@@ -68,6 +68,7 @@ fn each_trigger_anchors_its_own_turn_in_local_time() {
 }
 
 #[test]
+#[ignore = "DateGuard is off at every entry point until T10b replaces it with generic time constraints"]
 fn the_trigger_time_line_is_not_a_date_the_user_asked_for() {
     // Triggered Saturday 2026-12-19 for "下周一": proposing the trigger
     // day itself must still be returned by the date check.

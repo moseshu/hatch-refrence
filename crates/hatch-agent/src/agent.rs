@@ -20,7 +20,8 @@ use crate::config::{TurnContinuation, TurnIntentReview};
 pub use crate::config::{AgentConfig, RecallMode, RunOptions, StepEvent};
 use crate::progress::{clip, Progress, ProgressKind};
 use crate::prompt;
-use crate::reanchor::CallRef;
+use crate::reanchor::{CallRef, CallStage};
+use crate::resolved_call::ResolvedCall;
 use crate::recall::memory_context;
 use crate::report::{add_usage, StopReason, TurnReport};
 use crate::session::SessionStore;
@@ -35,7 +36,10 @@ use hatch_llm::{ChatMessage, ChatRequest, Router, StreamSink, ToolSpec, UsageTot
 use hatch_memory::{MemoryStore, SynthesisDoc};
 use hatch_policy::{ActionClass, ApprovalQueue, ApprovalStatus, Gatekeeper};
 use hatch_store::Db;
-use hatch_tools::{dispatch_call, ExecutorRegistry, ImageAttachment, Registry, ToolContext};
+use hatch_tools::{
+    dispatch_operation, BeforeRun, DispatchFacts, DispatchOutcome,
+    ExecutorRegistry, ImageAttachment, Registry, RunPath, ToolContext,
+};
 
 type ModelResponseObserver<'a> = dyn FnMut(usize, &ChatRequest) + 'a;
 
@@ -890,10 +894,19 @@ impl<'a> Agent<'a> {
                     self.tools.get("list_skills").is_some(),
                 )
             });
-        // D2: bind this turn to a plan when configured (unbound turns run as before).
-        let mut turn_plan = self.config.plan_id.as_deref().and_then(|id| {
-            crate::turn_plan::TurnPlan::bind(self.db, id, self.config.reanchor_every)
-        });
+        // D2: bind this turn to a plan when configured (unbound turns run
+        // as before). A plan that was named but cannot bind (missing, no
+        // longer approved, unreadable) is not "no plan": nothing that
+        // changes state runs under it.
+        let (mut turn_plan, plan_invalid) = match crate::turn_plan::PlanBinding::resolve(
+            self.db,
+            self.config.plan_id.as_deref(),
+            self.config.reanchor_every,
+        ) {
+            crate::turn_plan::PlanBinding::Unbound => (None, None),
+            crate::turn_plan::PlanBinding::Bound(p) => (Some(p), None),
+            crate::turn_plan::PlanBinding::Invalid(why) => (None, Some(why)),
+        };
         // §3.4: measure the stable prefix before deciding on compaction.
         // The probe layers reuse the turn's recall; handoffs are volatile
         // tail, so they are left out of the measurement. Use the
@@ -944,7 +957,7 @@ impl<'a> Agent<'a> {
         }
         // D2 tracks only this agent's calls. Keep work that could run outside
         // that trace unavailable for the lifetime of a successfully bound turn.
-        let plan_bound = turn_plan.is_some();
+        let plan_bound = turn_plan.is_some() || plan_invalid.is_some();
         let blocked_by_plan = |name: &str| {
             plan_bound
                 && (subagent::is_delegate_call(name)
@@ -964,21 +977,15 @@ impl<'a> Agent<'a> {
 
         let mut retried_truncation = false;
         let mut overflow_compaction: Option<crate::compact_trigger::OverflowCompaction> = None;
-        // Record only successful executions. A failed attempt leaves the
-        // identity available until a retry succeeds, including via use_tool.
-        let mut successful_calls: std::collections::HashMap<(String, String), usize> =
+        // Record only successful executions, with the step and whether the
+        // call was a read (by the class it ran under). A failed attempt
+        // leaves the identity available until a retry succeeds, including
+        // via use_tool.
+        let mut successful_calls: std::collections::HashMap<(String, String), PriorCall> =
             std::collections::HashMap::new();
         // Scheduling proposals whose date the user named in no way are
         // returned to the model once (see `date_guard`).
         let mut date_guard = crate::date_guard::DateGuard::default();
-        let is_read_only = |name: &str| {
-            self.tools.get(name).is_some_and(|t| {
-                matches!(
-                    t.class(),
-                    ActionClass::ReadPersonal | ActionClass::FetchWeb | ActionClass::BrowseLocal
-                )
-            })
-        };
         // Streak detection: consecutive read-only steps and
         // same-source error repeats become step notes (and, at the
         // hard threshold, a forced text-only wrap-up).
@@ -1056,7 +1063,8 @@ impl<'a> Agent<'a> {
                 synthesis.as_ref(),
                 skill_catalog.as_deref(),
             )?;
-            if let Some(p) = &turn_plan {
+            if let Some(p) = &mut turn_plan {
+                p.refresh(self.db);
                 layers.plan_anchor = p.anchor_for_step(step);
             }
             // Budget ladder: the model sees its step budget only in the
@@ -1441,8 +1449,8 @@ impl<'a> Agent<'a> {
                             // earlier observations so the grader can see conflicts.
                             handoff.reads_before_reminder = handoff.reads.len();
                             // Refresh reads only. Writes and questions stay deduplicated.
-                            successful_calls.retain(|(name, _), _| {
-                                name == hatch_tools::builtin::ask_user::ASK_KIND || !is_read_only(name)
+                            successful_calls.retain(|(name, _), prior| {
+                                name == hatch_tools::builtin::ask_user::ASK_KIND || !prior.read
                             });
                             handoff.remediating = true;
                             // Explicit tasks may only discharge their own effects.
@@ -1565,7 +1573,7 @@ impl<'a> Agent<'a> {
                 Trust::System,
                 now,
             )?;
-            let mut observed: Vec<(String, serde_json::Value, String, bool)> = Vec::new();
+            let mut observed: Vec<Observed> = Vec::new();
             let mut did_lookup = false;
             for (i, call) in resp.tool_calls.iter().enumerate() {
                 if cancel.is_cancelled() {
@@ -1591,31 +1599,24 @@ impl<'a> Agent<'a> {
                 let blocked_by_skill = bridge_call::allowlist_blocks(&skill_allowlist, &call.name);
                 let plan_refused = blocked_by_plan(&call.name);
                 let blocked = blocked_by_skill || plan_refused;
+                // A bridged call's execution identity is the inner tool:
+                // duplicate detection, intent records, plan coverage,
+                // error streaks and effect accounting must not depend on
+                // the calling convention. The reply keeps the outer id.
+                let resolved = ResolvedCall::resolve(call);
+                let identity = resolved.call();
                 let ask = hatch_tools::builtin::ask_user::ASK_KIND;
-                let repeat_question = self.config.repeat_ask_user
-                    && (call.name == ask
-                        || (call.name == bridge::USE_TOOL
-                            && call.arguments["name"].as_str().map(str::trim) == Some(ask)));
+                let repeat_question = self.config.repeat_ask_user && identity.name == ask;
                 // Exact-duplicate circuit breaker: an identical call that
                 // already succeeded this turn is intercepted, not re-run.
                 // A repeat after an error stays allowed (transient retry).
-                // A bridged call's execution identity is the inner tool:
-                // duplicate detection, intent records and direct-effect
-                // accounting must not depend on the calling convention.
-                let effective_call = if call.name == bridge::USE_TOOL {
-                    bridge::parse_use_call(&call.arguments).ok().map(|(name, arguments)| {
-                        hatch_llm::ToolCall { id: call.id.clone(), name, arguments }
-                    })
-                } else {
-                    None
-                };
-                let identity = effective_call.as_ref().unwrap_or(call);
                 let dup_key = (identity.name.clone(), canonical_args(&identity.arguments));
-                let dup_of = if repeat_question {
+                let prior = if repeat_question {
                     None
                 } else {
                     successful_calls.get(&dup_key).copied()
                 };
+                let dup_of = prior.map(|p| p.step);
                 let date_refusal = if self.config.date_check
                     && dup_of.is_none()
                     && !blocked
@@ -1659,18 +1660,145 @@ impl<'a> Agent<'a> {
                         mode: self.config.intent_gate,
                     }),
                 };
-                let effect_intent = if dup_of.is_some() || plan_refused || date_refusal.is_some() {
-                    None
-                } else {
-                    crate::verification::intent(self, session, identity, now)?
+                // Dispatch's hook runs before anything can take effect,
+                // under the class dispatch decided on. Refused or
+                // intercepted calls never reach it.
+                let mut effect_intent: Option<String> = None;
+                let mut intent_error: Option<hatch_core::Error> = None;
+                // The execution holding a plan step for this call, if any.
+                let mut step_claim: Option<String> = None;
+                let mut before_run = |run: BeforeRun| -> Result<hatch_tools::RunBasis> {
+                    let mut basis = hatch_tools::RunBasis::default();
+                    // A bound plan is the exact list of actions the user
+                    // approved: a state-changing call that no step names
+                    // is neither run nor queued, on any path. The drift
+                    // check then stops the turn with nothing written.
+                    if let Some(why) = &plan_invalid {
+                        if crate::reanchor::is_state_changing(run.class) {
+                            return Err(hatch_core::Error::Denied(format!(
+                                "this turn is bound to a plan that cannot authorize actions ({why}), so `{}` was neither run nor queued; the plan needs the user's re-approval first",
+                                identity.name
+                            )));
+                        }
+                    }
+                    if let Some(p) = turn_plan.as_ref() {
+                        // `identity` never carries the runtime's operation
+                        // marker (see `ResolvedCall`): the plan judges the
+                        // action alone.
+                        let plain = identity.arguments.clone();
+                        let attempt = CallRef::with_args(
+                            &identity.name,
+                            Some(plain.clone()),
+                            Some(run.class),
+                        );
+                        if !p.permits(&attempt) {
+                            return Err(hatch_core::Error::Denied(format!(
+                                "`{}` with these arguments is not a step of the approved plan, so it was neither run nor queued; changing what the plan does needs the user's re-approval",
+                                identity.name
+                            )));
+                        }
+                        // The plan authorizes each state-changing step once
+                        // per version: take a free one, durably, before the
+                        // effect, the same way every entry point does, so
+                        // no other turn, session or plan run can carry out
+                        // the same step again.
+                        let scope = hatch_tools::StepScope {
+                            scope: p.scope(),
+                            version: p.version(),
+                            candidates: p.authorizing_steps(&attempt),
+                            arguments_digest: hatch_plan::verification::digest(
+                                canonical_args(&plain).as_bytes(),
+                            ),
+                            owner: format!("chat:{session}"),
+                            call_ref: call.id.clone(),
+                        };
+                        match hatch_tools::execution::admit(self.db, Some(&scope), run.class, now) {
+                            Ok(hatch_tools::Admission::Run(b)) => basis = b,
+                            Ok(refused) => {
+                                return Err(hatch_tools::execution::refusal(&refused, &identity.name)
+                                    .unwrap_or_else(|| hatch_core::Error::Invalid("not admitted".into())));
+                            }
+                            Err(e) => {
+                                intent_error = Some(e);
+                                return Err(hatch_core::Error::Invalid(
+                                    "the action could not be recorded before running; it was not run".into(),
+                                ));
+                            }
+                        }
+                        step_claim = basis.step_claim.clone();
+                    }
+                    // Approvals keep their own durable ledger; only a
+                    // direct run needs its intent recorded here.
+                    if run.path != RunPath::Direct {
+                        return Ok(basis);
+                    }
+                    match crate::verification::begin_intent(
+                        self,
+                        session,
+                        &origin,
+                        identity,
+                        run.class,
+                        basis.step_claim.as_deref(),
+                        now,
+                    ) {
+                        Ok(crate::verification::Intent::NotNeeded) => Ok(basis),
+                        Ok(crate::verification::Intent::Recorded(key)) => {
+                            effect_intent = Some(key);
+                            Ok(basis)
+                        }
+                        // The same action is still held from an earlier
+                        // attempt (any turn): it may already have taken
+                        // effect, so this one is not run. Nothing was
+                        // attempted for the plan step: it is held as
+                        // blocked by that operation, never as an attempt
+                        // of its own, so another session or plan run
+                        // neither retries it nor reconciles it apart from
+                        // the operation it waits on.
+                        Ok(crate::verification::Intent::Held { key, phase }) => {
+                            if let Some(execution) = step_claim.take() {
+                                if let Err(e) =
+                                    hatch_policy::StepClaims::new(self.db).blocked(&execution, &key, now)
+                                {
+                                    intent_error = Some(e);
+                                }
+                            }
+                            Err(hatch_core::Error::UnknownOutcome(held_message(&key, &phase)))
+                        }
+                        // The same operation already carried it out: a
+                        // second run would apply it twice. The step is
+                        // held as blocked by that operation (not marked
+                        // done: the earlier receipt was not taken under
+                        // this step, and only a user can say it covers
+                        // it), so nothing repeats it or completes it.
+                        Ok(crate::verification::Intent::Done { key }) => {
+                            if let Some(execution) = step_claim.take() {
+                                if let Err(e) =
+                                    hatch_policy::StepClaims::new(self.db).blocked(&execution, &key, now)
+                                {
+                                    intent_error = Some(e);
+                                }
+                            }
+                            Err(hatch_core::Error::Denied(done_message(&key)))
+                        }
+                        Err(e) => {
+                            intent_error = Some(e);
+                            Err(hatch_core::Error::Invalid(
+                                "the action could not be recorded before running; it was not run".into(),
+                            ))
+                        }
+                    }
                 };
                 let mut reported_name = call.name.clone();
+                // Structured facts of what ran, for calls that went
+                // through dispatch (directly or bridged).
+                let mut facts: Option<DispatchFacts> = None;
                 let (mut content, trust, approvals, image): (
                     String,
                     Trust,
                     Vec<String>,
                     Option<ImageAttachment>,
                 ) = if plan_refused {
+                    facts = Some(DispatchFacts::not_executed(None, Some("denied".into())));
                     (
                         format!(
                             "ERROR: {} is unavailable while this turn is bound to a plan.",
@@ -1681,6 +1809,7 @@ impl<'a> Agent<'a> {
                         None,
                     )
                 } else if let Some(first_step) = dup_of {
+                    facts = Some(DispatchFacts::intercepted(prior.and_then(|p| p.class)));
                     (
                         format!(
                             "This call exactly duplicates step {} (same tool, same arguments); intercepted and not executed. Change the search terms or arguments, or answer directly from what you already have.",
@@ -1691,6 +1820,7 @@ impl<'a> Agent<'a> {
                         None,
                     )
                 } else if blocked_by_skill {
+                    facts = Some(DispatchFacts::not_executed(None, None));
                     (
                         bridge_call::skill_refusal(&skill_allowlist, &call.name),
                         Trust::System,
@@ -1698,6 +1828,7 @@ impl<'a> Agent<'a> {
                         None,
                     )
                 } else if let Some(refusal) = date_refusal {
+                    facts = Some(DispatchFacts::not_executed(None, None));
                     (refusal, Trust::System, Vec::new(), None)
                 } else if crate::todo::is_todo_call(&call.name) && self.config.todo_tools {
                     let out = crate::todo::handle_todo_call(call);
@@ -1742,18 +1873,31 @@ impl<'a> Agent<'a> {
                     report.subagents.extend(h.runs);
                     (h.content, h.trust, h.approvals, None)
                 } else if is_meta_call(&call.name) {
-                    let (c, t, a, reported, image) = bridge_call::bridge_call(
+                    let o = bridge_call::bridge_call_with_facts(
                         self.tools,
                         self.executors,
                         self.gate,
-                        call,
+                        &resolved,
                         &skill_allowlist,
                         &ctx,
+                        &mut before_run,
                     );
-                    reported_name = reported;
-                    (c, t, a, image)
+                    reported_name = o.reported;
+                    facts = Some(o.facts);
+                    (o.content, o.trust, o.approvals, o.image)
                 } else {
-                    let out = dispatch_call(self.tools, self.executors, self.gate, call, &ctx);
+                    // The plain call runs; what its operation marker
+                    // declared reaches dispatch on its own.
+                    let (out, f) = dispatch_operation(
+                        self.tools,
+                        self.executors,
+                        self.gate,
+                        identity,
+                        &ctx,
+                        &mut before_run,
+                        resolved.separate_from(),
+                    );
+                    facts = Some(f);
                     (
                         out.content,
                         out.trust,
@@ -1763,7 +1907,7 @@ impl<'a> Agent<'a> {
                 };
                 // A revised proposal for an event this turn already
                 // proposed replaces it instead of queueing a duplicate.
-                if !approvals.is_empty() {
+                if self.config.event_revision && !approvals.is_empty() {
                     if let Some(done) = crate::event_revision::supersede(
                         self.db,
                         &turn_id,
@@ -1783,24 +1927,90 @@ impl<'a> Agent<'a> {
                 // refusal, or a queued approval ran nothing, so it
                 // must leave no executed record and must not block
                 // the corrected retry as a duplicate.
+                if let Some(e) = intent_error.take() {
+                    if let Some(execution) = &step_claim {
+                        let _ = hatch_policy::StepClaims::new(self.db).release(execution);
+                    }
+                    return Err(e);
+                }
                 let executed = reported_name == identity.name
                     && approvals.is_empty()
                     && !blocked
-                    && !plan_refused;
-                crate::verification::settle_intent(
-                    self,
-                    session,
-                    effect_intent.as_deref(),
-                    &content,
-                    !executed,
-                    now,
-                )?;
-                if dup_of.is_none()
-                    && !repeat_question
-                    && executed
-                    && !hatch_tools::verification::result_reports_error(&content)
-                {
-                    successful_calls.insert(dup_key, step);
+                    && !plan_refused
+                    && dup_of.is_none();
+                // What the call did comes from dispatch's facts, never from
+                // reading the result text: a tool that reports its failure
+                // in an error envelope did not take effect, and a result
+                // that only quotes one did. Calls handled outside dispatch
+                // (todo, delegation, refusals before dispatch) produce their
+                // own text, which is read the one shared way.
+                let fact = Outcome::of(facts.as_ref(), &content);
+                let executed_ok = executed && fact.succeeded;
+                // A direct call that failed is no proof that nothing
+                // changed: unless it is known to have changed nothing, its
+                // intent stays held for reconciliation.
+                let unknown_write = executed
+                    && !executed_ok
+                    && facts
+                        .as_ref()
+                        .is_some_and(|f| f.effect.uncertain());
+                // The class the call ran under: dispatch's (the plan's,
+                // rechecked) when it went through dispatch, else the
+                // tool's own.
+                let actual_class = facts
+                    .as_ref()
+                    .and_then(|f| f.class)
+                    .or_else(|| self.tools.get(&reported_name).map(|t| t.class()));
+                let read_only = actual_class.is_some_and(is_read_class);
+                // What became of the plan step this call took (the shared
+                // settlement rule, see `hatch_tools::execution`) and of its
+                // intent record are written together: an interruption
+                // leaves both as they were, never one settled and the
+                // other not.
+                self.db.transaction(|_| {
+                    if let (Some(execution), Some(f)) = (&step_claim, facts.as_ref()) {
+                        hatch_tools::execution::settle(self.db, execution, f, now)?;
+                    } else if let Some(execution) = &step_claim {
+                        hatch_policy::StepClaims::new(self.db).release(execution)?;
+                    }
+                    crate::verification::settle_intent(
+                        self,
+                        session,
+                        effect_intent.as_deref(),
+                        &content,
+                        if executed_ok {
+                            crate::verification::Settlement::Executed
+                        } else if unknown_write {
+                            crate::verification::Settlement::Unknown
+                        } else {
+                            crate::verification::Settlement::Released
+                        },
+                        now,
+                    )
+                })?;
+                // A search that answered is as settled as a read: the same
+                // search again is intercepted like any duplicate.
+                let discovered = facts
+                    .as_ref()
+                    .is_some_and(|f| f.outcome == DispatchOutcome::Discovered);
+                if dup_of.is_none() && !repeat_question && (executed_ok || (executed && discovered)) {
+                    successful_calls.insert(
+                        dup_key.clone(),
+                        PriorCall {
+                            step,
+                            read: read_only,
+                            discovery: discovered,
+                            class: actual_class,
+                        },
+                    );
+                }
+                // Whatever may have changed state (a write that ran,
+                // failed part-way or ended unknown, directly or through
+                // an approval) makes re-reading a fresh observation, not
+                // a duplicate: the readback that settles it must run.
+                // Writes keep their duplicate protection.
+                if facts.as_ref().is_some_and(|f| f.may_have_written()) {
+                    successful_calls.retain(|_, prior| !prior.read);
                 }
                 // A `load_skill` result starts with a machine-readable marker
                 // line (`SKILL_LOADED\t<name>\t<tool,tool>`); adopt its
@@ -1823,27 +2033,49 @@ impl<'a> Agent<'a> {
                         }
                     }
                 }
+                // Matching a step is not finishing it: only a call that
+                // ran and succeeded covers one.
+                let stage = match facts.as_ref().map(|f| f.outcome) {
+                    Some(DispatchOutcome::Discovered) => CallStage::Discovery,
+                    // An intercepted repeat ran nothing, but keeps the
+                    // kind of call it repeats: a repeated search is still
+                    // a search, not work or drift.
+                    Some(DispatchOutcome::Intercepted) if prior.is_some_and(|p| p.discovery) => {
+                        CallStage::Discovery
+                    }
+                    Some(
+                        DispatchOutcome::PendingApproval
+                        | DispatchOutcome::AlreadyHandled(ApprovalStatus::Approved),
+                    ) => CallStage::Awaiting,
+                    Some(DispatchOutcome::AlreadyHandled(ApprovalStatus::Executed)) => {
+                        CallStage::Done
+                    }
+                    Some(
+                        DispatchOutcome::Unknown
+                        | DispatchOutcome::AlreadyHandled(ApprovalStatus::NeedsReview),
+                    ) => CallStage::Unsettled,
+                    _ if fact.succeeded => CallStage::Done,
+                    _ => CallStage::Attempted,
+                };
+                let call_ref = CallRef::with_args(
+                    &reported_name,
+                    Some(resolved.arguments_for(&reported_name).clone()),
+                    actual_class,
+                )
+                .at(stage)
+                .via(facts.as_ref().and_then(|f| f.approval_id.clone()));
                 if let Some(p) = &mut turn_plan {
+                    // Blocked calls never reached dispatch: the plan
+                    // check does not see them.
                     if !blocked {
-                        p.note_call(CallRef::with_args(
-                            &reported_name,
-                            Some(call.arguments.clone()),
-                            self.tools.get(&reported_name).map(|t| t.class()),
-                        ));
+                        p.note_call(call_ref.clone());
                     }
                 }
-                if executed
+                report.calls.push(call_ref);
+                if executed_ok
                     && dup_of.is_none()
-                    && !content.starts_with("ERROR:")
-                    && self
-                        .tools
-                        .get(&reported_name)
-                        .is_some_and(|t| hatch_tools::verification::requires_evidence(t.class()))
+                    && actual_class.is_some_and(hatch_tools::verification::requires_evidence)
                 {
-                    // State changed: re-reading afterwards is a fresh
-                    // observation, not a duplicate call. Write calls keep
-                    // their duplicate protection.
-                    successful_calls.retain(|(name, _), _| !is_read_only(name));
                     handoff.sync_executed_approvals(self.db, &report.approvals);
                     // Preserve superseded post-write observations as pre-write
                     // baselines, then clear post-write reads so a new write
@@ -1859,7 +2091,6 @@ impl<'a> Agent<'a> {
                     ));
                 }
                 report.tool_calls.push(reported_name.clone());
-                let read_only = is_read_only(&reported_name);
                 // Direct read-only tools execute with `approvals.is_empty()`.
                 // Read-only tools routed through the action queue (e.g.
                 // `browser_open` or link-navigation `browser_click`) carry an
@@ -1874,13 +2105,7 @@ impl<'a> Agent<'a> {
                     ApprovalQueue::new(self.db)
                         .get(&approvals[0])
                         .is_ok_and(|a| {
-                            a.status == ApprovalStatus::Executed
-                                && matches!(
-                                    a.class,
-                                    ActionClass::ReadPersonal
-                                        | ActionClass::FetchWeb
-                                        | ActionClass::BrowseLocal
-                                )
+                            a.status == ApprovalStatus::Executed && is_read_class(a.class)
                         })
                 } else {
                     false
@@ -1894,7 +2119,7 @@ impl<'a> Agent<'a> {
                     && reported_name != hatch_tools::builtin::ask_user::ASK_KIND
                     && reported_name != "approval_status"
                     && !content.trim().is_empty()
-                    && !hatch_tools::verification::result_reports_error(&content)
+                    && fact.succeeded
                 {
                     handoff.sync_executed_approvals(self.db, &report.approvals);
                     if handoff.remediating || !handoff.effects.is_empty() {
@@ -1922,12 +2147,14 @@ impl<'a> Agent<'a> {
                     }
                 }
                 did_lookup |= read_only && dup_of.is_none() && !blocked;
-                observed.push((
-                    reported_name.clone(),
-                    call.arguments.clone(),
-                    content.clone(),
+                observed.push(Observed {
+                    name: reported_name.clone(),
+                    arguments: resolved.arguments_for(&reported_name).clone(),
+                    content: content.clone(),
                     read_only,
-                ));
+                    failed: fact.errored,
+                    kind: facts.as_ref().and_then(|f| f.error_kind.clone()),
+                });
                 // Record dispatched side-effecting actions for the
                 // turn-end completeness check. Intercepted duplicates,
                 // blocked calls, and approval proposals never executed
@@ -1937,15 +2164,12 @@ impl<'a> Agent<'a> {
                     && !blocked
                     && approvals.is_empty()
                     && executed_effects.len() < crate::completeness::MAX_RECORDED_EFFECTS
-                    && self
-                        .tools
-                        .get(&reported_name)
-                        .is_some_and(|t| crate::completeness::is_side_effecting(t.class()))
+                    && actual_class.is_some_and(crate::completeness::is_side_effecting)
                 {
                     executed_effects.push(crate::completeness::effect_summary(
                         &reported_name,
-                        &call.arguments.to_string(),
-                        hatch_tools::verification::result_reports_error(&content),
+                        &resolved.arguments_for(&reported_name).to_string(),
+                        fact.errored,
                     ));
                 }
                 for id in approvals {
@@ -1982,15 +2206,18 @@ impl<'a> Agent<'a> {
             }
             let observed_refs: Vec<crate::streak::ObservedCall> = observed
                 .iter()
-                .map(|(n, a, c, r)| crate::streak::ObservedCall {
-                    name: n,
-                    arguments: a,
-                    content: c,
-                    read_only: *r,
+                .map(|o| crate::streak::ObservedCall {
+                    name: &o.name,
+                    arguments: &o.arguments,
+                    content: &o.content,
+                    read_only: o.read_only,
+                    failed: o.failed,
+                    kind: o.kind.as_deref(),
                 })
                 .collect();
             streaks.observe_step(&observed_refs);
-            if let Some(p) = &turn_plan {
+            if let Some(p) = &mut turn_plan {
+                p.refresh(self.db);
                 let drift = p.after_step();
                 report.plan = Some(p.report(drift.as_ref().map(|d| d.reason.as_str())));
                 if let Some(d) = drift {
@@ -2036,6 +2263,91 @@ impl<'a> Agent<'a> {
 
 /// Canonical form of tool arguments for exact-duplicate detection:
 /// object keys sorted recursively, so key order never hides a repeat.
+/// One call of a step, as the streak tracker will see it.
+struct Observed {
+    name: String,
+    arguments: serde_json::Value,
+    content: String,
+    read_only: bool,
+    failed: bool,
+    kind: Option<String>,
+}
+
+/// What the model is told when an action is still held from an earlier
+/// attempt, by the phase it is held in.
+fn held_message(key: &str, phase: &str) -> String {
+    match phase {
+        "dispatching" => format!(
+            "an identical earlier call ({key}) is still running, or its process was lost: it may already have taken effect, so this one was not run. Read the current state to check, and tell the user; if that run is gone, they mark it with `hatch approvals settle {key} --interrupted`"
+        ),
+        "executed" => format!(
+            "an identical earlier call ({key}) was reconciled by the user as applied and is still to be verified, so this one was not run. Read the current state to check it; to do the same thing again, it has to be asked for as a new task"
+        ),
+        _ => format!(
+            "an identical earlier call ({key}) has an outcome that is unknown: it may already have taken effect, so this one was not run. Read the current state to check, and tell the user; once they know, they settle it with `hatch approvals settle {key} applied` or `not-applied`"
+        ),
+    }
+}
+
+/// Why a direct action the same operation already carried out was not
+/// run again (see `verification::Intent::Done`).
+fn done_message(key: &str) -> String {
+    format!(
+        "an identical call ({key}) was already carried out earlier in this conversation, so this one was not run again to avoid applying it twice. That past receipt only proves it ran before, not whether the current state still matches: read the current state before telling the user it is done, and if a fresh change is still needed, ask the user or use a separate operation"
+    )
+}
+
+/// An identical call that already settled this turn, as the duplicate
+/// breaker remembers it: where it ran and what kind of call it was.
+#[derive(Clone, Copy, Debug)]
+struct PriorCall {
+    step: usize,
+    /// It only read: a later write makes reading again a fresh look.
+    read: bool,
+    /// It was a tool search: repeating it is still a search.
+    discovery: bool,
+    class: Option<ActionClass>,
+}
+
+/// Whether an action of this class only reads.
+fn is_read_class(class: ActionClass) -> bool {
+    matches!(
+        class,
+        ActionClass::ReadPersonal | ActionClass::FetchWeb | ActionClass::BrowseLocal
+    )
+}
+
+/// The one reading of how a call ended, shared by every consumer in the
+/// loop (duplicate breaker, evidence, streaks, effect records, plan).
+/// Dispatch's facts decide when the call went through dispatch; a call
+/// handled elsewhere produced its own text, which is read the one
+/// shared way ([`hatch_tools::verification::result_reports_error`]).
+struct Outcome {
+    /// Ran and succeeded.
+    succeeded: bool,
+    /// Ended in an error (refusal, failure or unknown outcome). A search,
+    /// a queued approval or an interception is neither.
+    errored: bool,
+}
+
+impl Outcome {
+    fn of(facts: Option<&DispatchFacts>, content: &str) -> Self {
+        match facts {
+            Some(f) => Outcome {
+                succeeded: f.succeeded(),
+                errored: f.is_error(),
+            },
+            None => {
+                let errored = hatch_tools::verification::result_reports_error(content);
+                Outcome {
+                    succeeded: !errored,
+                    errored,
+                }
+            }
+        }
+    }
+}
+
 fn canonical_args(v: &serde_json::Value) -> String {
     match v {
         serde_json::Value::Object(map) => {

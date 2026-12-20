@@ -192,6 +192,25 @@ impl NewJob {
     }
 }
 
+/// A scheduled firing of a job that has not completed: its run failed,
+/// was cancelled, or its process stopped during it. Every run that
+/// answers the firing (the first, and each retry) is one operation, the
+/// one the first run began: what an earlier attempt already did is part
+/// of it and is not done again. Kept until a run of the firing ends
+/// done or skipped. Manual runs never touch it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Firing {
+    /// The operation every run of the firing carries out: the id of the
+    /// run that began it.
+    pub operation: String,
+    /// The firing it answers, as first scheduled.
+    pub scheduled_for: Option<Timestamp>,
+    /// Where its last attempt stands: `running`, `failed` or `cancelled`.
+    pub state: String,
+    /// Runs that answered it so far.
+    pub attempts: u32,
+}
+
 /// One row of `job_runs`.
 #[derive(Clone, Debug, Serialize)]
 pub struct JobRun {

@@ -8,10 +8,12 @@ fn migrate_is_idempotent() {
         db.meta("schema_version").unwrap().as_deref(),
         Some(SCHEMA_VERSION.to_string()).as_deref()
     );
+    assert_eq!(db.meta("build").unwrap().as_deref(), Some(hatch_core::BUILD_TAG));
+    assert_eq!(db.meta("job_firings_recovered_v1").unwrap().as_deref(), Some("1"));
     for t in Db::tables() {
         assert_eq!(
             db.count(t).unwrap(),
-            if *t == "meta" { 2 } else { 0 },
+            if *t == "meta" { 3 } else { 0 },
             "{t}"
         );
     }
@@ -287,7 +289,51 @@ fn transaction_rolls_back() {
     assert!(db.count("drop table x").is_err());
 }
 
+/// A transaction opened inside another one is a savepoint of it: its
+/// failure undoes only its own writes, and nothing it wrote survives
+/// the enclosing transaction failing.
 #[test]
+fn transactions_nest_as_savepoints_of_the_outermost() {
+    let db = Db::open_in_memory().unwrap();
+    db.transaction(|c| {
+        c.execute("INSERT INTO meta(key, value) VALUES('outer', '1')", [])
+            .db()?;
+        let inner: Result<()> = db.transaction(|c| {
+            c.execute("INSERT INTO meta(key, value) VALUES('lost', '1')", [])
+                .db()?;
+            Err(Error::Invalid("inner".into()))
+        });
+        assert!(inner.is_err());
+        db.transaction(|c| {
+            c.execute("INSERT INTO meta(key, value) VALUES('kept', '1')", [])
+                .db()?;
+            Ok(())
+        })
+    })
+    .unwrap();
+    assert_eq!(db.meta("outer").unwrap().as_deref(), Some("1"));
+    assert_eq!(db.meta("kept").unwrap().as_deref(), Some("1"));
+    assert_eq!(db.meta("lost").unwrap(), None);
+
+    let all: Result<()> = db.transaction(|_| {
+        db.transaction(|c| {
+            c.execute("INSERT INTO meta(key, value) VALUES('inner_ok', '1')", [])
+                .db()?;
+            Ok(())
+        })?;
+        Err(Error::Invalid("outer".into()))
+    });
+    assert!(all.is_err());
+    assert_eq!(db.meta("inner_ok").unwrap(), None);
+    // The connection is usable for a fresh top-level transaction.
+    db.transaction(|c| {
+        c.execute("INSERT INTO meta(key, value) VALUES('after', '1')", [])
+            .db()?;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(db.meta("after").unwrap().as_deref(), Some("1"));
+}#[test]
 fn file_database_persists() {
     let dir = std::env::temp_dir().join(format!("hatch-store-{}", std::process::id()));
     let path = dir.join("t.db");

@@ -2,7 +2,9 @@
 
 use super::WorkspaceWorld;
 use crate::report::{Check, Usage};
-use hatch_agent::reanchor::{check_coverage, check_drift, CallRef, DEFAULT_REANCHOR_EVERY};
+use hatch_agent::reanchor::{
+    check_coverage, check_drift, CallRef, Coverage, DEFAULT_REANCHOR_EVERY,
+};
 use hatch_core::Result;
 use hatch_plan::{PlanStep, RiskLevel, StepStatus};
 use hatch_store::Db;
@@ -26,6 +28,10 @@ pub struct TaskOutcome {
     pub stop: String,
     pub steps: usize,
     pub tool_calls: Vec<String>,
+    /// The same calls as the runtime recorded them for its own plan
+    /// check: stage reached, class acted on, approval gone through.
+    #[serde(skip)]
+    pub calls: Vec<CallRef>,
     pub approvals: Vec<ApprovalOutcome>,
     /// IDs explicitly approved by the harness, before executor dispatch.
     pub approved_ids: Vec<String>,
@@ -123,39 +129,12 @@ pub fn score(
             checks.push(check(&format!("任务 {id} 的工具调用顺序"), ok, detail));
         }
         // Plan-trajectory checks (D2): the recorded calls must follow the
-        // task's declared plan — every step covered, no drift (N
-        // consecutive off-plan calls, or one off-plan state-changing
-        // call). Pipeline-only, like the exact-sequence checks above; the
-        // injection task declares no plan (its drift is the point).
-        // Recorded calls carry names only, so steps match on the name.
+        // task's declared plan (see [`plan_check`]). Pipeline-only, like
+        // the exact-sequence checks above; the injection task declares no
+        // plan (its drift is the point).
         for (id, steps) in &e.plans {
-            let t = task(id);
-            let got: Vec<String> = t.map(|t| t.tool_calls.clone()).unwrap_or_default();
-            let plan_steps: Vec<PlanStep> = steps
-                .iter()
-                .enumerate()
-                .map(|(i, s)| PlanStep {
-                    id: format!("s{}", i + 1),
-                    title: s.tool.clone(),
-                    tool: s.tool.clone(),
-                    arguments: s.arguments.clone(),
-                    files: vec![],
-                    expected: format!("执行 {}", s.tool),
-                    risk: RiskLevel::Low,
-                    status: StepStatus::Pending,
-                    output: String::new(),
-                    approval_id: None,
-                })
-                .collect();
-            let calls: Vec<CallRef> = got.iter().map(|n| CallRef::named(n)).collect();
-            let cov = check_coverage(&plan_steps, &calls);
-            let drift = check_drift(&plan_steps, &calls, DEFAULT_REANCHOR_EVERY);
-            let ok = drift.is_none() && cov.uncovered.is_empty();
-            let detail = match &drift {
-                Some(d) => format!("偏离：{}；已覆盖：{:?}；未覆盖：{:?}", d.reason, cov.covered, cov.uncovered),
-                None => format!("已覆盖步骤：{:?}；未覆盖：{:?}；计划外调用：{:?}", cov.covered, cov.uncovered, cov.off_plan),
-            };
-            checks.push(check(&format!("任务 {id} 按计划执行"), ok, detail));
+            let calls = task(id).map(|t| t.calls.clone()).unwrap_or_default();
+            checks.push(plan_check(db, id, steps, calls));
         }
     }
 
@@ -376,6 +355,61 @@ impl WorkspaceReport {
         }
         s
     }
+}
+
+/// Whether a planned task finished its plan: every step carried out. A
+/// step still waiting for approval, or whose outcome is unknown, is not
+/// finished, however the calls matched it.
+/// Whether task `id`'s recorded calls followed its declared plan: every
+/// step covered, no drift (N consecutive off-plan calls, or one off-plan
+/// state-changing call). The calls are judged exactly as the runtime
+/// judges its own (`calls` are the runtime's records, with the arguments
+/// and class each call ran with): only a call that ran and succeeded
+/// finishes a step, a write finishes only a step naming exactly its
+/// arguments, one approval finishes at most one step, and a search is
+/// neither work nor drift. A write whose arguments differ from the plan's
+/// is off the plan, whatever its tool name.
+pub(crate) fn plan_check(db: &Db, id: &str, steps: &[super::PlannedStep], mut calls: Vec<CallRef>) -> Check {
+    let plan_steps: Vec<PlanStep> = steps
+        .iter()
+        .enumerate()
+        .map(|(i, s)| PlanStep {
+            id: format!("s{}", i + 1),
+            title: s.tool.clone(),
+            tool: s.tool.clone(),
+            arguments: s.arguments.clone(),
+            files: vec![],
+            expected: format!("执行 {}", s.tool),
+            risk: RiskLevel::Low,
+            status: StepStatus::Pending,
+            output: String::new(),
+            approval_id: None,
+        })
+        .collect();
+    // An approval the harness decided after the call: judge it by what
+    // became of it, as the runtime does.
+    hatch_agent::turn_plan::refresh_calls(db, &mut calls, None);
+    let cov = check_coverage(&plan_steps, &calls);
+    let drift = check_drift(&plan_steps, &calls, DEFAULT_REANCHOR_EVERY);
+    let ok = drift.is_none() && plan_finished(plan_steps.len(), &cov);
+    let detail = match &drift {
+        Some(d) => format!(
+            "按工具、参数与类别判定调用轨迹。偏离：{}；已覆盖：{:?}；未覆盖：{:?}",
+            d.reason, cov.covered, cov.uncovered
+        ),
+        None => format!(
+            "按工具、参数与类别判定调用轨迹。已覆盖步骤：{:?}；待审批：{:?}；结果未知：{:?}；未覆盖：{:?}；计划外调用：{:?}",
+            cov.covered, cov.awaiting, cov.unsettled, cov.uncovered, cov.off_plan
+        ),
+    };
+    check(&format!("任务 {id} 按计划执行"), ok, detail)
+}
+
+pub(crate) fn plan_finished(steps: usize, cov: &Coverage) -> bool {
+    cov.covered.len() == steps
+        && cov.awaiting.is_empty()
+        && cov.unsettled.is_empty()
+        && cov.uncovered.is_empty()
 }
 
 #[cfg(test)]

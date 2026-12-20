@@ -87,6 +87,51 @@ pub(crate) fn bump_version(
     verb: &str,
     now: &Timestamp,
 ) -> Result<u64> {
+    let bumped = bump_task_row(db, task_id, expected_version, summary, user_id, now)?;
+    let new_version = bumped.plan_version;
+    if !bumped.plan_id.is_empty() {
+        // The check above makes this fail only on a concurrent bump;
+        // the task version already moved, so report it in the event
+        // rather than pretending the command did not apply.
+        if let Err(e) = PlanStore::new(db).bump_version(&bumped.plan_id, expected_version, now) {
+            EventLog::new(db).append_control_event(
+                task_id,
+                "plan_changed",
+                "",
+                &format!("{verb}：任务计划 v{new_version}（{summary}）；计划版本未同步：{e}"),
+                now,
+            )?;
+        }
+    }
+    Ok(new_version)
+}
+
+/// Bump only the task's version, for a command whose plan change already
+/// committed the plan's new version itself (a step edit: the plan store
+/// bumps the plan in the same transaction as the edit, so the version
+/// moves exactly once). Same conditional bump and rejection record as
+/// [`bump_version`].
+pub(crate) fn bump_task_version(
+    db: &Db,
+    task_id: &str,
+    expected_version: u64,
+    summary: &str,
+    user_id: &str,
+    now: &Timestamp,
+) -> Result<u64> {
+    Ok(bump_task_row(db, task_id, expected_version, summary, user_id, now)?.plan_version)
+}
+
+/// The conditional task-row bump shared by [`bump_version`] and
+/// [`bump_task_version`]; a loser is recorded as a rejected command.
+fn bump_task_row(
+    db: &Db,
+    task_id: &str,
+    expected_version: u64,
+    summary: &str,
+    user_id: &str,
+    now: &Timestamp,
+) -> Result<hatch_tasks::Task> {
     let store = TaskStore::new(db);
     let current = store
         .get(task_id)?
@@ -115,22 +160,7 @@ pub(crate) fn bump_version(
             return Err(Error::Invalid(reason.to_string()));
         }
     };
-    let new_version = bumped.plan_version;
-    if !bumped.plan_id.is_empty() {
-        // The check above makes this fail only on a concurrent bump;
-        // the task version already moved, so report it in the event
-        // rather than pretending the command did not apply.
-        if let Err(e) = PlanStore::new(db).bump_version(&bumped.plan_id, expected_version, now) {
-            EventLog::new(db).append_control_event(
-                task_id,
-                "plan_changed",
-                "",
-                &format!("{verb}：任务计划 v{new_version}（{summary}）；计划版本未同步：{e}"),
-                now,
-            )?;
-        }
-    }
-    Ok(new_version)
+    Ok(bumped)
 }
 
 /// Invalidate approvals bound to older versions, record the command,

@@ -42,12 +42,24 @@ impl<S: Read + Write> SmtpClient<S> {
         }
     }
 
-    fn expect(&mut self, want: u16) -> Result<String> {
+    /// Read a reply and require `want`. An explicit non-matching status
+    /// code is a definite server refusal — the caller decides whether it
+    /// occurred before committing (`NotAttempted`).
+    fn expect_status(&mut self, want: u16, definite_not_attempted: bool) -> Result<String> {
         let (code, text) = self.reply()?;
         if code != want {
-            return Err(Error::Connector(format!("SMTP expected {want}, got {code} {text}")));
+            let msg = format!("SMTP expected {want}, got {code} {text}");
+            return Err(if definite_not_attempted {
+                Error::not_attempted(msg)
+            } else {
+                Error::Connector(msg)
+            });
         }
         Ok(text)
+    }
+
+    fn expect(&mut self, want: u16) -> Result<String> {
+        self.expect_status(want, false)
     }
 
     fn send_line(&mut self, line: &str) -> Result<()> {
@@ -61,29 +73,50 @@ impl<S: Read + Write> SmtpClient<S> {
         self.expect(want)
     }
 
+    fn cmd_before_data(&mut self, line: &str, want: u16) -> Result<String> {
+        self.send_line(line)?;
+        self.expect_status(want, true)
+    }
+
     /// Full submission. `wire` must already be a composed message with CRLF line endings.
     pub fn submit(&mut self, user: &str, pass: &str, from: &str, to: &[String], wire: &str) -> Result<()> {
-        self.cmd("EHLO hatch.local", 250)?;
-        self.cmd("AUTH LOGIN", 334)?;
-        self.cmd(&B64.encode(user), 334)?;
-        self.cmd(&B64.encode(pass), 235).map_err(|_| Error::Connector("SMTP authentication failed (check the app password)".into()))?;
-        self.cmd(&format!("MAIL FROM:<{from}>"), 250)?;
+        // Before `\r\n.` is written the message has not been submitted:
+        // an explicit server refusal here (auth, MAIL FROM, RCPT TO, DATA)
+        // is definitely not attempted.
+        self.cmd_before_data("EHLO hatch.local", 250)?;
+        self.cmd_before_data("AUTH LOGIN", 334)?;
+        self.cmd_before_data(&B64.encode(user), 334)?;
+        self.cmd_before_data(&B64.encode(pass), 235)
+            .map_err(|_| Error::not_attempted("SMTP authentication failed (check the app password)"))?;
+        self.cmd_before_data(&format!("MAIL FROM:<{from}>"), 250)?;
         for r in to {
-            self.cmd(&format!("RCPT TO:<{r}>"), 250)?;
+            self.cmd_before_data(&format!("RCPT TO:<{r}>"), 250)?;
         }
-        self.cmd("DATA", 354)?;
+        self.cmd_before_data("DATA", 354)?;
         self.stream.get_mut().write_all(dot_stuff(wire.trim_end_matches("\r\n")).as_bytes())?;
-        // The terminator commits the send. A missing reply here means
-        // the server may have accepted the message: only a transport
-        // failure (no reply at all) is an unknown outcome. An
-        // explicit rejection stays a definite failure.
+        // The terminator commits the send. A missing reply or an
+        // unexpected non-rejection status code means the server may have
+        // accepted the message (unknown outcome). Only explicit SMTP
+        // 4xx/5xx rejection replies confirm the message was not accepted.
         self.send_line("\r\n.")?;
-        self.expect(250).map_err(|e| match e {
+        let (code, text) = self.reply().map_err(|e| match e {
             Error::Io(_) => Error::UnknownOutcome(format!(
                 "SMTP 提交后未收到确认，邮件可能已发出：{e}"
             )),
-            other => other,
+            other => Error::UnknownOutcome(format!(
+                "SMTP 提交后收到异常响应，邮件可能已发出：{other}"
+            )),
         })?;
+        if code != 250 {
+            let msg = format!("SMTP expected 250, got {code} {text}");
+            return Err(if (400..600).contains(&code) {
+                Error::not_attempted(msg)
+            } else {
+                Error::UnknownOutcome(format!(
+                    "SMTP 提交后收到异常状态码，邮件可能已发出：{msg}"
+                ))
+            });
+        }
         let _ = self.cmd("QUIT", 221);
         Ok(())
     }

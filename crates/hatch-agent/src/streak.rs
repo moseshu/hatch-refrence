@@ -16,9 +16,10 @@
 //!   wrap-up waits until [`TRANSIENT_WRAPUP_AT`] so a short outage
 //!   gets a real retry budget while a lasting one still ends.
 //!
-//! Error kinds come from the structured tag dispatch renders
-//! (`ERROR: [kind] msg`); untagged result text falls back to coarse
-//! heuristics in `error_kind_of`.
+//! Whether a call failed, and its error kind, come from dispatch's
+//! structured facts when the caller has them; untagged result text
+//! falls back to the rendered tag or coarse heuristics in
+//! `error_kind_of`.
 
 use std::collections::HashMap;
 
@@ -44,6 +45,10 @@ pub struct ObservedCall<'a> {
     pub content: &'a str,
     /// True when the tool's action class cannot change any state.
     pub read_only: bool,
+    /// The call ended in an error (from dispatch's facts when known).
+    pub failed: bool,
+    /// The structured error kind, when known; else read from `content`.
+    pub kind: Option<&'a str>,
 }
 
 #[derive(Default)]
@@ -82,10 +87,14 @@ impl StreakTracker {
             // banner — the model still gets the page context, but for
             // breaker purposes it is the same environment wall as an
             // HTTP 403 error, so it counts under kind "blocked".
-            let is_error = hatch_tools::verification::result_reports_error(call.content);
+            let is_error = call.failed;
             let blocked = !is_error && call.content.contains("⚠ [blocked]");
             if is_error || blocked {
-                let kind = if is_error { error_kind_of(call.content) } else { "blocked".to_string() };
+                let kind = if is_error {
+                    call.kind.map_or_else(|| error_kind_of(call.content), str::to_string)
+                } else {
+                    "blocked".to_string()
+                };
                 let key = (call.name.to_string(), target.clone(), kind.clone());
                 let n = self.error_streaks.entry(key).or_insert(0);
                 *n += 1;

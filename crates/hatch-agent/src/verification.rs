@@ -1302,41 +1302,129 @@ fn superseded_states<'a>(
     Ok(superseded)
 }
 
-/// Record a direct effect intent before dispatch so a process loss cannot
-/// erase an unverified mutation. Approvals carry their own durable ledger.
-pub(crate) fn intent(
+/// Whether a direct action may run.
+pub(crate) enum Intent {
+    /// Its class needs no evidence: nothing recorded.
+    NotNeeded,
+    /// Recorded as running under this key.
+    Recorded(String),
+    /// The same action in this conversation is still held (running, ended
+    /// with an unknown outcome, or reconciled as applied and not yet
+    /// verified): it must not run again. Carries the held key and phase.
+    Held { key: String, phase: String },
+    /// The same action was already carried out by the same operation in
+    /// this conversation (an earlier turn, or before a plan was bound to
+    /// it): running it again would apply it twice. Carries its key.
+    Done { key: String },
+}
+
+/// Record a direct effect intent right before the tool runs, so a process
+/// loss cannot erase an unverified mutation, unless the same action is
+/// still held from an earlier attempt (any turn): running it again could
+/// apply it twice, so it waits for a readback and the user's account of it
+/// (`hatch approvals settle`). Nor does one the same operation already
+/// carried out: the same origin, and not two distinct plan steps that
+/// each authorize it. The check and the record are one
+/// transaction. `class` is the class dispatch decided on for this call
+/// (the plan's, rechecked), not the tool's static claim. `call` is the
+/// plain call (no operation marker, see `ResolvedCall`). Approvals carry
+/// their own durable ledger and never get here.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn begin_intent(
     agent: &Agent<'_>,
     session: &str,
+    origin: &str,
     call: &hatch_llm::ToolCall,
+    class: hatch_policy::ActionClass,
+    execution: Option<&str>,
     now: &Timestamp,
-) -> Result<Option<String>> {
-    if !agent
-        .tools
-        .get(&call.name)
-        .is_some_and(|t| hatch_tools::verification::requires_evidence(t.class()))
-    {
-        return Ok(None);
+) -> Result<Intent> {
+    if !hatch_tools::verification::requires_evidence(class) {
+        return Ok(Intent::NotNeeded);
     }
     let owner = format!("chat:{session}");
-    let key = format!("direct:{}", hatch_core::ids::random_id("effect"));
-    let contract = serde_json::json!({"tool":call.name,"arguments":call.arguments,"rules":digest(RULESET.as_bytes())}).to_string();
-    VerificationStore::new(agent.db).begin(
+    // A call carried out under a plan step shares the step claim's
+    // execution id: reconciling this record settles the step too.
+    let key = hatch_tools::execution::intent_key(
+        &execution
+            .map(str::to_string)
+            .unwrap_or_else(|| hatch_core::ids::random_id("effect")),
+    );
+    let contract = serde_json::json!({
+        "tool": call.name,
+        "arguments": call.arguments,
+        "rules": digest(RULESET.as_bytes()),
+        hatch_plan::verification::CONTRACT_ORIGIN: origin,
+    })
+    .to_string();
+    // Two records of one action are distinct operations only when each was
+    // carried out under its own plan step (see `same_operation` in
+    // dispatch): anything else is the same operation again.
+    let claims = hatch_policy::StepClaims::new(agent.db);
+    let mine = match execution {
+        Some(e) => claims.by_execution(e)?,
+        None => None,
+    };
+    let independent = |prior: &hatch_plan::verification::OpenIntent| -> Result<bool> {
+        let Some(mine) = &mine else {
+            return Ok(false);
+        };
+        let theirs = match hatch_tools::execution::execution_of_intent(&prior.key) {
+            Some(e) => claims.by_execution(e)?,
+            None => None,
+        };
+        Ok(theirs.is_some_and(|theirs| {
+            theirs.execution_id != mine.execution_id
+                && (theirs.scope != mine.scope
+                    || theirs.step_id != mine.step_id
+                    || theirs.version != mine.version)
+        }))
+    };
+    let replay = hatch_plan::verification::Replay {
+        origin,
+        independent: &independent,
+    };
+    let begun = VerificationStore::new(agent.db).begin_direct_for(
         &owner,
-        0,
         &key,
+        &call.name,
+        &call.arguments,
         &contract,
         VerificationMode::configured()?,
         now,
+        Some(&replay),
     )?;
-    Ok(Some(key))
+    Ok(match begun {
+        hatch_plan::verification::DirectBegin::Started => Intent::Recorded(key),
+        hatch_plan::verification::DirectBegin::Held(h) => Intent::Held {
+            key: h.key,
+            phase: h.phase,
+        },
+        hatch_plan::verification::DirectBegin::Done(h) => Intent::Done { key: h.key },
+    })
 }
 
+/// How a recorded intent ends once its call returned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Settlement {
+    /// It ran and succeeded: keep the output as the execution receipt.
+    Executed,
+    /// It may have taken effect and nobody can tell: the intent stays
+    /// held, as `unknown`, for reconciliation. The turn-end check treats
+    /// it as a direct action awaiting reconciliation, as it does an intent
+    /// a crash left running.
+    Unknown,
+    /// Nothing took effect (refused, or a definite failure): release it.
+    Released,
+}
+
+/// Settle a recorded intent once dispatch is done.
 pub(crate) fn settle_intent(
     agent: &Agent<'_>,
     session: &str,
     key: Option<&str>,
     output: &str,
-    has_approval: bool,
+    settlement: Settlement,
     now: &Timestamp,
 ) -> Result<()> {
     let Some(key) = key else {
@@ -1344,10 +1432,10 @@ pub(crate) fn settle_intent(
     };
     let owner = format!("chat:{session}");
     let store = VerificationStore::new(agent.db);
-    if has_approval || output.starts_with("ERROR:") {
-        store.rejected(&owner, 0, key)
-    } else {
-        store.executed(&Executed {
+    match settlement {
+        Settlement::Released => store.rejected(&owner, 0, key),
+        Settlement::Unknown => store.outcome_unknown(&owner, key, now),
+        Settlement::Executed => store.executed(&Executed {
             owner: &owner,
             version: 0,
             step: key,
@@ -1355,7 +1443,7 @@ pub(crate) fn settle_intent(
             receipt: "",
             approval: "",
             now,
-        })
+        }),
     }
 }
 

@@ -67,3 +67,62 @@ fn live_usage_renders_no_estimated_label() {
     let md = r.render_markdown();
     assert!(!md.contains("估算"), "{md}");
 }
+
+#[test]
+fn a_plan_is_finished_only_when_every_step_was_carried_out() {
+    let steps = |ids: &[&str]| ids.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let done = Coverage {
+        covered: steps(&["s1", "s2"]),
+        ..Default::default()
+    };
+    assert!(plan_finished(2, &done));
+    // A step waiting for the user's approval is not done.
+    let awaiting = Coverage {
+        covered: steps(&["s1"]),
+        awaiting: steps(&["s2"]),
+        ..Default::default()
+    };
+    assert!(!plan_finished(2, &awaiting));
+    // Nor is one whose outcome is unknown.
+    let unsettled = Coverage {
+        covered: steps(&["s1"]),
+        unsettled: steps(&["s2"]),
+        ..Default::default()
+    };
+    assert!(!plan_finished(2, &unsettled));
+    let missing = Coverage {
+        covered: steps(&["s1"]),
+        uncovered: steps(&["s2"]),
+        ..Default::default()
+    };
+    assert!(!plan_finished(2, &missing));
+    // Covering fewer steps than the plan has is never finished.
+    assert!(!plan_finished(3, &done));
+}
+
+/// Thirteenth audit P1-1: the plan check grades the calls the runtime
+/// recorded, with their arguments and class, not their tool names alone.
+/// A plan that sets a timeout of 999 is not carried out by a write of 60.
+#[test]
+fn a_write_with_other_arguments_than_the_plan_names_does_not_follow_it() {
+    use hatch_policy::ActionClass;
+    use serde_json::json;
+
+    let db = Db::open_in_memory().unwrap();
+    let plan = vec![
+        super::super::PlannedStep { tool: "read_file".into(), arguments: json!({"path": "app.toml"}) },
+        super::super::PlannedStep { tool: "write_file".into(), arguments: json!({"path": "app.toml", "timeout": 999}) },
+    ];
+    let read = CallRef::with_args("read_file", Some(json!({"path": "app.toml"})), Some(ActionClass::ReadPersonal));
+    let write = |timeout: u32| {
+        CallRef::with_args(
+            "write_file",
+            Some(json!({"path": "app.toml", "timeout": timeout})),
+            Some(ActionClass::WriteFile),
+        )
+    };
+    let wrong = plan_check(&db, "t1", &plan, vec![read.clone(), write(60)]);
+    assert!(!wrong.passed, "{}", wrong.detail);
+    let right = plan_check(&db, "t1", &plan, vec![read, write(999)]);
+    assert!(right.passed, "{}", right.detail);
+}

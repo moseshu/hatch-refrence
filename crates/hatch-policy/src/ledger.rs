@@ -21,6 +21,9 @@ pub enum LedgerState {
     InProgress,
 }
 
+/// Ledger status of an action that ran and whose reply reported an error.
+pub const REPORTED_ERROR: &str = "reported_error";
+
 pub struct ActionLedger<'a> {
     db: &'a Db,
 }
@@ -46,7 +49,10 @@ impl<'a> ActionLedger<'a> {
                 .optional()
                 .db()?;
             match row {
-                Some((s, result)) if s == "done" => Ok(LedgerState::AlreadyDone(result)),
+                // It ran: a reported error is no proof nothing changed.
+                Some((s, result)) if s == "done" || s == REPORTED_ERROR => {
+                    Ok(LedgerState::AlreadyDone(result))
+                }
                 Some((s, _)) if s == "in_progress" => Ok(LedgerState::InProgress),
                 Some(_) => {
                     c.execute(
@@ -70,6 +76,14 @@ impl<'a> ActionLedger<'a> {
 
     pub fn complete(&self, key: &str, result: &str, now: &Timestamp) -> Result<()> {
         self.finish(key, "done", result, now)
+    }
+
+    /// Record that the action ran and its supplier reported an error in
+    /// its reply (an MCP `isError` result). It is closed like a completed
+    /// action, never reopened for a retry: an error report is no proof
+    /// that nothing changed.
+    pub fn reported_error(&self, key: &str, result: &str, now: &Timestamp) -> Result<()> {
+        self.finish(key, REPORTED_ERROR, result, now)
     }
 
     /// Record a definite failure (nothing was delivered); a later `begin` may retry.

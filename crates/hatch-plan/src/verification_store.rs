@@ -4,6 +4,42 @@ use hatch_core::time::{to_rfc3339, Timestamp};
 use hatch_core::{Error, Result};
 use hatch_store::{params, Connection, Db, DbResultExt, OptionalExtension};
 
+/// A missing or damaged contract proves neither that a write may be
+/// repeated nor that a previous result can cover the current step.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ActionMatch {
+    Same,
+    Different,
+    Unknown,
+}
+
+pub(crate) fn match_blocker(db: &Db, operation: &str, step: &crate::plan::PlanStep) -> Result<ActionMatch> {
+    let conn = db.conn();
+    let mut query = conn.prepare(
+        "SELECT contract FROM verification_runs WHERE version=0 AND step_id=?1",
+    ).db()?;
+    let mut rows = query.query(params![operation]).db()?;
+    let Some(row) = rows.next().db()? else {
+        return Ok(ActionMatch::Unknown);
+    };
+    let raw: String = row.get(0).db()?;
+    if rows.next().db()?.is_some() {
+        return Ok(ActionMatch::Unknown);
+    }
+    let Ok(contract) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return Ok(ActionMatch::Unknown);
+    };
+    let (Some(tool), Some(args)) = (contract["tool"].as_str(), contract.get("arguments")) else {
+        return Ok(ActionMatch::Unknown);
+    };
+    use hatch_tools::operation::plain_arguments;
+    Ok(if tool == step.tool && plain_arguments(args) == plain_arguments(&step.arguments) {
+        ActionMatch::Same
+    } else {
+        ActionMatch::Different
+    })
+}
+
 #[derive(Clone, Debug)]
 pub struct ExecutionRecord {
     pub contract: String,
@@ -14,6 +50,67 @@ pub struct ExecutionRecord {
     pub approval_id: String,
     pub attempts: u32,
 }
+/// A direct action recorded before it ran whose outcome is not settled.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpenIntent {
+    pub owner: String,
+    pub key: String,
+    /// The frozen contract: `{"tool","arguments","rules"}`.
+    pub contract: String,
+    pub recorded_at: String,
+    /// `dispatching` (running, or its process was lost), `unknown` (ended
+    /// with an unknown outcome), or `executed` (reconciled as applied,
+    /// not yet verified). A record of an action already carried out
+    /// ([`DirectBegin::Done`]) is `executed` or `verified`.
+    pub phase: String,
+}
+
+/// Whether a direct action could be recorded to run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DirectBegin {
+    /// Recorded as running.
+    Started,
+    /// The same action is still held; nothing was recorded.
+    Held(OpenIntent),
+    /// The same action was already carried out by the same operation (see
+    /// [`Replay`]); nothing was recorded. `phase` is `executed` or
+    /// `verified`.
+    Done(OpenIntent),
+}
+
+/// What tells a direct action already carried out apart from a new one
+/// (see [`VerificationStore::begin_direct_for`]).
+pub struct Replay<'a> {
+    /// The origin the new action runs under. A record of the same action
+    /// from another run of a recurring origin (another run of a scheduled
+    /// job, see [`hatch_core::ids::same_run`]) is another operation. A
+    /// record that kept no origin ran under its conversation's own
+    /// (`owner`).
+    pub origin: &'a str,
+    /// Whether an earlier record of the same action under the same origin
+    /// is nevertheless a different operation, as two distinct plan steps
+    /// that authorize the same action are. Anything this cannot show is
+    /// the same operation.
+    pub independent: &'a dyn Fn(&OpenIntent) -> Result<bool>,
+}
+
+/// The key the origin of a direct action is kept under in its contract.
+pub const CONTRACT_ORIGIN: &str = "origin";
+
+/// The receipt of a direct action the user reconciled as applied: it took
+/// effect by their account, with no execution receipt of its own.
+pub const RECONCILED_APPLIED: &str = "reconciled:applied";
+
+fn open_intent(r: &hatch_store::rusqlite::Row<'_>) -> hatch_store::rusqlite::Result<OpenIntent> {
+    Ok(OpenIntent {
+        owner: r.get(0)?,
+        key: r.get(1)?,
+        contract: r.get(2)?,
+        recorded_at: r.get(3)?,
+        phase: r.get(4)?,
+    })
+}
+
 /// One execution receipt to persist before verification reads it back.
 pub struct Executed<'a> {
     pub owner: &'a str,
@@ -141,6 +238,26 @@ impl<'a> VerificationStore<'a> {
         Ok(())
     }
 
+    /// A user reconciled a plan step's attempt as not applied: its
+    /// dispatch record (running, or waiting on an approval) is cleared so
+    /// the plan may carry the step out again. Executed receipts are kept.
+    pub fn reopen(&self, owner: &str, version: i64, step: &str) -> Result<()> {
+        self.db.conn().execute("DELETE FROM verification_runs WHERE owner=?1 AND version=?2 AND step_id=?3 AND phase IN ('dispatching','waiting')",
+            params![owner,version,step]).db()?;
+        Ok(())
+    }
+
+    /// A plan step's attempt through `approval_id` was reconciled as not
+    /// applied: the dispatch record waiting on that approval is cleared.
+    pub fn reopen_for_approval(&self, approval_id: &str) -> Result<()> {
+        if approval_id.is_empty() {
+            return Ok(());
+        }
+        self.db.conn().execute("DELETE FROM verification_runs WHERE approval_id=?1 AND version>0 AND phase IN ('dispatching','waiting')",
+            params![approval_id]).db()?;
+        Ok(())
+    }
+
     pub fn save(&self, report: &VerificationReport) -> Result<()> {
         self.db.transaction(|c| {
             guard(c, &report.owner, report.version, self.fence.as_ref())?;
@@ -192,6 +309,198 @@ impl<'a> VerificationStore<'a> {
         keys.into_iter()
             .map(|(id, v)| Ok((id.clone(), v, self.get(owner, v, &id)?.unwrap())))
             .collect()
+    }
+
+    /// Direct actions whose outcome nobody knows yet: still running
+    /// (`dispatching`), or ended with an unknown outcome (`unknown`).
+    /// `owner` narrows the list to one conversation. Oldest first.
+    pub fn open_direct(&self, owner: Option<&str>) -> Result<Vec<OpenIntent>> {
+        let c = self.db.conn();
+        let mut q = c
+            .prepare(
+                "SELECT owner,step_id,contract,updated_at,phase FROM verification_runs \
+                 WHERE version=0 AND phase IN ('dispatching','unknown') AND step_id LIKE 'direct:%' \
+                 AND (?1 IS NULL OR owner=?1) ORDER BY rowid",
+            )
+            .db()?;
+        let rows = q
+            .query_map(params![owner], open_intent)
+            .db()?;
+        rows.collect::<hatch_store::rusqlite::Result<Vec<_>>>().db()
+    }
+
+    /// Record a direct action right before it runs, unless the same action
+    /// (`tool` with exactly these `arguments`) in this conversation is
+    /// still held: running, ended with an unknown outcome, or reconciled
+    /// by the user as applied and not yet verified. Running it again could
+    /// apply it twice. The check and the record are one transaction, so
+    /// two runners cannot both pass the check. An action carried out
+    /// before never holds it here (see [`Self::begin_direct_for`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn begin_direct(
+        &self,
+        owner: &str,
+        key: &str,
+        tool: &str,
+        arguments: &serde_json::Value,
+        contract: &str,
+        mode: VerificationMode,
+        now: &Timestamp,
+    ) -> Result<DirectBegin> {
+        self.begin_direct_for(owner, key, tool, arguments, contract, mode, now, None)
+    }
+
+    /// [`Self::begin_direct`] that, with `replay`, also refuses the same
+    /// action already carried out in this conversation (executed, or
+    /// verified) by the same operation: a later turn, or a plan bound to
+    /// the conversation later, must not apply a write that already took
+    /// effect a second time. Only the same run counts, and `replay` may
+    /// show the earlier one was another operation (see [`Replay`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn begin_direct_for(
+        &self,
+        owner: &str,
+        key: &str,
+        tool: &str,
+        arguments: &serde_json::Value,
+        contract: &str,
+        mode: VerificationMode,
+        now: &Timestamp,
+        replay: Option<&Replay<'_>>,
+    ) -> Result<DirectBegin> {
+        self.db.transaction(|c| {
+            let mut q = c
+                .prepare(
+                    "SELECT owner,step_id,contract,updated_at,phase,receipt FROM verification_runs \
+                     WHERE owner=?1 AND version=0 AND step_id LIKE 'direct:%' \
+                     AND phase IN ('dispatching','unknown','executed','verified') ORDER BY rowid",
+                )
+                .db()?;
+            let records = q
+                .query_map(params![owner], |r| Ok((open_intent(r)?, r.get::<_, String>(5)?)))
+                .db()?
+                .collect::<hatch_store::rusqlite::Result<Vec<_>>>()
+                .db()?;
+            // The record's frozen contract, when it is the same action. A
+            // record frozen before the operation marker was taken off
+            // calls may still carry it: it is read without it, as the
+            // action it named, so a stored marker never makes the same
+            // action look new.
+            let same = |h: &OpenIntent| -> Option<serde_json::Value> {
+                let frozen = serde_json::from_str::<serde_json::Value>(&h.contract).ok()?;
+                let stored = frozen
+                    .get("arguments")
+                    .map(hatch_tools::operation::plain_arguments)?;
+                (frozen.get("tool").and_then(|t| t.as_str()) == Some(tool)
+                    && stored == hatch_tools::operation::plain_arguments(arguments))
+                .then_some(frozen)
+            };
+            for (h, receipt) in &records {
+                let held = matches!(h.phase.as_str(), "dispatching" | "unknown")
+                    || (h.phase == "executed" && receipt == RECONCILED_APPLIED);
+                if held && same(h).is_some() {
+                    return Ok(DirectBegin::Held(h.clone()));
+                }
+            }
+            if let Some(replay) = replay {
+                for (h, _) in &records {
+                    if !matches!(h.phase.as_str(), "executed" | "verified") {
+                        continue;
+                    }
+                    let Some(frozen) = same(h) else { continue };
+                    let origin = frozen
+                        .get(CONTRACT_ORIGIN)
+                        .and_then(|o| o.as_str())
+                        .unwrap_or(owner);
+                    if hatch_core::ids::same_run(origin, replay.origin)
+                        && !(replay.independent)(h)?
+                    {
+                        return Ok(DirectBegin::Done(h.clone()));
+                    }
+                }
+            }
+            c.execute(
+                "INSERT INTO verification_runs(owner,version,step_id,contract,mode,phase,updated_at) \
+                 VALUES(?1,0,?2,?3,?4,'dispatching',?5)",
+                params![owner, key, contract, mode.as_str(), to_rfc3339(now)],
+            )
+            .db()?;
+            Ok(DirectBegin::Started)
+        })
+    }
+
+    /// A running direct action ended and nobody can tell whether it took
+    /// effect: it waits for reconciliation.
+    ///
+    /// The record must still be running: settling one that is not (it
+    /// was settled meanwhile, or never begun) is an error, so a caller
+    /// settling it together with the step it holds writes neither.
+    pub fn outcome_unknown(&self, owner: &str, key: &str, now: &Timestamp) -> Result<()> {
+        let n = self
+            .db
+            .conn()
+            .execute(
+                "UPDATE verification_runs SET phase='unknown',updated_at=?3 \
+                 WHERE owner=?1 AND version=0 AND step_id=?2 AND phase='dispatching'",
+                params![owner, key, to_rfc3339(now)],
+            )
+            .db()?;
+        if n != 1 {
+            return Err(Error::Invalid(format!(
+                "direct action {key} is no longer recorded as running; its outcome was not recorded"
+            )));
+        }
+        Ok(())
+    }
+
+    /// The user says a direct action recorded as running is not running
+    /// any more (its process is gone): its outcome is unknown. A running
+    /// action is never released or reconciled directly, since its real
+    /// receipt may still arrive. Returns false if it is not running.
+    pub fn interrupted(&self, owner: &str, key: &str, now: &Timestamp) -> Result<bool> {
+        let n = self
+            .db
+            .conn()
+            .execute(
+                "UPDATE verification_runs SET phase='unknown',updated_at=?3 \
+                 WHERE owner=?1 AND version=0 AND step_id=?2 AND phase='dispatching'",
+                params![owner, key, to_rfc3339(now)],
+            )
+            .db()?;
+        Ok(n == 1)
+    }
+
+    /// The user's account of a direct action whose outcome was unknown.
+    /// `applied` keeps it, under its own identity, as an executed action
+    /// still to be verified (with `note` as its output); until verified,
+    /// the same action is not run again. Otherwise nothing took effect and
+    /// the record is released, so the same action may run again. Only an
+    /// action that ended unknown can be reconciled, never one still
+    /// running. Returns false if there is no such action.
+    pub fn settle_open(
+        &self,
+        owner: &str,
+        key: &str,
+        applied: bool,
+        note: &str,
+        now: &Timestamp,
+    ) -> Result<bool> {
+        let c = self.db.conn();
+        let n = if applied {
+            c.execute(
+                "UPDATE verification_runs SET phase='executed',output=?3,receipt=?4,updated_at=?5 \
+                 WHERE owner=?1 AND version=0 AND step_id=?2 AND phase='unknown'",
+                params![owner, key, note, RECONCILED_APPLIED, to_rfc3339(now)],
+            )
+        } else {
+            c.execute(
+                "DELETE FROM verification_runs \
+                 WHERE owner=?1 AND version=0 AND step_id=?2 AND phase='unknown'",
+                params![owner, key],
+            )
+        }
+        .db()?;
+        Ok(n == 1)
     }
 
     pub fn latest(
@@ -254,3 +563,7 @@ pub(crate) fn guard(
 #[cfg(test)]
 #[path = "../tests/unit/verification_store_fence_tests.rs"]
 mod fence_tests;
+
+#[cfg(test)]
+#[path = "../tests/unit/direct_replay.rs"]
+mod direct_replay_tests;

@@ -77,7 +77,23 @@ impl Db {
 
     /// Apply the schema. Idempotent.
     pub fn migrate(&self) -> Result<()> {
-        let c = self.conn();
+        // Serialize openers and commit DDL, data recovery and its completion
+        // marker together. A failed migration must be safe to open again.
+        self.transaction(|c| self.migrate_in(c))
+    }
+
+    fn migrate_in(&self, c: &Connection) -> Result<()> {
+        let exists = |table: &str| -> Result<bool> {
+            c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+                params![table],
+                |r| r.get(0),
+            )
+            .db()
+        };
+        // Some earlier builds committed the tables before backfilling
+        // them. Table existence alone is not proof of completed recovery.
+        let had_firings = exists("job_firings")?;
         c.execute_batch(schema::SCHEMA).db()?;
         // Column added in schema v7: existing databases created the table
         // without it, and `CREATE TABLE IF NOT EXISTS` never alters them.
@@ -549,6 +565,36 @@ impl Db {
             )
             .db()?;
         }
+        // Step claims record the approved snapshot they were taken under,
+        // the call that took them, and the operation a blocked step waits
+        // on. A database created before these columns existed gets them
+        // empty (no snapshot, call or blocking operation recorded).
+        for (column, ddl) in [
+            (
+                "basis",
+                "ALTER TABLE step_claims ADD COLUMN basis TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "call_ref",
+                "ALTER TABLE step_claims ADD COLUMN call_ref TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "blocked_by",
+                "ALTER TABLE step_claims ADD COLUMN blocked_by TEXT NOT NULL DEFAULT ''",
+            ),
+        ] {
+            let has: bool = {
+                let mut st = c.prepare("PRAGMA table_info(step_claims)").db()?;
+                let rows = st.query_map([], |r| r.get::<_, String>(1)).db()?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()
+                    .db()?
+                    .iter()
+                    .any(|n| n == column)
+            };
+            if !has {
+                c.execute(ddl, []).db()?;
+            }
+        }
         // The index lives here, not in the schema batch: the batch runs
         // before these ALTERs, and on a pre-v18 database the columns do
         // not exist yet when it runs.
@@ -568,7 +614,110 @@ impl Db {
             params![hatch_core::BUILD_TAG],
         )
         .db()?;
+        const RECOVERED: &str = "job_firings_recovered_v1";
+        if !had_firings || self.meta(RECOVERED)?.as_deref() != Some("1") {
+            self.recover_unfinished_firings(None)?;
+            self.set_meta(RECOVERED, "1")?;
+        }
         Ok(())
+    }
+
+    /// Give each unfinished scheduled firing of a database from before
+    /// firings were recorded (`job_firings`) the operation its runs carried
+    /// out, so its retry does not run again what an earlier attempt already
+    /// did. A job's firing is unfinished when it was waiting for a retry
+    /// (failures counted, or its last run cancelled) or its latest
+    /// scheduled run was cancelled or never ended (its process stopped).
+    /// Its operation is the one the versions before used: the first of
+    /// the scheduled runs, in its whole history, that failed, was
+    /// cancelled or never ended since the last one that completed (manual
+    /// runs and missed firings neither start nor break that streak). An
+    /// unfinished firing whose operation cannot be found is not guessed:
+    /// the job is paused, for the user to check what it did before
+    /// enabling it again. One transaction.
+    pub fn recover_unfinished_firings(&self, only_job: Option<&str>) -> Result<()> {
+        self.transaction(|c| {
+            let jobs: Vec<(String, String, i64, String)> = {
+                let mut st = c
+                    .prepare("SELECT id, name, consecutive_failures, last_status FROM jobs \
+                              WHERE (?1 IS NULL OR jobs.id = ?1) AND NOT EXISTS \
+                              (SELECT 1 FROM job_firings f WHERE f.job_id = jobs.id)")
+                    .db()?;
+                let rows = st
+                    .query_map(params![only_job], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                    .db()?;
+                rows.collect::<rusqlite::Result<Vec<_>>>().db()?
+            };
+            let at = to_rfc3339(&now());
+            for (job, name, failures, last_status) in jobs {
+                // The streak of unfinished scheduled runs, newest first.
+                let mut streak: Vec<(String, Option<String>, String)> = Vec::new();
+                {
+                    let mut st = c
+                        .prepare(
+                            "SELECT id, scheduled_for, status, trigger FROM job_runs WHERE job_id = ?1 \
+                             ORDER BY started_at DESC, rowid DESC",
+                        )
+                        .db()?;
+                    let rows = st
+                        .query_map(params![job], |r| {
+                            Ok((
+                                r.get::<_, String>(0)?,
+                                r.get::<_, Option<String>>(1)?,
+                                r.get::<_, String>(2)?,
+                                r.get::<_, String>(3)?,
+                            ))
+                        })
+                        .db()?;
+                    for row in rows {
+                        let (id, scheduled_for, status, trigger) = row.db()?;
+                        if trigger == "manual" || status == "missed" {
+                            continue;
+                        }
+                        if !matches!(status.as_str(), "failed" | "cancelled" | "running") {
+                            break;
+                        }
+                        streak.push((id, scheduled_for, status));
+                    }
+                }
+                let latest_open = streak
+                    .first()
+                    .is_some_and(|(_, _, status)| status != "failed");
+                let pending = failures > 0 || last_status == "cancelled" || latest_open;
+                if !pending {
+                    continue;
+                }
+                match (streak.first(), streak.last()) {
+                    (Some((_, _, state)), Some((head, scheduled_for, _))) => {
+                        c.execute(
+                            "INSERT OR IGNORE INTO job_firings(job_id, operation, scheduled_for, state, attempts, updated_at) \
+                             VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+                            params![job, head, scheduled_for, state, streak.len() as i64, at],
+                        )
+                        .db()?;
+                        c.execute(
+                            "INSERT INTO audit(ts, actor, event, detail) VALUES(?1, 'scheduler', 'job_firing_recovered', ?2)",
+                            params![at, format!("{name}: unfinished firing carries operation {head}")],
+                        )
+                        .db()?;
+                    }
+                    _ => {
+                        let reason = "升级前有未完成的定时触发，无法确定它此前执行过什么；已暂停，请核对后用 `hatch jobs enable` 重新启用";
+                        c.execute(
+                            "UPDATE jobs SET enabled = 0, disabled_reason = ?2 WHERE id = ?1",
+                            params![job, reason],
+                        )
+                        .db()?;
+                        c.execute(
+                            "INSERT INTO audit(ts, actor, event, detail) VALUES(?1, 'scheduler', 'job_paused_on_upgrade', ?2)",
+                            params![at, format!("{name}: unfinished firing with no recorded run")],
+                        )
+                        .db()?;
+                    }
+                }
+            }
+            Ok(())
+        })
     }
 
     /// Locked connection for domain repositories. Hold it only for the
@@ -579,8 +728,27 @@ impl Db {
 
     /// Run `f` inside a transaction; rolls back on error. Other threads are
     /// kept out for the whole transaction.
+    ///
+    /// Called inside another transaction (on the same thread), `f` runs in
+    /// a savepoint of the enclosing one: an error rolls back only `f`'s
+    /// writes, and nothing is committed until the outermost transaction
+    /// commits. So operations that are each atomic compose into one
+    /// atomic change of several records.
     pub fn transaction<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
         let c = self.conn();
+        if !c.is_autocommit() {
+            c.execute_batch("SAVEPOINT nested").db()?;
+            return match f(&c) {
+                Ok(v) => {
+                    c.execute_batch("RELEASE nested").db()?;
+                    Ok(v)
+                }
+                Err(e) => {
+                    let _ = c.execute_batch("ROLLBACK TO nested; RELEASE nested");
+                    Err(e)
+                }
+            };
+        }
         c.execute_batch("BEGIN IMMEDIATE").db()?;
         match f(&c) {
             Ok(v) => {

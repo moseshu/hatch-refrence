@@ -243,6 +243,16 @@ pub fn run(home: Option<&Path>, cmd: PlanCmd) -> Result<()> {
             risk,
         } => {
             let plan = store.get(&id)?.ok_or_else(|| anyhow!("plan {id} 不存在"))?;
+            // A task's plan moves with the task: its version, its step
+            // mirror and its approvals change together, through one entry.
+            if let Some(task) = hatch_tasks::TaskStore::new(&app.db).by_plan(&id)? {
+                return Err(anyhow!(
+                    "计划 {id} 属于任务 {}：请用 `hatch task edit-step {} --step {step} --expected-version {}` 修改（任务版本、步骤镜像与旧审批会一起更新）",
+                    task.id,
+                    task.id,
+                    plan.version
+                ));
+            }
             let current = plan
                 .steps
                 .iter()
@@ -293,10 +303,13 @@ pub fn run(home: Option<&Path>, cmd: PlanCmd) -> Result<()> {
                     .transpose()
                     .map_err(|e| anyhow!(e.to_string()))?,
             };
-            let plan = store.edit_step(&id, &step, edit, &now)?;
+            // Conditional on the version the edit was checked against;
+            // the edit commits the next version, voiding whatever the old
+            // one authorized.
+            let edited = store.edit_step_at(&id, &step, edit, Some(plan.version), &now)?;
             println!(
-                "步骤 {step} 已修改。计划 {} 回到待审批（改动需要重新批准）。",
-                plan.id
+                "步骤 {step} 已修改。计划 {} v{} → v{}，回到待审批（改动需要重新批准，旧版本下的审批已失效）。",
+                edited.id, plan.version, edited.version
             );
         }
         PlanCmd::Run { id } => {

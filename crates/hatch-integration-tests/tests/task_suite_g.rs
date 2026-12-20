@@ -99,7 +99,7 @@ fn approval_id(result: &str) -> String {
     let start = result.find("apr_").expect(result);
     let rest = &result[start..];
     let end = rest
-        .find(|c: char| c.is_whitespace() || c == '，' || c == '。')
+        .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
         .unwrap_or(rest.len());
     rest[..end].to_string()
 }

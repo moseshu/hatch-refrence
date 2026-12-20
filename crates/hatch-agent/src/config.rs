@@ -121,10 +121,16 @@ pub struct AgentConfig {
     /// Not exposed in user configuration.
     pub recall: RecallMode,
     /// Check a proposed event's date against the dates the user named
-    /// this turn (see [`crate::date_guard`]). Product entry points turn
-    /// it on; the default stays off so scripted fixtures whose dates
-    /// were never tied to their wording keep their behaviour.
+    /// this turn (see [`crate::date_guard`]). A calendar-specific
+    /// inference that has not passed acceptance: off by default and at
+    /// every entry point until T10b replaces it with generic time
+    /// constraints the tools declare.
     pub date_check: bool,
+    /// Let a revised event proposal replace this turn's earlier one (see
+    /// [`crate::event_revision`]). Infers "the same meeting" from titles,
+    /// times and attendees, so it stays off until T09 replaces it with
+    /// explicit proposal references.
+    pub event_revision: bool,
     /// The user's own request, when the turn input wraps it in runtime
     /// context (a scheduled task's trigger-time line). Checks of the
     /// model's actions against what the user said (`date_check`) read
@@ -199,6 +205,7 @@ impl Default for AgentConfig {
             intent_gate: hatch_tools::IntentGateMode::Off,
             recall: RecallMode::Auto,
             date_check: false,
+            event_revision: false,
             request_text: None,
         }
     }

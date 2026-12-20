@@ -127,6 +127,20 @@ impl ActionClass {
         self.reversibility() == Reversibility::Irreversible
     }
 
+    /// Whether an action of this class does work a plan must authorize:
+    /// anything but reading, browsing or drafting for the user to review.
+    /// A plan step of such a class is carried out at most once per plan
+    /// version (see `step_claims`).
+    pub fn changes_state(&self) -> bool {
+        !matches!(
+            self,
+            ActionClass::ReadPersonal
+                | ActionClass::DraftMessage
+                | ActionClass::FetchWeb
+                | ActionClass::BrowseLocal
+        )
+    }
+
     /// Most autonomy the user may ever configure for this class without a grant.
     pub fn autonomy_ceiling(&self) -> Autonomy {
         match self {

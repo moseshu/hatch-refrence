@@ -20,6 +20,8 @@
 //! * [`planner`]  — ask the model for a plan for a task.
 //! * [`execute`]  — run an approved plan step by step.
 //! * [`approval`] — plan approvals via the approval queue.
+//! * [`reconcile`] — a user's account of actions whose outcome is unknown,
+//!   settled across every record they left, for every entry point.
 
 pub mod acceptance;
 pub mod approval;
@@ -27,6 +29,7 @@ pub mod execute;
 pub mod failure;
 pub mod plan;
 pub mod planner;
+pub mod reconcile;
 pub mod replan;
 pub mod store;
 pub mod validate;

@@ -2,7 +2,14 @@ use super::*;
 use serde_json::json;
 
 fn call<'a>(name: &'a str, args: &'a serde_json::Value, content: &'a str, read_only: bool) -> ObservedCall<'a> {
-    ObservedCall { name, arguments: args, content, read_only }
+    ObservedCall {
+        name,
+        arguments: args,
+        content,
+        read_only,
+        failed: hatch_tools::verification::result_reports_error(content),
+        kind: None,
+    }
 }
 
 #[test]

@@ -58,6 +58,13 @@ pub struct TurnReport {
     /// D2: what this turn did against its bound plan (None when the turn
     /// was unbound). Carries even when the turn answered normally.
     pub plan: Option<PlanTurnReport>,
+    /// Every call this turn, in order, with what it came to: the record
+    /// the plan check reads (the reported tool, its arguments, the class
+    /// dispatch acted on, the stage it reached and the approval it went
+    /// through), for evaluations that judge a trajectory the same way.
+    /// A stage is as of the call; an approval decided later is not
+    /// reflected here.
+    pub calls: Vec<crate::reanchor::CallRef>,
 }
 
 impl Default for TurnReport {
@@ -77,6 +84,7 @@ impl Default for TurnReport {
             tainted: false,
             subagents: vec![],
             plan: None,
+            calls: vec![],
         }
     }
 }
@@ -133,10 +141,22 @@ impl TurnReport {
             s.push_str(&format!("已做：{}。已经生效的操作不会回滚。\n", self.done_summary()));
         }
         if let Some(p) = &self.plan {
+            let mut waiting: Vec<String> = Vec::new();
+            if !p.awaiting.is_empty() {
+                waiting.push(format!("{} 步待审批", p.awaiting.len()));
+            }
+            if !p.unsettled.is_empty() {
+                waiting.push(format!("{} 步结果未知、待对账", p.unsettled.len()));
+            }
+            let awaiting = if waiting.is_empty() {
+                String::new()
+            } else {
+                format!("（另有 {}）", waiting.join("，"))
+            };
             s.push_str(&format!(
-                "计划覆盖：{} / {} 步；计划外调用：{}。\n",
+                "计划覆盖：{} / {} 步{awaiting}；计划外调用：{}。\n",
                 p.covered.len(),
-                p.covered.len() + p.uncovered.len(),
+                p.covered.len() + p.awaiting.len() + p.unsettled.len() + p.uncovered.len(),
                 if p.off_plan.is_empty() {
                     "无".into()
                 } else {
