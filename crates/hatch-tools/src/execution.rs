@@ -77,12 +77,25 @@ pub fn admit(
     class: ActionClass,
     now: &Timestamp,
 ) -> Result<Admission> {
+    admit_prepared(db, step, class, now, |_| Ok(None))
+}
+
+/// Prepare an intent only after selecting its step. A blocker returned
+/// for that step is committed in place of a runnable claim.
+pub fn admit_prepared(
+    db: &Db,
+    step: Option<&StepScope>,
+    class: ActionClass,
+    now: &Timestamp,
+    prepare: impl FnOnce(Option<&StepClaim>) -> Result<Option<String>>,
+) -> Result<Admission> {
     let Some(step) = step.filter(|_| class.changes_state()) else {
+        prepare(None)?;
         return Ok(Admission::Run(RunBasis::default()));
     };
     let execution = hatch_core::ids::random_id("exec");
     Ok(
-        match StepClaims::new(db).claim_call(
+        match StepClaims::new(db).claim_prepared(
             &step.scope,
             step.version,
             &step.candidates,
@@ -91,6 +104,7 @@ pub fn admit(
             &step.owner,
             &step.call_ref,
             now,
+            |claim| prepare(Some(claim)),
         )? {
             Claim::Taken(_) => Admission::Run(RunBasis {
                 step_claim: Some(execution),

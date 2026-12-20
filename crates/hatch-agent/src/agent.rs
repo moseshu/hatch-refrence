@@ -1610,7 +1610,7 @@ impl<'a> Agent<'a> {
                 // Exact-duplicate circuit breaker: an identical call that
                 // already succeeded this turn is intercepted, not re-run.
                 // A repeat after an error stays allowed (transient retry).
-                let dup_key = (identity.name.clone(), canonical_args(&identity.arguments));
+                let dup_key = (identity.name.clone(), hatch_core::digest::canonical_json(&identity.arguments));
                 let prior = if repeat_question {
                     None
                 } else {
@@ -1668,7 +1668,7 @@ impl<'a> Agent<'a> {
                 // The execution holding a plan step for this call, if any.
                 let mut step_claim: Option<String> = None;
                 let mut before_run = |run: BeforeRun| -> Result<hatch_tools::RunBasis> {
-                    let mut basis = hatch_tools::RunBasis::default();
+                    use crate::verification::Intent;
                     // A bound plan is the exact list of actions the user
                     // approved: a state-changing call that no step names
                     // is neither run nor queued, on any path. The drift
@@ -1681,7 +1681,7 @@ impl<'a> Agent<'a> {
                             )));
                         }
                     }
-                    if let Some(p) = turn_plan.as_ref() {
+                    let scope = if let Some(p) = turn_plan.as_ref() {
                         // `identity` never carries the runtime's operation
                         // marker (see `ResolvedCall`): the plan judges the
                         // action alone.
@@ -1702,91 +1702,51 @@ impl<'a> Agent<'a> {
                         // effect, the same way every entry point does, so
                         // no other turn, session or plan run can carry out
                         // the same step again.
-                        let scope = hatch_tools::StepScope {
+                        Some(hatch_tools::StepScope {
                             scope: p.scope(),
                             version: p.version(),
                             candidates: p.authorizing_steps(&attempt),
-                            arguments_digest: hatch_plan::verification::digest(
-                                canonical_args(&plain).as_bytes(),
-                            ),
+                            arguments_digest: hatch_plan::verification::arguments_digest(&plain),
                             owner: format!("chat:{session}"),
                             call_ref: call.id.clone(),
-                        };
-                        match hatch_tools::execution::admit(self.db, Some(&scope), run.class, now) {
-                            Ok(hatch_tools::Admission::Run(b)) => basis = b,
-                            Ok(refused) => {
-                                return Err(hatch_tools::execution::refusal(&refused, &identity.name)
-                                    .unwrap_or_else(|| hatch_core::Error::Invalid("not admitted".into())));
+                        })
+                    } else {
+                        None
+                    };
+                    let mut intent = Intent::NotNeeded;
+                    let admission = hatch_tools::execution::admit_prepared(
+                        self.db, scope.as_ref(), run.class, now, |claim| {
+                            // Approvals have their own durable ledger.
+                            if run.path == RunPath::Direct {
+                                intent = crate::verification::begin_intent(
+                                    self, session, &origin, identity, run.class, claim, now,
+                                )?;
                             }
-                            Err(e) => {
-                                intent_error = Some(e);
-                                return Err(hatch_core::Error::Invalid(
-                                    "the action could not be recorded before running; it was not run".into(),
-                                ));
-                            }
+                            Ok(match &intent {
+                                Intent::Held { key, .. } | Intent::Done { key } => Some(key.clone()),
+                                _ => None,
+                            })
+                        },
+                    ).map_err(|e| {
+                        intent_error = Some(e);
+                        hatch_core::Error::Invalid(
+                            "the action could not be recorded before running; it was not run".into(),
+                        )
+                    })?;
+                    match intent {
+                        Intent::Held { key, phase } => {
+                            return Err(hatch_core::Error::UnknownOutcome(held_message(&key, &phase)));
                         }
-                        step_claim = basis.step_claim.clone();
+                        Intent::Done { key } => return Err(hatch_core::Error::Denied(done_message(&key))),
+                        Intent::Recorded(key) => effect_intent = Some(key),
+                        Intent::NotNeeded => {}
                     }
-                    // Approvals keep their own durable ledger; only a
-                    // direct run needs its intent recorded here.
-                    if run.path != RunPath::Direct {
-                        return Ok(basis);
-                    }
-                    match crate::verification::begin_intent(
-                        self,
-                        session,
-                        &origin,
-                        identity,
-                        run.class,
-                        basis.step_claim.as_deref(),
-                        now,
-                    ) {
-                        Ok(crate::verification::Intent::NotNeeded) => Ok(basis),
-                        Ok(crate::verification::Intent::Recorded(key)) => {
-                            effect_intent = Some(key);
-                            Ok(basis)
-                        }
-                        // The same action is still held from an earlier
-                        // attempt (any turn): it may already have taken
-                        // effect, so this one is not run. Nothing was
-                        // attempted for the plan step: it is held as
-                        // blocked by that operation, never as an attempt
-                        // of its own, so another session or plan run
-                        // neither retries it nor reconciles it apart from
-                        // the operation it waits on.
-                        Ok(crate::verification::Intent::Held { key, phase }) => {
-                            if let Some(execution) = step_claim.take() {
-                                if let Err(e) =
-                                    hatch_policy::StepClaims::new(self.db).blocked(&execution, &key, now)
-                                {
-                                    intent_error = Some(e);
-                                }
-                            }
-                            Err(hatch_core::Error::UnknownOutcome(held_message(&key, &phase)))
-                        }
-                        // The same operation already carried it out: a
-                        // second run would apply it twice. The step is
-                        // held as blocked by that operation (not marked
-                        // done: the earlier receipt was not taken under
-                        // this step, and only a user can say it covers
-                        // it), so nothing repeats it or completes it.
-                        Ok(crate::verification::Intent::Done { key }) => {
-                            if let Some(execution) = step_claim.take() {
-                                if let Err(e) =
-                                    hatch_policy::StepClaims::new(self.db).blocked(&execution, &key, now)
-                                {
-                                    intent_error = Some(e);
-                                }
-                            }
-                            Err(hatch_core::Error::Denied(done_message(&key)))
-                        }
-                        Err(e) => {
-                            intent_error = Some(e);
-                            Err(hatch_core::Error::Invalid(
-                                "the action could not be recorded before running; it was not run".into(),
-                            ))
-                        }
-                    }
+                    let hatch_tools::Admission::Run(basis) = admission else {
+                        return Err(hatch_tools::execution::refusal(&admission, &identity.name)
+                            .unwrap_or_else(|| hatch_core::Error::Invalid("not admitted".into())));
+                    };
+                    step_claim = basis.step_claim.clone();
+                    Ok(basis)
                 };
                 let mut reported_name = call.name.clone();
                 // Structured facts of what ran, for calls that went
@@ -1928,9 +1888,6 @@ impl<'a> Agent<'a> {
                 // must leave no executed record and must not block
                 // the corrected retry as a duplicate.
                 if let Some(e) = intent_error.take() {
-                    if let Some(execution) = &step_claim {
-                        let _ = hatch_policy::StepClaims::new(self.db).release(execution);
-                    }
                     return Err(e);
                 }
                 let executed = reported_name == identity.name
@@ -2047,6 +2004,16 @@ impl<'a> Agent<'a> {
                         DispatchOutcome::PendingApproval
                         | DispatchOutcome::AlreadyHandled(ApprovalStatus::Approved),
                     ) => CallStage::Awaiting,
+                    Some(DispatchOutcome::Failed)
+                        if facts.as_ref().is_some_and(|f| f.effect.uncertain()) =>
+                    {
+                        CallStage::Unsettled
+                    }
+                    Some(DispatchOutcome::AlreadyHandled(_))
+                        if facts.as_ref().is_some_and(DispatchFacts::is_error) =>
+                    {
+                        CallStage::Unsettled
+                    }
                     Some(DispatchOutcome::AlreadyHandled(ApprovalStatus::Executed)) => {
                         CallStage::Done
                     }
@@ -2261,8 +2228,6 @@ impl<'a> Agent<'a> {
     }
 }
 
-/// Canonical form of tool arguments for exact-duplicate detection:
-/// object keys sorted recursively, so key order never hides a repeat.
 /// One call of a step, as the streak tracker will see it.
 struct Observed {
     name: String,
@@ -2345,36 +2310,5 @@ impl Outcome {
                 }
             }
         }
-    }
-}
-
-fn canonical_args(v: &serde_json::Value) -> String {
-    match v {
-        serde_json::Value::Object(map) => {
-            let mut keys: Vec<&String> = map.keys().collect();
-            keys.sort();
-            let inner: Vec<String> = keys
-                .iter()
-                .map(|k| {
-                    format!(
-                        "{}:{}",
-                        serde_json::to_string(k).unwrap_or_default(),
-                        canonical_args(&map[*k])
-                    )
-                })
-                .collect();
-            format!("{{{}}}", inner.join(","))
-        }
-        serde_json::Value::Array(items) => {
-            format!(
-                "[{}]",
-                items
-                    .iter()
-                    .map(canonical_args)
-                    .collect::<Vec<_>>()
-                    .join(",")
-            )
-        }
-        other => other.to_string(),
     }
 }

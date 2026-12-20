@@ -56,20 +56,20 @@ pub struct Unsettled {
 
 /// Replanning can carry the blocker forward to guard against replay.
 /// Only the current definition of the step can authorize coverage.
-fn covers_current_step(db: &Db, claim: &StepClaim) -> Result<bool> {
+fn current_step_match(db: &Db, claim: &StepClaim) -> Result<ActionMatch> {
     let Some(id) = claim.scope.strip_prefix("plan:") else {
-        return Ok(false);
+        return Ok(ActionMatch::Different);
     };
     let Some(plan) = crate::PlanStore::new(db).get(id)? else {
-        return Ok(false);
+        return Ok(ActionMatch::Different);
     };
     if plan.version as i64 != claim.version {
-        return Ok(false);
+        return Ok(ActionMatch::Different);
     }
     let Some(step) = plan.steps.iter().find(|s| s.id == claim.step_id) else {
-        return Ok(false);
+        return Ok(ActionMatch::Different);
     };
-    Ok(match_blocker(db, &claim.blocked_by, step)? == ActionMatch::Same)
+    match_blocker(db, &claim.blocked_by, step)
 }
 
 /// Every action waiting for reconciliation, whichever entry point carried
@@ -92,8 +92,16 @@ pub fn unsettled(db: &Db) -> Result<Vec<Unsettled>> {
     let open = VerificationStore::new(db).open_direct(None)?;
     let mut blocked = Vec::new();
     for (claim, state) in StepClaims::new(db).blocked_steps()? {
-        if covers_current_step(db, &claim)? {
-            blocked.push((claim, state));
+        match current_step_match(db, &claim)? {
+            ActionMatch::Same => blocked.push((claim, state)),
+            ActionMatch::Different => {}
+            ActionMatch::Unknown => out.push(Unsettled {
+                subject: claim.execution_id,
+                owner: claim.owner,
+                state: "未执行：原操作记录缺失或损坏，无法核对步骤。请恢复原始证据，禁止重试或直接核销".into(),
+                detail: format!("{} v{} 步骤 {}，原操作 {}", claim.scope, claim.version, claim.step_id, claim.blocked_by),
+                since: String::new(),
+            }),
         }
     }
     for o in &open {
@@ -438,7 +446,7 @@ fn settle_blocked(
     note: &str,
     now: &Timestamp,
 ) -> Result<Reconciled> {
-    if !covers_current_step(db, claim)? {
+    if current_step_match(db, claim)? != ActionMatch::Same {
         return Err(Error::Invalid(format!(
             "{key} cannot cover this plan step: the original action does not match its current definition"
         )));

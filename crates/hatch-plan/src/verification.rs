@@ -114,6 +114,13 @@ pub fn digest(bytes: &[u8]) -> String {
     hatch_tools::checkpoint::content_hash(bytes)
 }
 
+/// Plan and chat claims compare only action arguments, independent of
+/// object insertion order and the runtime's separate-operation marker.
+pub fn arguments_digest(args: &serde_json::Value) -> String {
+    let plain = hatch_tools::operation::plain_arguments(args);
+    digest(hatch_core::digest::canonical_json(&plain).as_bytes())
+}
+
 pub(crate) fn contract(plan: &Plan, step: &PlanStep) -> Result<String> {
     Ok(
         serde_json::json!({"schema":1,"rules":digest(RULESET.as_bytes()),

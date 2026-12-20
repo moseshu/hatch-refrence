@@ -230,6 +230,28 @@ impl<'a> StepClaims<'a> {
         call_ref: &str,
         now: &Timestamp,
     ) -> Result<Claim> {
+        self.claim_prepared(
+            scope, version, candidates, execution_id, arguments_digest, owner, call_ref, now,
+            |_| Ok(None),
+        )
+    }
+
+    /// Once a free step is selected, prepare its direct intent under the
+    /// same write lock. Return the prior operation's key to insert an
+    /// already blocked claim. No intermediate runnable claim is visible.
+    #[allow(clippy::too_many_arguments)]
+    pub fn claim_prepared(
+        &self,
+        scope: &str,
+        version: i64,
+        candidates: &[String],
+        execution_id: &str,
+        arguments_digest: &str,
+        owner: &str,
+        call_ref: &str,
+        now: &Timestamp,
+        prepare: impl FnOnce(&StepClaim) -> Result<Option<String>>,
+    ) -> Result<Claim> {
         self.db.transaction(|c| {
             // The plan may have changed since the caller bound it: a
             // version or approval that is gone authorizes nothing new.
@@ -269,12 +291,39 @@ impl<'a> StepClaims<'a> {
             // Phase 2: no candidate holds this operation; claim the first
             // free step, or report the first held one when none is free.
             if let Some(step) = first_free {
-                c.execute(
+                let mut claim = StepClaim {
+                    scope: scope.into(),
+                    version,
+                    step_id: step.clone(),
+                    execution_id: execution_id.into(),
+                    arguments_digest: arguments_digest.into(),
+                    status: ClaimStatus::Claimed,
+                    approval_id: String::new(),
+                    owner: owner.into(),
+                    basis,
+                    call_ref: call_ref.into(),
+                    blocked_by: String::new(),
+                };
+                if let Some(key) = prepare(&claim)? {
+                    if key.is_empty() {
+                        return Err(Error::Invalid("empty blocker key".into()));
+                    }
+                    claim.status = ClaimStatus::Blocked;
+                    claim.blocked_by = key;
+                }
+                let inserted = c.execute(
                     "INSERT OR REPLACE INTO step_claims(scope,version,step_id,execution_id,arguments_digest,status,approval_id,owner,updated_at,basis,call_ref,blocked_by) \
-                     VALUES(?1,?2,?3,?4,?5,'claimed','',?6,?7,?8,?9,'')",
-                    params![scope, version, step, execution_id, arguments_digest, owner, to_rfc3339(now), basis, call_ref],
+                     VALUES(?1,?2,?3,?4,?5,?6,'',?7,?8,?9,?10,?11)",
+                    params![scope, version, step, execution_id, arguments_digest, claim.status.as_str(),
+                            owner, to_rfc3339(now), claim.basis, call_ref, claim.blocked_by],
                 )
                 .db()?;
+                if inserted != 1 {
+                    return Err(Error::Storage("step claim was not recorded".into()));
+                }
+                if claim.status == ClaimStatus::Blocked {
+                    return Ok(Claim::Held(claim));
+                }
                 return Ok(Claim::Taken(step.clone()));
             }
             first_held

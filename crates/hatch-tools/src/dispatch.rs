@@ -556,7 +556,8 @@ fn resolve_idempotency_key(
 ///   origin in the same turn: a call repeated within a turn (a retry, a
 ///   resumed turn) is that turn's operation again. Callers without turns
 ///   (an empty turn id: workflows, the MCP server) keep one operation per
-///   origin, as before;
+///   origin, as before. A scheduled retry can also prove both turns
+///   belong to the same firing and repeat the same immutable action;
 /// * anything else that reaches the same key — the same conversation in
 ///   another turn, or a plan step against a standalone approval of its own
 ///   conversation — may be the same request repeated or a new, separate
@@ -566,8 +567,7 @@ fn resolve_idempotency_key(
 fn same_operation(
     db: &Db,
     existing: &hatch_policy::Approval,
-    origin: &str,
-    turn_id: &str,
+    proposal: &NewApproval,
     step_claim: Option<&str>,
 ) -> Result<bool> {
     let claims = hatch_policy::StepClaims::new(db);
@@ -583,7 +583,18 @@ fn same_operation(
                     && theirs.step_id == mine.step_id
                     && theirs.version == mine.version)
         }
-        (None, None) => existing.origin == origin && existing.turn_id == turn_id,
+        (None, None) if step_claim.is_none() && existing.origin == proposal.origin => {
+            existing.turn_id == proposal.turn_id
+                || (existing.kind == proposal.kind
+                    && existing.class == proposal.class
+                    && existing.payload_intact()
+                    && existing.payload == proposal.payload
+                    && hatch_scheduler::JobStore::new(db).retry_owns_turns(
+                        &proposal.origin,
+                        &existing.turn_id,
+                        &proposal.turn_id,
+                    )?)
+        }
         _ => false,
     })
 }
@@ -781,7 +792,7 @@ fn route_operation(
             return Ok(None);
         };
         Ok(Some(
-            if same_operation(db, &existing, &a.origin, &a.turn_id, step_claim)? {
+            if same_operation(db, &existing, a, step_claim)? {
                 Held::Same(existing_outcome(existing)?)
             } else {
                 Held::Unclear(Box::new(existing))
@@ -1282,21 +1293,37 @@ pub fn dispatch_operation(
             }
             Ok(RouteOutcome::Executed { id, result }) => {
                 let facts = approval_facts(ctx.db, class, &id, &result);
+                let content = if facts.is_error() {
+                    format!("ERROR: [unknown_outcome] 审批 {id} 执行报错或结果未确认，可能已部分生效。先对账，勿重试或宣称成功。执行器返回：{result}")
+                } else {
+                    format!("已执行（{id}）：{result}")
+                };
                 (
-                    DispatchResult { content: format!("已执行（{id}）：{result}"), trust: result_trust, approval_id: Some(id), widget: None, image: None },
+                    DispatchResult { content, trust: result_trust, approval_id: Some(id), widget: None, image: None },
                     facts,
                 )
             }
             Ok(RouteOutcome::AlreadyHandled { id, status }) => {
+                // A replay ran nothing. Preserve that fact while telling the
+                // caller whether the previous attempt actually succeeded.
+                let uncertain = ApprovalQueue::new(ctx.db).effect(&id)
+                    .unwrap_or(hatch_policy::ActionEffect::Uncertain)
+                    == hatch_policy::ActionEffect::Uncertain;
+                let content = if uncertain {
+                    format!("审批 {id}（状态 {}）此前执行报错或结果未确认，可能已部分生效。未重复执行。请先对账，不得宣称成功或重试。", status.as_str())
+                } else {
+                    format!("相同动作此前已处理（{id}，状态 {}），未重复执行。", status.as_str())
+                };
                 let facts = DispatchFacts {
                     outcome: DispatchOutcome::AlreadyHandled(status),
+                    error_kind: uncertain.then(|| "unknown_outcome".into()),
                     approval_id: Some(id.clone()),
                     existed: true,
                     ..DispatchFacts::not_executed(Some(class), None)
                 };
                 (
                     DispatchResult {
-                        content: format!("相同动作此前已处理（{id}，状态 {}），未重复执行。", status.as_str()),
+                        content,
                         trust: Trust::System,
                         approval_id: Some(id),
                         widget: None,

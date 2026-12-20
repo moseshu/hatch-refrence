@@ -79,6 +79,13 @@ pub(crate) fn approval_evidence(
     let mut targets = Vec::new();
     for row in rows {
         let (id, kind, status, title, browser_session) = row.db()?;
+        let status = if matches!(status.as_str(), "executed" | "failed")
+            && ApprovalQueue::new(db).effect(&id)? == hatch_policy::ActionEffect::Uncertain
+        {
+            "outcome unknown; reconcile before retrying".to_string()
+        } else {
+            status
+        };
         let safe_session = browser_session.filter(|s| {
             !s.is_empty()
                 && s.len() <= 64

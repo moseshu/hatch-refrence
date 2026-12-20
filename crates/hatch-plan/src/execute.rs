@@ -452,7 +452,7 @@ pub fn run_plan(deps: &RunDeps, plan_id: &str, now: &Timestamp) -> Result<RunRep
                     scope,
                     version: plan.version as i64,
                     candidates: vec![step.id.clone()],
-                    arguments_digest: verification::digest(step.arguments.to_string().as_bytes()),
+                    arguments_digest: verification::arguments_digest(&step.arguments),
                     owner: format!("plan:{plan_id}"),
                     call_ref: call.id.clone(),
                 };

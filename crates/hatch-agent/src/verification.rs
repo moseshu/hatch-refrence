@@ -1336,7 +1336,7 @@ pub(crate) fn begin_intent(
     origin: &str,
     call: &hatch_llm::ToolCall,
     class: hatch_policy::ActionClass,
-    execution: Option<&str>,
+    execution: Option<&hatch_policy::StepClaim>,
     now: &Timestamp,
 ) -> Result<Intent> {
     if !hatch_tools::verification::requires_evidence(class) {
@@ -1347,7 +1347,7 @@ pub(crate) fn begin_intent(
     // execution id: reconciling this record settles the step too.
     let key = hatch_tools::execution::intent_key(
         &execution
-            .map(str::to_string)
+            .map(|claim| claim.execution_id.clone())
             .unwrap_or_else(|| hatch_core::ids::random_id("effect")),
     );
     let contract = serde_json::json!({
@@ -1361,12 +1361,8 @@ pub(crate) fn begin_intent(
     // carried out under its own plan step (see `same_operation` in
     // dispatch): anything else is the same operation again.
     let claims = hatch_policy::StepClaims::new(agent.db);
-    let mine = match execution {
-        Some(e) => claims.by_execution(e)?,
-        None => None,
-    };
     let independent = |prior: &hatch_plan::verification::OpenIntent| -> Result<bool> {
-        let Some(mine) = &mine else {
+        let Some(mine) = execution else {
             return Ok(false);
         };
         let theirs = match hatch_tools::execution::execution_of_intent(&prior.key) {

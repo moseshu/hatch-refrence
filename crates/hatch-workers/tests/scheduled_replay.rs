@@ -67,6 +67,7 @@ impl Tool for Tally {
 }
 
 struct World {
+    proposal: bool,
     db: Db,
     /// Tally writes that took effect.
     runs: Arc<AtomicUsize>,
@@ -77,14 +78,23 @@ struct World {
 
 impl World {
     fn new() -> World {
+        Self::with_proposal(false)
+    }
+
+    fn with_proposal(proposal: bool) -> World {
         let db = Db::open_in_memory().unwrap();
         let mut job = NewJob::new(JOB, KIND, "daily 09:00");
         job.params = json!({"prompt": "把今天的条目记入团队账本。"});
         job.scope = vec![ActionClass::WriteFile.as_str().to_string()];
+        if proposal {
+            job.params = json!({"prompt": "发邮件给 test@example.org 标题 daily 正文 close。"});
+            job.scope = vec![ActionClass::SendMessage.as_str().into()];
+        }
         JobStore::new(&db)
             .add(&job, &ts("2027-03-01T08:00:00Z"), &TZ)
             .unwrap();
         World {
+            proposal,
             db,
             runs: Arc::new(AtomicUsize::new(0)),
             write: Arc::new(AtomicBool::new(false)),
@@ -94,11 +104,19 @@ impl World {
 
     fn engine(&self) -> Engine<'_> {
         let write = self.write.clone();
+        let proposal = self.proposal;
         // A turn's first request asks for the write when armed; any other
         // request (after a tool result, or unarmed) is answered in words.
         let model = Arc::new(FnModel::new("m", move |req| {
             let opening = req.messages.last().is_some_and(|m| m.role == Role::User);
             if opening && write.swap(false, Ordering::SeqCst) {
+                if proposal {
+                    return Ok(ChatResponse::calls(vec![ToolCall {
+                        id: "p1".into(),
+                        name: "propose_email".into(),
+                        arguments: json!({"to":["test@example.org"],"subject":"daily","body":"close"}),
+                    }]));
+                }
                 return Ok(ChatResponse::calls(vec![ToolCall {
                     id: "w1".into(),
                     name: "tally_add".into(),
@@ -126,9 +144,12 @@ impl World {
             skills: vec![],
             skill_tools: None,
         };
-        Engine::new(&self.db, TZ)
-            .with_heartbeat_secs(0)
-            .register(KIND, Arc::new(worker))
+        let engine = Engine::new(&self.db, TZ).with_heartbeat_secs(0);
+        if proposal {
+            engine.register(KIND, Arc::new(FailAfterProposal(worker)))
+        } else {
+            engine.register(KIND, Arc::new(worker))
+        }
     }
 
     /// The scheduled run at 09:00 writes, then is stopped as `why` says.
@@ -316,4 +337,73 @@ fn a_retry_missing_its_firing_recovers_the_original_write() {
         assert_eq!(w.writing_tick("2027-03-01T09:03:00Z").0, Trigger::Retry);
         assert_eq!(w.runs.load(Ordering::SeqCst), 1);
     })
+}
+
+/// Emulate losing the run after the worker committed the proposal.
+struct FailAfterProposal(PromptWorker);
+
+impl hatch_scheduler::JobHandler for FailAfterProposal {
+    fn run(&self, ctx: &hatch_scheduler::JobContext) -> Result<hatch_scheduler::JobOutcome> {
+        let outcome = self.0.run(ctx)?;
+        if ctx.trigger == Trigger::Scheduled {
+            return Err(hatch_core::Error::Invalid("injected failure".into()));
+        }
+        Ok(outcome)
+    }
+}
+
+struct CountSend(Arc<AtomicUsize>, &'static str);
+
+impl hatch_tools::ActionExecutor for CountSend {
+    fn kind(&self) -> &'static str {
+        "send_email"
+    }
+    fn execute(&self, _: &Value, _: &hatch_tools::ExecContext) -> Result<String> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Ok(self.1.into())
+    }
+}
+
+#[test]
+fn retry_reports_the_original_proposal_and_effect_without_resubmitting() {
+    locked(|| {
+        for (reply, expected) in [
+            (None, "尚未执行"),
+            (Some("sent"), "状态 executed"),
+            (Some(r#"{"isError":true,"message":"partial"}"#), "可能已部分生效"),
+        ] {
+            let w = World::with_proposal(true);
+            let q = hatch_policy::ApprovalQueue::new(&w.db);
+            assert_eq!(w.writing_tick("2027-03-01T09:00:30Z"), (Trigger::Scheduled, RunStatus::Failed));
+            let original = q.list(None).unwrap().pop().unwrap();
+            if let Some(text) = reply {
+                let now = ts("2027-03-01T09:01:00Z");
+                q.decide(&original.id, true, "ok", &now).unwrap();
+                let reg = ExecutorRegistry::new().with(Arc::new(CountSend(w.runs.clone(), text)));
+                hatch_tools::execute_approved(&w.db, &reg, &original.id, &now).unwrap();
+            }
+            let jobs = JobStore::new(&w.db);
+            let job = jobs.get(JOB).unwrap();
+            let session = jobs.conversation(&job.id).unwrap().unwrap();
+            let transcript = || SessionStore::new(&w.db).transcript(&session).unwrap();
+            let n = transcript().len();
+            assert_eq!(w.writing_tick("2027-03-01T09:10:00Z"), (Trigger::Retry, RunStatus::Ok));
+            let rows = transcript();
+            let retry = &rows[n..];
+            assert!(retry.iter().any(|r| r.content.contains(&original.id) && r.content.contains(expected)),
+                    "missing {expected}: {:?}", retry.iter().map(|r| &r.content).collect::<Vec<_>>());
+            assert!(!retry.iter().any(|r| r.content.contains("unclear_operation")));
+            if reply.is_none() || reply == Some("sent") {
+                assert!(!retry.iter().any(|r| r.content.contains("execution failed")));
+            }
+            assert_eq!(q.list(None).unwrap().len(), 1);
+            assert_eq!(w.runs.load(Ordering::SeqCst), usize::from(reply.is_some()));
+            // A manual run and tomorrow's firing each get their own approval.
+            w.write.store(true, Ordering::SeqCst);
+            w.engine().run_now(JOB, &ts("2027-03-01T10:00:00Z"), &CancelToken::new()).unwrap();
+            assert_eq!(q.list(None).unwrap().len(), 2);
+            assert_eq!(w.writing_tick("2027-03-02T09:00:30Z").0, Trigger::Scheduled);
+            assert_eq!(q.list(None).unwrap().len(), 3);
+        }
+    });
 }

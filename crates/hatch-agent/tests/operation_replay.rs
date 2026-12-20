@@ -223,6 +223,16 @@ fn turn(
     config: AgentConfig,
     protocol: bool,
 ) -> TurnReport {
+    try_turn(h, session, steps, config, protocol).unwrap()
+}
+
+fn try_turn(
+    h: &Harness,
+    session: &str,
+    steps: Vec<Vec<ToolCall>>,
+    config: AgentConfig,
+    protocol: bool,
+) -> Result<TurnReport> {
     let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     std::env::set_var("HATCH_VERIFICATION_MODE", "off");
     if protocol {
@@ -242,7 +252,7 @@ fn turn(
         gate: &h.gate,
         config,
     };
-    agent.run_turn(session, "记一笔 Q3 结账", &now()).unwrap()
+    agent.run_turn(session, "记一笔 Q3 结账", &now())
 }
 
 /// The latest result for `call_id` in `session` (call ids repeat across
@@ -729,5 +739,114 @@ fn confirmation_still_covers_a_reset_of_the_same_action() {
     replan_s1(&h, &plan, None);
     reconcile(&h.db, &claim.execution_id, None, true, "Q3 covered", &now()).unwrap();
     assert_eq!(run_plan(&h, &plan).outcome, RunOutcome::Completed);
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn blocker_write_failure_preserves_the_original_across_entry_points() {
+    for ending in [recorded as fn() -> Result<ToolOutput>, timed_out] {
+        let (h, runs, _) = harness(ending, cell_set);
+        let plan = bound_plan(&h);
+        let s = session(&h);
+        turn(&h, &s, vec![vec![ledger_call("1")]], quiet(), false);
+        h.db.conn().execute_batch(
+            "CREATE TRIGGER break_block BEFORE UPDATE OF status ON step_claims
+             BEGIN SELECT RAISE(ABORT,'block failed'); END;
+             CREATE TRIGGER no_placeholder BEFORE INSERT ON step_claims
+             WHEN NEW.status!='blocked' OR NEW.blocked_by=''
+             BEGIN SELECT RAISE(ABORT,'incomplete blocker'); END;",
+        ).unwrap();
+        // Even with the former transition unavailable, the first and
+        // only insert must already carry the complete blocker.
+        turn(&h, &s, vec![vec![ledger_call("2")]], plan.clone(), false);
+        let claim = step_claim(&h, &plan);
+        assert_eq!(claim.status, ClaimStatus::Blocked);
+        assert!(!claim.blocked_by.is_empty());
+        assert!(StepClaims::new(&h.db).unsettled().unwrap().is_empty());
+        assert!(!StepClaims::new(&h.db).interrupted(&claim.execution_id, &now()).unwrap());
+        h.db.conn().execute_batch("DROP TRIGGER break_block; DROP TRIGGER no_placeholder").unwrap();
+        run_plan(&h, &plan);
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        turn(&h, &s, vec![vec![ledger_call("3")]], plan.clone(), false);
+        assert_eq!(step_claim(&h, &plan).status, ClaimStatus::Blocked);
+        run_plan(&h, &plan);
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[test]
+fn damaged_contract_is_visible_but_never_authorizes_coverage_or_replay() {
+    for ending in [recorded as fn() -> Result<ToolOutput>, timed_out] {
+        let (h, runs, plan, claim) = refused_after_chat(ending);
+        assert_eq!(h.db.conn().execute(
+            "UPDATE verification_runs SET contract='{' WHERE version=0 AND step_id=?1",
+            [&claim.blocked_by],
+        ).unwrap(), 1);
+        let open = unsettled(&h.db).unwrap();
+        assert!(open.iter().any(|r| r.subject == claim.execution_id
+            && r.state.contains("损坏") && r.detail.contains(&claim.blocked_by)), "{open:?}");
+        for applied in [true, false] {
+            assert!(reconcile(&h.db, &claim.execution_id, None, applied, "x", &now()).is_err());
+        }
+        run_plan(&h, &plan);
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        assert_eq!(step_claim(&h, &plan).status, ClaimStatus::Blocked);
+    }
+}
+
+#[test]
+fn replay_of_a_reported_error_never_counts_as_done() {
+    let (h, _, runs) = harness(recorded, || Ok(r#"{"isError":true,"message":"partial"}"#.into()));
+    let s = session(&h);
+    // A second call cannot turn the original error into a successful receipt.
+    let report = turn(&h, &s, vec![vec![board("1", json!({}))],
+        vec![board("2", json!({SEPARATE_FROM_ARG: ""}))]], quiet(), false);
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+    let reply = last_result(&h, &s, "2");
+    assert!(reply.contains("可能已部分生效"), "{reply}");
+    assert!(last_result(&h, &s, "1").contains("可能已部分生效"));
+    assert_eq!(report.calls.len(), 2);
+    assert!(report.calls.iter().all(|c| c.stage == hatch_agent::reanchor::CallStage::Unsettled));
+}
+
+#[test]
+fn claim_digest_preserves_array_order_and_ignores_object_order_and_marker() {
+    use hatch_plan::verification::{arguments_digest, digest};
+    let marked = json!({"z":[{"b":1,"a":2},3],"a":true,SEPARATE_FROM_ARG:"apr_old"});
+    let expected = digest(br#"{"a":true,"z":[{"a":2,"b":1},3]}"#);
+    assert_eq!(arguments_digest(&marked), expected);
+    assert_ne!(arguments_digest(&json!({"a":true,"z":[3,{"a":2,"b":1}]})), expected);
+}
+
+#[test]
+fn a_run_marker_without_a_scheduler_binding_never_joins_two_turns() {
+    let (h, _, runs) = harness(recorded, cell_set);
+    let s = session(&h);
+    let config = AgentConfig {
+        origin: Some("scheduled:daily#run:jrun_1234".into()),
+        ..quiet()
+    };
+    turn(&h, &s, vec![vec![board("1", json!({}))]], config.clone(), false);
+    turn(&h, &s, vec![vec![board("2", json!({}))]], config, false);
+    assert!(last_result(&h, &s, "2").contains("unclear_operation"));
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn a_failed_claim_insert_rolls_back_the_direct_intent_before_any_effect() {
+    let (h, runs, _) = harness(recorded, cell_set);
+    let plan = bound_plan(&h);
+    let s = session(&h);
+    h.db.conn().execute_batch(
+        "CREATE TRIGGER fail_insert BEFORE INSERT ON step_claims
+         BEGIN SELECT RAISE(ABORT,'claim failed'); END;",
+    ).unwrap();
+    let err = try_turn(&h, &s, vec![vec![ledger_call("1")]], plan.clone(), false).err().unwrap();
+    assert!(err.to_string().contains("claim failed"), "{err}");
+    assert!(step_claim_at(&h, &plan, 1).is_none());
+    assert!(VerificationStore::new(&h.db).open_direct(None).unwrap().is_empty());
+    assert_eq!(runs.load(Ordering::SeqCst), 0);
+    h.db.conn().execute_batch("DROP TRIGGER fail_insert").unwrap();
+    run_plan(&h, &plan);
     assert_eq!(runs.load(Ordering::SeqCst), 1);
 }

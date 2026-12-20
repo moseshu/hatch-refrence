@@ -371,6 +371,31 @@ impl<'a> JobStore<'a> {
             .db()
     }
 
+    /// A retry may cross turns only inside the same active firing and its
+    /// own conversation. An origin string alone is not evidence of either.
+    pub fn retry_owns_turns(&self, origin: &str, prior: &str, current: &str) -> Result<bool> {
+        if !origin.starts_with("scheduled:") || prior.is_empty() || current.is_empty() {
+            return Ok(false);
+        }
+        self.db.conn().query_row(
+            "SELECT EXISTS (
+                SELECT 1 FROM job_firings f
+                JOIN jobs j ON j.id=f.job_id
+                JOIN job_conversations c ON c.job_id=j.id
+                JOIN session_messages m ON m.session_id=c.conversation
+                WHERE f.state='running' AND f.attempts>1 AND f.operation<>''
+                  AND ?1='scheduled:' || j.name || ?2 || f.operation
+                  AND m.role='user'
+                  AND json_extract(CASE WHEN json_valid(m.meta) THEN m.meta END,'$.turn.session_id')=c.conversation
+                  AND json_extract(CASE WHEN json_valid(m.meta) THEN m.meta END,'$.turn.id') IN (?3,?4)
+                GROUP BY f.job_id
+                HAVING count(DISTINCT json_extract(m.meta,'$.turn.id'))=2
+            )",
+            params![origin, ids::RUN_MARK, prior, current],
+            |row| row.get(0),
+        ).db()
+    }
+
     /// Run `run_id` answers the job's scheduled firing: the one not yet
     /// completed, or a new one (`scheduled_for`) begun by this run.
     /// Returns the operation the run carries out. Recorded before the
