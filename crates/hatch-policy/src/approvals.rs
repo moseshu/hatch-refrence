@@ -3,8 +3,9 @@
 //! Approvals are events, not blocking prompts: an action that needs consent is
 //! written here and the workflow/agent carries on. The user decides later
 //! (`hatch approvals approve <id>`), and an executor runs the *stored* payload —
-//! exactly what the user saw. Editing means rejecting and creating a new
-//! approval. Expired approvals never execute.
+//! exactly what the user saw. A stored approval is never edited: a pending
+//! one is revised into a new version (see `revisions`), anything else is
+//! rejected and proposed again. Expired approvals never execute.
 
 use crate::action::ActionClass;
 use chrono::Duration;
@@ -204,6 +205,12 @@ impl<'a> ApprovalQueue<'a> {
         ApprovalQueue { db }
     }
 
+    /// The database this queue writes to (for sibling modules that
+    /// extend the queue, such as `revisions`).
+    pub(crate) fn db(&self) -> &'a Db {
+        self.db
+    }
+
     pub fn submit(&self, a: &NewApproval, now: &Timestamp) -> Result<SubmitOutcome> {
         hatch_core::audit::json("approval.payload", &a.payload);
         hatch_core::audit::observe("approval.preview", &a.preview);
@@ -398,7 +405,7 @@ impl<'a> ApprovalQueue<'a> {
     /// and the write are one statement, so two writers (a user deciding,
     /// the agent superseding, a sweep expiring) can never both win: the
     /// loser sees `false` and the winner's status stands.
-    fn transition(
+    pub(crate) fn transition(
         &self,
         id: &str,
         from: &[ApprovalStatus],

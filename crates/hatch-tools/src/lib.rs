@@ -14,6 +14,7 @@
 //! * [`dispatch_facts`] — what a dispatched call actually did, as structured
 //!   facts beside the text the model reads.
 
+pub mod args_schema;
 pub mod ask_exec;
 pub mod browser_exec;
 pub mod builtin;
@@ -44,6 +45,7 @@ pub use dispatch::{
     dispatch_call, dispatch_call_observed, dispatch_call_with_facts, dispatch_operation, route_action,
     route_action_with, BeforeRun, DispatchResult, RouteOutcome, RunPath,
 };
+pub use dispatch::revision::{revise_pending, RevisionCall, REVISION_REASON};
 pub use dispatch_facts::{DispatchFacts, DispatchOutcome, EffectStatus, FailureStage};
 pub use execution::{Admission, RunBasis, StepScope};
 pub use executors::{

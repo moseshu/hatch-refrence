@@ -17,6 +17,7 @@ pub const TABLES: &[&str] = &[
     "memory_index_meta",
     "people",
     "approvals",
+    "approval_revisions",
     "action_ledger",
     "grants",
     "notifications",
@@ -314,6 +315,23 @@ CREATE TABLE IF NOT EXISTS approvals (
     turn_id          TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS approvals_status ON approvals(status);
+
+-- T09: the versions of one pending proposal. One row per revised
+-- version; an approval without a row is version 1 of its own logical
+-- operation, whose id is that approval id. Every version stays an
+-- immutable row of approvals; this table only links them. A version
+-- has at most one successor, an operation has one row per version,
+-- and one caller request creates at most one version.
+CREATE TABLE IF NOT EXISTS approval_revisions (
+    approval_id   TEXT PRIMARY KEY,
+    operation_id  TEXT NOT NULL,
+    version       INTEGER NOT NULL,
+    previous_id   TEXT NOT NULL UNIQUE,
+    request_key   TEXT NOT NULL UNIQUE,
+    request_hash  TEXT NOT NULL,
+    created_at    TEXT NOT NULL,
+    UNIQUE (operation_id, version)
+);
 
 CREATE TABLE IF NOT EXISTS action_ledger (
     idempotency_key TEXT PRIMARY KEY,

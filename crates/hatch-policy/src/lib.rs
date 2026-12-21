@@ -26,6 +26,7 @@ pub mod grants;
 pub mod ledger;
 pub mod outbound;
 pub mod reconciliation;
+pub mod revisions;
 pub mod safety_floor;
 pub mod step_claims;
 mod command_parse;
@@ -46,5 +47,6 @@ pub use grants::{
 pub use ledger::{ActionLedger, LedgerState};
 pub use outbound::{is_outbound_tool_name, recheck_class};
 pub use reconciliation::Reconciled;
+pub use revisions::{ProposalVersion, Revised, RevisionRefusal, RevisionRequest};
 pub use safety_floor::{floor_reading, FloorReading, FloorRule};
 pub use step_claims::{plan_scope, Advanced, Blocker, Claim, ClaimStatus, StepClaim, StepClaims};

@@ -306,6 +306,9 @@ pub fn route_action_with(
                     .unwrap_or(hatch_policy::ActionEffect::Uncertain);
                 Error::Denied(unclear_operation(&existing, effect, false).content)
             }
+            RoutingError::Revised(old, latest) => {
+                Error::Denied(revised_operation(db, &old, &latest, false).content)
+            }
         })
 }
 
@@ -316,6 +319,10 @@ enum RoutingError {
     /// The action is already held by another operation of the same origin
     /// (see [`same_operation`]); nothing was queued or run.
     Unclear(Box<hatch_policy::Approval>),
+    /// The action is an old version of an explicitly revised operation:
+    /// the approval found and the operation's newest version. Nothing was
+    /// queued or run.
+    Revised(Box<hatch_policy::Approval>, String),
 }
 
 impl From<Error> for RoutingError {
@@ -477,10 +484,19 @@ impl SubmissionCheck {
 /// action: an approval that no longer does (a newer proposal superseded
 /// it, or the user reconciled its attempt as not applied) passes to the
 /// next revision key, so an identical re-proposal still finds that one.
+///
+/// Except a version explicitly revised into another (T09, see
+/// `hatch_policy::revisions`): its operation lives on in the newer
+/// version, so the walk stops there and the call is told so
+/// ([`Held::Revised`]) instead of proposing the old version's action
+/// again. Only a declared separate operation proposes it anew.
 fn open_key(q: &ApprovalQueue, base: &str) -> Result<String> {
     let mut key = base.to_string();
     let mut revision = 1;
-    while q.by_key(&key)?.is_some_and(|a| a.released()) {
+    while let Some(a) = q.by_key(&key)? {
+        if !a.released() || q.successor_of(&a.id)?.is_some() {
+            break;
+        }
         revision += 1;
         key = format!("{base}#rev-{revision}");
     }
@@ -669,6 +685,9 @@ enum Held {
     /// The same action under another operation of this origin (see
     /// [`same_operation`]).
     Unclear(Box<hatch_policy::Approval>),
+    /// An old version of an operation that was explicitly revised: the
+    /// approval found, and the operation's newest version.
+    Revised(Box<hatch_policy::Approval>, String),
 }
 
 impl Held {
@@ -676,6 +695,7 @@ impl Held {
         match self {
             Held::Same(outcome) => Ok(outcome),
             Held::Unclear(existing) => Err(RoutingError::Unclear(existing)),
+            Held::Revised(old, latest) => Err(RoutingError::Revised(old, latest)),
         }
     }
 }
@@ -791,6 +811,12 @@ fn route_operation(
         let Some(existing) = q.by_key(&a.idempotency_key)? else {
             return Ok(None);
         };
+        // Whoever asks, an old version of a revised operation is never
+        // proposed again on its own key.
+        if existing.released() && q.successor_of(&existing.id)?.is_some() {
+            let latest = q.latest_revision(&existing.id)?;
+            return Ok(Some(Held::Revised(Box::new(existing), latest)));
+        }
         Ok(Some(
             if same_operation(db, &existing, a, step_claim)? {
                 Held::Same(existing_outcome(existing)?)
@@ -997,6 +1023,35 @@ fn unclear_operation(
         )
     };
     err_kind("unclear_operation", message)
+}
+
+/// The result for a call that repeats an old version of an explicitly
+/// revised operation (see [`open_key`]). Nothing was queued or run. It
+/// names the operation's newest version and its real status, and offers a
+/// separate operation only while that protocol is on (`protocol`).
+fn revised_operation(db: &Db, old: &hatch_policy::Approval, latest: &str, protocol: bool) -> DispatchResult {
+    let id = &old.id;
+    let status = ApprovalQueue::new(db)
+        .get(latest)
+        .map(|a| a.status.as_str().to_string())
+        .unwrap_or_else(|_| "unknown".into());
+    let separate = if protocol {
+        format!(
+            "若用户明确要求按旧内容另外再做一笔：在参数中加上 \"{}\": \"{id}\" 重新调用（新的一笔总是要用户确认）；",
+            crate::operation::SEPARATE_FROM_ARG,
+        )
+    } else {
+        "若用户确实要按旧内容另外再做一笔，说明这次无法自动提交，请用户把它作为新任务提出；".into()
+    };
+    err_kind(
+        "revised_operation",
+        format!(
+            "这次调用的动作是审批 {id}（{}）的旧版本，而这笔操作已修订为 {latest}（状态 {status}）。\
+             旧版本不会再提交或执行，本次既未提交也未执行。\
+             向用户说明 {latest} 的状态；{separate}判断不了时先问用户。",
+            old.title,
+        ),
+    )
 }
 
 fn err_from(e: &Error) -> DispatchResult {
@@ -1349,6 +1404,15 @@ pub fn dispatch_operation(
                     unclear_operation(&existing, effect, crate::operation::separate_operations_enabled()),
                 )
             }
+            Err(RoutingError::Revised(old, latest)) => refused(
+                Some(class),
+                revised_operation(
+                    ctx.db,
+                    &old,
+                    &latest,
+                    crate::operation::separate_operations_enabled(),
+                ),
+            ),
             // Routing refuses before the executor is entered; an error
             // after it (e.g. storing its result) is not a refusal kind
             // and stays unknown.
@@ -1406,6 +1470,8 @@ pub fn dispatch_operation(
         }
     }
 }
+
+pub mod revision;
 
 #[cfg(test)]
 #[path = "../tests/unit/dispatch.rs"]
