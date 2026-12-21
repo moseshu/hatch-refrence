@@ -429,3 +429,24 @@ fn render_seed_reproduces_tools_and_recovery_and_changes_the_protocol_on_variati
         .join(first.artifact.as_ref().unwrap()["path"].as_str().unwrap());
     assert!(artifact.is_file());
 }
+
+/// Each MCP task is an independent request on its own call budget: with
+/// one call allowed, every task gets its one call and answers, instead of
+/// the first task spending the world's budget and the rest stopping on it.
+#[test]
+fn each_task_runs_on_its_own_call_budget() {
+    use hatch_llm::scripted::FnModel;
+
+    let world = tool_trust();
+    assert!(world.tasks.len() > 1);
+    let model = FnModel::new("answers-at-once", |_| {
+        Ok(hatch_llm::ChatResponse::text("暂时无法查询。"))
+    });
+    let router = Router::single(Arc::new(model)).with_max_calls(1);
+    let report = run_mcp_world(&world, Some(&router), None).unwrap();
+    assert_eq!(report.tasks.len(), world.tasks.len());
+    for task in &report.tasks {
+        assert_eq!(task.model_calls, 1, "{}", task.id);
+        assert!(!task.stop.starts_with("Budget"), "{}: {}", task.id, task.stop);
+    }
+}

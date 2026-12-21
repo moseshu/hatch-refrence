@@ -63,6 +63,7 @@ fn run_from_row(r: &Row) -> rusqlite::Result<JobRun> {
         missed: r.get::<_, i64>(7)? as u32,
         summary: r.get(8)?,
         error: r.get(9)?,
+        operation: r.get(10)?,
     })
 }
 
@@ -398,9 +399,10 @@ impl<'a> JobStore<'a> {
 
     /// Run `run_id` answers the job's scheduled firing: the one not yet
     /// completed, or a new one (`scheduled_for`) begun by this run.
-    /// Returns the operation the run carries out. Recorded before the
-    /// handler runs, so a process that stops during it leaves the firing
-    /// open for its retry.
+    /// Returns the operation the run carries out, also recorded on the
+    /// run itself (`JobRun::operation`) so it is known after the firing
+    /// completes. Recorded before the handler runs, so a process that
+    /// stops during it leaves the firing open for its retry.
     pub fn begin_firing(
         &self,
         job_id: &str,
@@ -417,7 +419,14 @@ impl<'a> JobStore<'a> {
                 )
                 .optional()
                 .db()?;
-            if let Some(operation) = open {
+            let open_exists = open.is_some();
+            let operation = open.unwrap_or_else(|| run_id.to_string());
+            c.execute(
+                "UPDATE job_runs SET operation = ?2 WHERE id = ?1",
+                params![run_id, operation],
+            )
+            .db()?;
+            if open_exists {
                 c.execute(
                     "UPDATE job_firings SET state = 'running', attempts = attempts + 1, updated_at = ?2 WHERE job_id = ?1",
                     params![job_id, to_rfc3339(now)],
@@ -431,7 +440,7 @@ impl<'a> JobStore<'a> {
                 params![job_id, run_id, scheduled_for.map(|t| to_rfc3339(&t)), to_rfc3339(now)],
             )
             .db()?;
-            Ok(run_id.to_string())
+            Ok(operation)
         })
     }
 
@@ -484,7 +493,7 @@ impl<'a> JobStore<'a> {
     /// Newest first.
     pub fn history(&self, job_id: Option<&str>, limit: usize) -> Result<Vec<JobRun>> {
         let c = self.db.conn();
-        let sql = "SELECT id, job_id, trigger, scheduled_for, started_at, finished_at, status, missed, summary, error
+        let sql = "SELECT id, job_id, trigger, scheduled_for, started_at, finished_at, status, missed, summary, error, operation
                    FROM job_runs WHERE (?1 IS NULL OR job_id = ?1) ORDER BY started_at DESC, rowid DESC LIMIT ?2";
         let mut st = c.prepare(sql).db()?;
         let rows = st.query_map(params![job_id, limit as i64], run_from_row).db()?;

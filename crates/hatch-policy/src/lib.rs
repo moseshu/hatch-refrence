@@ -34,8 +34,8 @@ mod shell_lex_engine;
 
 pub use action::{ActionClass, Autonomy, DataLabel, Reversibility};
 pub use approvals::{
-    action_effect, effect_of, ActionEffect, Approval, ApprovalQueue, ApprovalStatus, NewApproval,
-    SubmitOutcome,
+    action_effect, effect_of, execution_record, execution_record_of, ActionEffect, Approval,
+    ApprovalQueue, ApprovalStatus, ExecutionRecord, LedgerAttempt, NewApproval, SubmitOutcome,
 };
 pub use attention::{AttentionPolicy, Delivery, Notification, Notifier, Priority};
 pub use gate::{ActionRequest, Decision, Gatekeeper, PolicyConfig};

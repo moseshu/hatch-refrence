@@ -253,7 +253,13 @@ pub type ExchangeObserver =
 
 #[derive(Default)]
 struct CallBudget {
+    /// Attempts charged to the current run's `max_calls`.
     used: u64,
+    /// Attempts over the router's lifetime, for usage reports. Unlike
+    /// `used`, never reset when an independent run begins.
+    attempts: u64,
+    /// Provider attempts taken but not yet observed, budgeted or not.
+    in_flight: usize,
     final_call_guards: usize,
     output_limit: Option<u64>,
     output_used: u64,
@@ -322,6 +328,19 @@ impl Drop for CallProtection<'_> {
     }
 }
 
+/// One provider attempt between `take_call` and the end of its handling.
+/// Released on every exit path, including errors and unwinding.
+struct InFlight<'r> {
+    router: &'r Router,
+}
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        let mut budget = self.router.call_budget.lock().unwrap_or_else(|p| p.into_inner());
+        budget.in_flight -= 1;
+    }
+}
+
 pub struct Router {
     routes: HashMap<Workload, Vec<Arc<dyn ChatModel>>>,
     observers: Mutex<Vec<RequestObserver>>,
@@ -331,6 +350,11 @@ pub struct Router {
     attempt_usage: Mutex<Usage>,
     events: Mutex<Vec<String>>,
     call_budget: Mutex<CallBudget>,
+    /// Model worker threads of cancellable attempts, including ones whose
+    /// caller was cancelled and already returned (see `crate::cancel`).
+    workers: crate::cancel::Workers,
+    /// How long `begin_independent_run` waits for such workers to end.
+    worker_drain: Duration,
     max_calls: Option<u64>,
     default_max_tokens: Option<u32>,
     grader_max_tokens: NonZeroU32,
@@ -353,6 +377,8 @@ impl Router {
             attempt_usage: Mutex::new(Usage::default()),
             events: Mutex::new(Vec::new()),
             call_budget: Mutex::new(CallBudget::default()),
+            workers: Default::default(),
+            worker_drain: Self::WORKER_DRAIN,
             max_calls: None,
             default_max_tokens: None,
             grader_max_tokens: Self::default_grader_max_tokens(),
@@ -371,6 +397,17 @@ impl Router {
 
     pub fn route(mut self, w: Workload, chain: Vec<Arc<dyn ChatModel>>) -> Self {
         self.routes.insert(w, chain);
+        self
+    }
+
+    /// Longer than a provider request's own default timeout (120 s), so a
+    /// call abandoned on cancellation normally ends within it.
+    pub const WORKER_DRAIN: Duration = Duration::from_secs(150);
+
+    /// How long [`Router::begin_independent_run`] waits for model calls
+    /// abandoned on cancellation to end before refusing.
+    pub fn with_worker_drain(mut self, wait: Duration) -> Self {
+        self.worker_drain = wait;
         self
     }
 
@@ -399,6 +436,45 @@ impl Router {
         if let Some(limit) = budget.output_limit {
             budget.output_used = budget.output_used.max(limit.saturating_sub(remaining));
         }
+    }
+
+    /// Start an independent run on this router: the call and output
+    /// budget starts over as on a fresh router, while usage records,
+    /// observers and routes stay. For harnesses that replay several
+    /// independent user requests on one router, so each request gets the
+    /// budget the daemon gives a run (it builds a router per run) instead
+    /// of whatever earlier requests left. `totals()` keeps counting every
+    /// attempt across runs.
+    ///
+    /// Every provider attempt of the earlier run must have ended. One the
+    /// router is still handling, or a reserved final call, refuses at once:
+    /// that run has not ended. A model call whose caller was cancelled
+    /// returned to it at once but may still be running on its worker
+    /// thread; the new run waits for it (up to `with_worker_drain`, default
+    /// [`Router::WORKER_DRAIN`]) and is refused if it is still running, so
+    /// a late call never overlaps the next run. Its answer is discarded and
+    /// its attempt stays charged to the run that made it.
+    pub fn begin_independent_run(&self) -> Result<(), LlmError> {
+        let busy = |b: &CallBudget| b.final_call_guards > 0 || b.in_flight > 0 || b.output_in_flight > 0;
+        let refused = || {
+            LlmError::permanent("上一次运行仍在进行（有在途调用或预留的最后一次调用），不能开始新的独立运行")
+        };
+        if busy(&self.call_budget.lock().unwrap()) {
+            return Err(refused());
+        }
+        if !self.workers.wait_idle(self.worker_drain) {
+            return Err(LlmError::permanent(
+                "上一次运行被取消的模型调用仍未结束，不能开始新的独立运行",
+            ));
+        }
+        let mut budget = self.call_budget.lock().unwrap();
+        if busy(&budget) || self.workers.running() > 0 {
+            return Err(refused());
+        }
+        budget.used = 0;
+        budget.output_used = 0;
+        budget.output_final_spent = false;
+        Ok(())
     }
 
     pub fn wrapup_due(&self) -> bool {
@@ -487,7 +563,7 @@ impl Router {
         req: &mut ChatRequest,
         final_call: bool,
         auxiliary: bool,
-    ) -> Result<(), LlmError> {
+    ) -> Result<InFlight<'_>, LlmError> {
         let mut budget = self.call_budget.lock().unwrap();
         if let Some(max) = self.max_calls {
             if !budget.allows(max, final_call) {
@@ -509,7 +585,9 @@ impl Router {
             budget.output_in_flight += cap;
         }
         budget.used += 1;
-        Ok(())
+        budget.attempts += 1;
+        budget.in_flight += 1;
+        Ok(InFlight { router: self })
     }
 
     /// Protect the last attempt of a bounded router from ordinary calls,
@@ -645,9 +723,10 @@ impl Router {
         req: &ChatRequest,
         cancel: Option<&CancelToken>,
         sink: Option<&mut StreamSink<'_>>,
+        workers: &crate::cancel::Workers,
     ) -> Result<ChatResponse, LlmError> {
         match (cancel, sink) {
-            (Some(t), s) => crate::cancel::call(model, req, t, s),
+            (Some(t), s) => crate::cancel::call(model, req, t, s, workers),
             (None, Some(s)) => model.chat_stream(req, s),
             (None, None) => model.chat(req),
         }
@@ -755,12 +834,12 @@ impl Router {
             loop {
                 Self::check(cancel)?;
                 req.max_tokens = requested_cap;
-                self.take_call(&mut req, false, auxiliary)?;
+                let _attempt = self.take_call(&mut req, false, auxiliary)?;
                 if !notified {
                     self.notify(w, &req);
                     notified = true;
                 }
-                let result = Self::attempt(model, &req, cancel, None);
+                let result = Self::attempt(model, &req, cancel, None, &self.workers);
                 usage.record_attempt(&result);
                 self.observe_attempt(w, &req, model, &result, auxiliary)?;
                 match result {
@@ -850,11 +929,12 @@ impl Router {
         let mut req = self.prepare(w, req);
         Self::check(cancel)?;
         let auxiliary = w == Workload::Compaction;
-        self.take_call(&mut req, true, auxiliary)?;
+        let attempt = self.take_call(&mut req, true, auxiliary)?;
         self.notify(w, &req);
-        let result = Self::attempt(model, &req, cancel, None);
+        let result = Self::attempt(model, &req, cancel, None, &self.workers);
         usage.record_attempt(&result);
         self.observe_attempt(w, &req, model, &result, auxiliary)?;
+        drop(attempt);
         let response = result?;
         if is_empty_answer(&response) {
             return Err(LlmError::backend(format!("{} returned an empty answer", model.name()))
@@ -896,14 +976,14 @@ impl Router {
             loop {
                 Self::check(cancel)?;
                 req.max_tokens = requested_cap;
-                self.take_call(&mut req, false, auxiliary)?;
+                let _attempt = self.take_call(&mut req, false, auxiliary)?;
                 if !notified {
                     self.notify(w, &req);
                     notified = true;
                 }
                 let mut emitted = false;
                 let result = if buffered {
-                    Self::attempt(model, &req, cancel, None)
+                    Self::attempt(model, &req, cancel, None, &self.workers)
                 } else {
                     let mut wrapped = |e: StreamEvent| {
                         if e != StreamEvent::Done {
@@ -911,7 +991,7 @@ impl Router {
                         }
                         sink(e)
                     };
-                    Self::attempt(model, &req, cancel, Some(&mut wrapped))
+                    Self::attempt(model, &req, cancel, Some(&mut wrapped), &self.workers)
                 };
                 self.observe_attempt(w, &req, model, &result, auxiliary)?;
                 let err = match result {
@@ -1015,7 +1095,7 @@ impl Router {
     pub fn totals(&self) -> UsageTotals {
         let usage = self.attempt_usage.lock().unwrap();
         UsageTotals {
-            calls: self.call_budget.lock().unwrap().used,
+            calls: self.call_budget.lock().unwrap().attempts,
             prompt_tokens: usage.prompt_tokens,
             completion_tokens: usage.completion_tokens,
             cached_tokens: usage.cached_tokens,

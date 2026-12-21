@@ -128,7 +128,7 @@ enum Cmd {
         /// 使用真实模型（会产生费用）
         #[arg(long)]
         live: bool,
-        /// live 模式的模型调用上限（默认不限制）
+        /// live 模式下每个独立任务的模型调用上限，定时任务按每次运行计（默认不限制）
         #[arg(long)]
         max_calls: Option<u64>,
         /// live 工作模型的输出上限（含推理 token），独立语义裁判使用 limits.grader_max_tokens

@@ -30,6 +30,8 @@ fn critical_instructions_reach_the_rendered_prompt() {
         ["Unresolved dates, recipients", "block the affected action", "including proposals"],
         ["ask and wait", "clarification is unavailable", "leave access unchanged"],
         ["sensitive topics", "disclose secrets", "actual action and data"],
+        ["standing grant", "queues them for approval", "tool result says which"],
+        ["Call the tool that does the job", "separate proposal tool", "own description requires one"],
         ["workspace files", "fs_grep", "fs_glob"],
         ["required user choice", "waiting for outside information", "constraints"],
         ["ask_user", "reporting that you are waiting", "request a decision"],

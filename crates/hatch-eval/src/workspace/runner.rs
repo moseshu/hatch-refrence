@@ -234,6 +234,9 @@ pub fn run_workspace_eval(
     let sessions = SessionStore::new(&db);
     let mut tasks = Vec::new();
     for t in &world.tasks.tasks {
+        // An independent user request with its own budget (see
+        // `Router::begin_independent_run`).
+        router.begin_independent_run()?;
         let now = hatch_core::time::now();
         let sid = sessions.create(&format!("eval {}", t.id), &now)?;
         let origin = format!("chat:{sid}");

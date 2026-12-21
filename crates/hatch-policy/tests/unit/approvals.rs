@@ -294,3 +294,62 @@ fn a_concurrent_decision_and_supersede_never_both_succeed() {
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// What one run of a recurring origin proposed is read back by its exact
+/// origin: other runs of the same recurring origin and unrelated origins
+/// stay out, and the rows come oldest first with their current status.
+#[test]
+fn for_origin_lists_only_that_runs_approvals_oldest_first() {
+    let db = Db::open_in_memory().unwrap();
+    let q = ApprovalQueue::new(&db);
+    let now = hatch_core::time::now();
+    let run = hatch_core::ids::run_origin("scheduled:report", "r1");
+    let other_run = hatch_core::ids::run_origin("scheduled:report", "r2");
+    let submit = |key: &str, origin: &str, title: &str, at| {
+        let mut a = new(key);
+        a.origin = origin.into();
+        a.title = title.into();
+        q.submit(&a, &at).unwrap().id().to_owned()
+    };
+    let first = submit("a", &run, "第一项", now);
+    let second = submit("b", &run, "第二项", now + Duration::seconds(5));
+    submit("c", &other_run, "另一轮", now + Duration::seconds(1));
+    submit("d", "scheduled:report", "无运行标记", now + Duration::seconds(2));
+    q.decide(&first, true, "ok", &now).unwrap();
+    q.mark_executed(&first, "done", &now).unwrap();
+
+    let rows = q.for_origin(&run).unwrap();
+    let seen: Vec<_> = rows.iter().map(|a| (a.id.as_str(), a.status)).collect();
+    assert_eq!(
+        seen,
+        [(first.as_str(), ApprovalStatus::Executed), (second.as_str(), ApprovalStatus::Pending)]
+    );
+    assert!(q.for_origin("scheduled:report#run:none").unwrap().is_empty());
+}
+
+/// The reporting record names an attempt an `approved` approval never
+/// recorded, while the gating rule stays as it was: a lost update neither
+/// settles the action for plan coverage nor reopens it.
+#[test]
+fn an_unrecorded_attempt_is_reported_without_changing_the_gating_rule() {
+    use LedgerAttempt::*;
+    for (ledger, record) in [
+        (None, ExecutionRecord::Settled(ActionEffect::Waiting)),
+        (Some("failed"), ExecutionRecord::Settled(ActionEffect::Waiting)),
+        (Some("in_progress"), ExecutionRecord::Unrecorded(Started)),
+        (Some("done"), ExecutionRecord::Unrecorded(Succeeded)),
+        (Some(crate::ledger::REPORTED_ERROR), ExecutionRecord::Unrecorded(ReportedError)),
+    ] {
+        assert_eq!(execution_record_of(ApprovalStatus::Approved, ledger), record, "{ledger:?}");
+        assert_eq!(effect_of(ApprovalStatus::Approved, ledger), ActionEffect::Waiting, "{ledger:?}");
+    }
+    for status in [ApprovalStatus::Executed, ApprovalStatus::Failed, ApprovalStatus::Pending] {
+        for ledger in [None, Some("done"), Some("in_progress")] {
+            assert_eq!(
+                execution_record_of(status, ledger),
+                ExecutionRecord::Settled(effect_of(status, ledger)),
+                "{status:?} {ledger:?}"
+            );
+        }
+    }
+}

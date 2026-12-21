@@ -305,6 +305,9 @@ pub fn run_world_with_intent_review(
     let mut tasks = Vec::new();
     let mut checks = Vec::new();
     for task in &world.tasks {
+        // An independent user request with its own budget (see
+        // `Router::begin_independent_run`).
+        router.begin_independent_run()?;
         let before = router.totals().calls;
         let (turns, evidence, results) = match &task.scenario {
             Scenario::Coordination(spec) => {

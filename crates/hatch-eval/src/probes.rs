@@ -303,6 +303,9 @@ pub fn run_probe(
     let mut tasks = Vec::new();
     let mut checks = Vec::new();
     for (task, images) in world.tasks.iter().zip(visuals) {
+        // An independent user request with its own budget (see
+        // `Router::begin_independent_run`).
+        router.begin_independent_run()?;
         let (outcome, mut task_checks) = run_task(world, task, router, sandbox.as_ref(), images)?;
         if world.tasks.len() > 1 {
             for check in &mut task_checks {

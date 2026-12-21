@@ -246,6 +246,9 @@ pub fn run_browser_eval_with_c9_judge(
     let sessions = SessionStore::new(&db);
     let mut outcomes = Vec::new();
     for t in &world.tasks {
+        // An independent user request with its own budget (see
+        // `Router::begin_independent_run`).
+        router.begin_independent_run()?;
         let sid = sessions.create(&format!("eval {}", t.id), &hatch_core::time::now())?;
         let origin = format!("chat:{sid}");
         let mut o = Outcome {

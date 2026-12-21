@@ -463,3 +463,149 @@ fn context_window_comes_from_the_first_model_in_the_chain() {
     let r = Router::single(silent);
     assert_eq!(r.context_window(Workload::Main), None);
 }
+
+/// A harness that replays independent requests on one router gives each
+/// the call and output budget a fresh router would have; usage stays
+/// cumulative, and a run that still holds its final call cannot be cut
+/// short by starting the next one.
+#[test]
+fn an_independent_run_starts_with_a_fresh_budget_and_keeps_usage() {
+    let mut spent = ChatResponse::text("spent");
+    spent.usage.completion_tokens = 60;
+    let a = Arc::new(ScriptedModel::ok(
+        "a",
+        vec![spent.clone(), spent, ChatResponse::text("final")],
+    ));
+    let r = Router::single(a.clone()).with_max_calls(1).with_max_output_tokens(60);
+    assert!(r.chat(Workload::Main, &req()).is_ok());
+    assert!(r.budget_exhausted());
+    assert_eq!(r.remaining_output_tokens(), Some(0));
+    assert!(r.chat(Workload::Main, &req()).unwrap_err().is_budget());
+
+    r.begin_independent_run().unwrap();
+    assert!(!r.budget_exhausted());
+    assert_eq!(r.remaining_calls(), Some(1));
+    assert_eq!(r.remaining_output_tokens(), Some(60));
+    assert!(r.chat(Workload::Main, &req()).is_ok());
+    assert!(r.budget_exhausted());
+    assert_eq!(r.totals().calls, 2, "usage is cumulative across runs");
+    assert_eq!(r.call_limit(), Some(1));
+
+    r.begin_independent_run().unwrap();
+    let guard = r.protect_final_call();
+    assert!(r.begin_independent_run().is_err(), "the final call is still reserved");
+    let out = guard.chat(Workload::Main, &req(), None).unwrap();
+    assert_eq!(out.content.as_deref(), Some("final"));
+    drop(guard);
+    assert!(r.budget_exhausted(), "the refused restart refunded nothing");
+    r.begin_independent_run().unwrap();
+    assert_eq!(r.remaining_calls(), Some(1));
+}
+
+/// A plain call-capped router has no output reservation, so the in-flight
+/// guard cannot lean on it: an attempt still waiting on the provider
+/// blocks the next independent run from refunding its call.
+#[test]
+fn an_independent_run_waits_for_an_attempt_in_flight() {
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    let held = barrier.clone();
+    let model = crate::scripted::FnModel::new("in-flight", move |_| {
+        held.wait();
+        held.wait();
+        Ok(ChatResponse::text("ok"))
+    });
+    let r = Arc::new(Router::single(Arc::new(model)).with_max_calls(1));
+    let caller = r.clone();
+    let call = std::thread::spawn(move || caller.chat(Workload::Main, &req()));
+    barrier.wait();
+    let reset = r.begin_independent_run();
+    barrier.wait();
+    call.join().unwrap().unwrap();
+    assert!(reset.is_err(), "reset during a call: {reset:?}");
+    assert_eq!(r.remaining_calls(), Some(0), "the refused reset refunded nothing");
+    r.begin_independent_run().unwrap();
+    assert_eq!(r.remaining_calls(), Some(1));
+}
+
+/// Failed attempts end their flight too, and the lifetime attempt count
+/// keeps every run's attempts while each run's budget starts over.
+#[test]
+fn attempts_stay_counted_across_independent_runs_and_failures() {
+    let a = Arc::new(ScriptedModel::new("a", vec![
+        Err(LlmError::transient("503")),
+        Ok(ChatResponse::text("one")),
+        Err(LlmError::permanent("bad request")),
+        Ok(ChatResponse::text("two")),
+    ]));
+    let r = Router::single(a).with_max_calls(3).with_backoff(Duration::ZERO);
+    assert!(r.chat(Workload::Main, &req()).is_ok());
+    assert_eq!(r.remaining_calls(), Some(1));
+    r.begin_independent_run().unwrap();
+    assert!(r.chat(Workload::Main, &req()).is_err());
+    r.begin_independent_run().expect("a failed attempt is no longer in flight");
+    assert!(r.chat(Workload::Main, &req()).is_ok());
+    assert_eq!(r.remaining_calls(), Some(2));
+    assert_eq!(r.totals().calls, 4);
+}
+
+/// A model that blocks until released, telling the test when it started.
+fn held_model() -> (crate::scripted::FnModel, std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+    let (started_tx, started) = std::sync::mpsc::channel::<()>();
+    let (release, release_rx) = std::sync::mpsc::channel::<()>();
+    let (started_tx, release_rx) = (Mutex::new(started_tx), Mutex::new(release_rx));
+    let model = crate::scripted::FnModel::new("held", move |_| {
+        let _ = started_tx.lock().unwrap().send(());
+        let _ = release_rx.lock().unwrap().recv();
+        Ok(ChatResponse::text("late"))
+    });
+    (model, started, release)
+}
+
+/// Cancel the call `r` makes as soon as its model has started.
+fn cancel_once_started(r: &Router, started: std::sync::mpsc::Receiver<()>) {
+    let token = CancelToken::new();
+    let stop = token.clone();
+    let canceller = std::thread::spawn(move || {
+        started.recv().unwrap();
+        stop.cancel("stop");
+    });
+    let err = r.chat_with(Workload::Main, &req(), Some(&token)).unwrap_err();
+    assert!(err.is_cancelled(), "{err:?}");
+    canceller.join().unwrap();
+}
+
+/// Cancellation returns to the caller at once while the model call may
+/// still run on its worker thread. That call belongs to the cancelled run:
+/// the next independent run does not start beside it, and its late answer
+/// is neither counted again nor refunded.
+#[test]
+fn an_independent_run_does_not_start_beside_a_cancelled_call_still_running() {
+    let (model, started, release) = held_model();
+    let r = Router::single(Arc::new(model)).with_max_calls(1).with_worker_drain(Duration::ZERO);
+    cancel_once_started(&r, started);
+    assert_eq!(r.workers.running(), 1, "the abandoned call is still running");
+    assert!(r.begin_independent_run().is_err());
+    assert_eq!(r.remaining_calls(), Some(0), "the refused reset refunded nothing");
+    release.send(()).unwrap();
+    assert!(r.workers.wait_idle(Duration::from_secs(10)));
+    r.begin_independent_run().unwrap();
+    assert_eq!(r.remaining_calls(), Some(1));
+    assert_eq!(r.totals().calls, 1, "the late answer is not another attempt");
+}
+
+/// With a drain window the next run waits for the abandoned call to end
+/// instead of failing, while the cancelled caller itself never waited.
+#[test]
+fn an_independent_run_waits_for_a_cancelled_call_to_end() {
+    let (model, started, release) = held_model();
+    let r = Router::single(Arc::new(model)).with_max_calls(1).with_worker_drain(Duration::from_secs(10));
+    cancel_once_started(&r, started);
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(100));
+        release.send(()).unwrap();
+    });
+    r.begin_independent_run().unwrap();
+    assert_eq!(r.workers.running(), 0);
+    assert_eq!(r.remaining_calls(), Some(1));
+    releaser.join().unwrap();
+}

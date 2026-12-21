@@ -24,7 +24,7 @@ fn cancel_returns_promptly_while_the_call_is_in_flight() {
         t2.cancel("Ctrl-C");
     });
     let started = Instant::now();
-    let e = call(&model, &ChatRequest::new(vec![ChatMessage::user("hi")]), &token, None).unwrap_err();
+    let e = call(&model, &ChatRequest::new(vec![ChatMessage::user("hi")]), &token, None, &Workers::default()).unwrap_err();
     assert!(e.is_cancelled(), "{e}");
     assert!(e.message.contains("Ctrl-C"));
     assert!(started.elapsed() < Duration::from_secs(1));
@@ -35,7 +35,7 @@ fn uncancelled_calls_return_the_answer_and_stream_events() {
     let model: Arc<dyn ChatModel> = Arc::new(crate::scripted::ScriptedModel::ok("m", vec![ChatResponse::text("ok")]));
     let mut got = Vec::new();
     let mut sink = |e: StreamEvent| got.push(e);
-    let r = call(&model, &ChatRequest::new(vec![]), &CancelToken::new(), Some(&mut sink)).unwrap();
+    let r = call(&model, &ChatRequest::new(vec![]), &CancelToken::new(), Some(&mut sink), &Workers::default()).unwrap();
     assert_eq!(r.content.as_deref(), Some("ok"));
     assert!(got.contains(&StreamEvent::TextDelta("ok".into())));
 }

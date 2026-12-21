@@ -502,7 +502,12 @@ CREATE TABLE IF NOT EXISTS job_runs (
     status       TEXT NOT NULL,
     missed       INTEGER NOT NULL DEFAULT 0,
     summary      TEXT NOT NULL DEFAULT '',
-    error        TEXT NOT NULL DEFAULT ''
+    error        TEXT NOT NULL DEFAULT '',
+    -- The operation a run of a scheduled firing carried out (see
+    -- job_firings.operation), recorded when the run began the firing or
+    -- continued it. '' for manual runs, missed firings and runs from
+    -- before it was recorded.
+    operation    TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS job_runs_by_job ON job_runs(job_id, started_at);
 

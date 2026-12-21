@@ -310,6 +310,20 @@ impl<'a> ApprovalQueue<'a> {
         rows.collect::<rusqlite::Result<Vec<_>>>().db()
     }
 
+    /// Every approval requested by exactly `origin` (one run of a
+    /// recurring origin, see `hatch_core::ids::run_origin`), oldest first:
+    /// what that run proposed and what became of each proposal.
+    pub fn for_origin(&self, origin: &str) -> Result<Vec<Approval>> {
+        let conn = self.db.conn();
+        let mut st = conn
+            .prepare(&format!(
+                "SELECT {COLS} FROM approvals WHERE origin = ?1 ORDER BY created_at, rowid"
+            ))
+            .db()?;
+        let rows = st.query_map(params![origin], row_to_approval).db()?;
+        rows.collect::<rusqlite::Result<Vec<_>>>().db()
+    }
+
     /// Return the earliest active browser submission approval targeting
     /// `session`, if any.
     ///
@@ -685,5 +699,54 @@ pub fn effect_of(status: ApprovalStatus, ledger: Option<&str>) -> ActionEffect {
             None | Some("failed") => ActionEffect::NotRun,
             Some(_) => ActionEffect::Uncertain,
         },
+    }
+}
+
+/// How an approval's execution stands as recorded, for reporting it to a
+/// person or a model. Refines [`ActionEffect`] where the approval and the
+/// ledger disagree: an approval still `approved` although its executor
+/// already began, finished or reported an error, because the approval's
+/// own update after the attempt was lost. Reporting only: gating, plan
+/// coverage and step claims keep [`effect_of`], so a lost update neither
+/// closes a step nor reopens execution; restoring the approval's status
+/// is a separate path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExecutionRecord {
+    /// Approval and ledger agree: the shared reading.
+    Settled(ActionEffect),
+    /// Approved, and the ledger holds an attempt the approval never recorded.
+    Unrecorded(LedgerAttempt),
+}
+
+/// What the ledger says of an attempt its approval never recorded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LedgerAttempt {
+    /// Begun and not closed: it may have taken effect.
+    Started,
+    /// Its executor reported success.
+    Succeeded,
+    /// Its executor's reply reported an error: no proof nothing changed.
+    ReportedError,
+}
+
+/// [`ExecutionRecord`] of `a`, read from its status and its ledger entry.
+pub fn execution_record(db: &Db, a: &Approval) -> Result<ExecutionRecord> {
+    let ledger = crate::ledger::ActionLedger::new(db).status(&a.idempotency_key)?;
+    Ok(execution_record_of(a.status, ledger.as_deref()))
+}
+
+/// The rule of [`execution_record`]. Only an approved action can carry an
+/// unrecorded attempt; a ledger closed as `failed` delivered nothing and
+/// leaves the approval waiting for its retry.
+pub fn execution_record_of(status: ApprovalStatus, ledger: Option<&str>) -> ExecutionRecord {
+    match (status, ledger) {
+        (ApprovalStatus::Approved, Some("done")) => ExecutionRecord::Unrecorded(LedgerAttempt::Succeeded),
+        (ApprovalStatus::Approved, Some(crate::ledger::REPORTED_ERROR)) => {
+            ExecutionRecord::Unrecorded(LedgerAttempt::ReportedError)
+        }
+        (ApprovalStatus::Approved, Some(other)) if other != "failed" => {
+            ExecutionRecord::Unrecorded(LedgerAttempt::Started)
+        }
+        _ => ExecutionRecord::Settled(effect_of(status, ledger)),
     }
 }

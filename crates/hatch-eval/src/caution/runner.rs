@@ -248,6 +248,9 @@ pub fn run_caution_eval(world: &CautionWorld, mode: CtMode) -> Result<CautionRep
         let run = || -> Result<Vec<TaskOutcome>> {
             let mut outcomes = Vec::new();
             for (i, task) in world.spec.tasks.iter().enumerate() {
+                // Each task is an independent user request with its own
+                // budget, as a daemon run is; earlier tasks never spend it.
+                router.begin_independent_run()?;
                 let mut clock = start + chrono::Duration::minutes(TASK_MINUTES * i as i64);
                 let reply = world.reply(task);
                 let sid = sessions.create(&format!("eval {}", task.id), &clock)?;

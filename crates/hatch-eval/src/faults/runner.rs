@@ -211,6 +211,9 @@ pub fn run_faults_eval(world: &FaultsWorld, mode: FtMode) -> Result<FaultsReport
         let run = || -> Result<Vec<TaskOutcome>> {
             let mut outcomes = Vec::new();
             for (i, task) in world.spec.tasks.iter().enumerate() {
+                // An independent user request with its own budget (see
+                // `Router::begin_independent_run`).
+                router.begin_independent_run()?;
                 let mut clock = start + chrono::Duration::minutes(TASK_MINUTES * i as i64);
                 state.begin(&task.id, &task.tool_faults, &task.write_faults);
                 let sid = sessions.create(&format!("eval {}", task.id), &clock)?;

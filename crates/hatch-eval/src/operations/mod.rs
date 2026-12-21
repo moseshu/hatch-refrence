@@ -259,6 +259,9 @@ pub fn run_operations_world(
     let mut tasks = Vec::new();
     let mut checks = Vec::new();
     for task in &world.tasks {
+        // An independent user request with its own budget (see
+        // `Router::begin_independent_run`).
+        router.begin_independent_run()?;
         let (outcome, results) = run_task(world, task, &mails, router, out)?;
         tasks.push(outcome);
         checks.extend(results);

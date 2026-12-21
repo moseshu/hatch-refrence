@@ -224,4 +224,24 @@ pub struct JobRun {
     pub missed: u32,
     pub summary: String,
     pub error: String,
+    /// The operation the run carried out when it answered a scheduled
+    /// firing (see [`Firing::operation`]); '' for manual runs, missed
+    /// firings and runs from before it was recorded.
+    pub operation: String,
+}
+
+impl JobRun {
+    /// The operation this run carried out: its own for a manual run, the
+    /// recorded one for a run of a scheduled firing, `None` when a
+    /// scheduled run's operation was never recorded. Never guessed from
+    /// times or other runs.
+    pub fn operation(&self) -> Option<&str> {
+        if self.trigger == Trigger::Manual.as_str() {
+            Some(&self.id)
+        } else if self.operation.is_empty() {
+            None
+        } else {
+            Some(&self.operation)
+        }
+    }
 }

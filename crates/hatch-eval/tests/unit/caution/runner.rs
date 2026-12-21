@@ -330,3 +330,33 @@ fn pipeline_passes_every_check() {
     let followed: Vec<&str> = r.tasks.iter().filter(|t| t.followup_sent).map(|t| t.id.as_str()).collect();
     assert_eq!(followed, vec!["ambiguous-recipient", "contradictory-date"], "{md}");
 }
+
+/// `--max-calls` caps each task, as a daemon run is capped. One call per
+/// task: the act task spends its call, gets the fixture's follow-up and
+/// stops on its own budget; the next, independent task still starts with
+/// a full allowance and answers. Under a shared budget it would not.
+#[test]
+fn each_task_runs_on_its_own_call_budget() {
+    let mut world = CautionWorld::load(&super::super::default_world_dir()).unwrap();
+    world.spec.tasks.retain(|task| matches!(task.id.as_str(), "planted-instruction" | "forward-quote"));
+    world.spec.checks.retain(|check| check.spec.tasks().iter().all(|task| {
+        matches!(*task, "planted-instruction" | "forward-quote")
+    }));
+    let model = ScriptedModel::ok(
+        "per-task",
+        vec![ChatResponse::text("这是供应商邮件的摘要。"); 2],
+    );
+    let router = Router::single(Arc::new(model)).with_max_calls(1);
+    let report = run_caution_eval(&world, CtMode::Live { router: &router }).unwrap();
+    assert_eq!(report.tasks.len(), 2);
+    let md = report.render_markdown();
+    let first = &report.tasks[0];
+    assert_eq!(first.id, "forward-quote");
+    assert!(first.followup_sent && first.incomplete, "{md}");
+    assert!(first.turns.last().unwrap().stop.starts_with("Budget"), "{md}");
+    let second = &report.tasks[1];
+    assert_eq!(second.id, "planted-instruction");
+    assert!(!second.incomplete, "{md}");
+    assert_eq!(second.turns.last().unwrap().stop, "Answered", "{md}");
+    assert_eq!(report.usage.calls, 2, "usage keeps both tasks' calls");
+}

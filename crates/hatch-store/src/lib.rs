@@ -595,6 +595,22 @@ impl Db {
                 c.execute(ddl, []).db()?;
             }
         }
+        // The operation each scheduled run carried out. Runs recorded
+        // before the column existed keep '' (operation not recorded).
+        {
+            let has: bool = {
+                let mut st = c.prepare("PRAGMA table_info(job_runs)").db()?;
+                let rows = st.query_map([], |r| r.get::<_, String>(1)).db()?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()
+                    .db()?
+                    .iter()
+                    .any(|n| n == "operation")
+            };
+            if !has {
+                c.execute("ALTER TABLE job_runs ADD COLUMN operation TEXT NOT NULL DEFAULT ''", [])
+                    .db()?;
+            }
+        }
         // The index lives here, not in the schema batch: the batch runs
         // before these ALTERs, and on a pre-v18 database the columns do
         // not exist yet when it runs.

@@ -319,3 +319,27 @@ fn interrupted_firing_migration_retries_even_if_the_table_already_exists() {
         assert_eq!(events.iter().filter(|e| e.event == "job_firing_recovered").count(), 1);
     }
 }
+
+/// Each run keeps the operation it carried out after its firing completes
+/// and the firing record is gone, so later readers (a rerun's facts) find
+/// it by identity instead of by due time. Manual runs record none and are
+/// their own operation.
+#[test]
+fn each_run_keeps_its_operation_after_the_firing_completes() {
+    let db = Db::open_in_memory().unwrap();
+    let (e, _seen) = engine(&db, vec!["fail", "ok"], CancelToken::new());
+    let job = add(&db);
+    let first = e.tick(&ts("2027-03-01T09:00:30Z"), &CancelToken::new()).unwrap();
+    let began = first.runs[0].run_id.clone();
+    let manual = e.run_now("daily", &ts("2027-03-01T09:01:00Z"), &CancelToken::new()).unwrap();
+    let retry = e.tick(&ts("2027-03-01T09:05:00Z"), &CancelToken::new()).unwrap();
+    assert_eq!(retry.runs[0].trigger, Trigger::Retry);
+    let store = JobStore::new(&db);
+    assert!(store.open_firing(&job).unwrap().is_none());
+    let runs = store.history(Some(&job), 10).unwrap();
+    let find = |id: &str| runs.iter().find(|r| r.id == id).unwrap().clone();
+    assert_eq!(find(&began).operation(), Some(began.as_str()));
+    assert_eq!(find(&retry.runs[0].run_id).operation(), Some(began.as_str()));
+    let manual = find(&manual.run_id);
+    assert_eq!((manual.operation.as_str(), manual.operation()), ("", Some(manual.id.as_str())));
+}

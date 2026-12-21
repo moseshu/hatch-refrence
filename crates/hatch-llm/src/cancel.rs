@@ -7,6 +7,10 @@
 //! flag between chunks and drops the connection) and finishes on its own.
 //! A buffered request that is already in flight completes server-side — its
 //! usage is not recorded, because the answer is discarded.
+//!
+//! Each worker holds a [`Workers`] lease until its model call returns, so an
+//! owner can tell when no abandoned call is still running (see
+//! `Router::begin_independent_run`) without slowing the caller's return.
 
 use crate::stream::{StreamEvent, StreamSink};
 use crate::types::{ChatModel, ChatRequest, ChatResponse};
@@ -15,8 +19,46 @@ use hatch_core::CancelToken;
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
+
+/// Model worker threads still running, including calls whose caller was
+/// cancelled and has already returned.
+#[derive(Clone, Default)]
+pub(crate) struct Workers(Arc<(Mutex<usize>, Condvar)>);
+
+impl Workers {
+    fn lease(&self) -> WorkerLease {
+        *self.0 .0.lock().unwrap_or_else(|p| p.into_inner()) += 1;
+        WorkerLease(self.clone())
+    }
+
+    pub(crate) fn running(&self) -> usize {
+        *self.0 .0.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Wait up to `max` for every worker to end; whether they all did.
+    pub(crate) fn wait_idle(&self, max: Duration) -> bool {
+        let (count, ended) = &*self.0;
+        let guard = count.lock().unwrap_or_else(|p| p.into_inner());
+        let (guard, _) = ended
+            .wait_timeout_while(guard, max, |n| *n > 0)
+            .unwrap_or_else(|p| p.into_inner());
+        *guard == 0
+    }
+}
+
+/// Held by one worker thread from before it starts until its model call
+/// returns; released even if the thread never starts or unwinds.
+struct WorkerLease(Workers);
+
+impl Drop for WorkerLease {
+    fn drop(&mut self) {
+        let (count, ended) = &*self.0 .0;
+        *count.lock().unwrap_or_else(|p| p.into_inner()) -= 1;
+        ended.notify_all();
+    }
+}
 
 thread_local! {
     static ABORT: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
@@ -43,6 +85,7 @@ pub(crate) fn call(
     req: &ChatRequest,
     token: &CancelToken,
     mut sink: Option<&mut StreamSink<'_>>,
+    workers: &Workers,
 ) -> Result<ChatResponse, LlmError> {
     if token.is_cancelled() {
         return Err(cancelled(token));
@@ -50,6 +93,7 @@ pub(crate) fn call(
     let (tx, rx) = mpsc::channel::<Msg>();
     let abort = Arc::new(AtomicBool::new(false));
     let (m, r, flag, streaming) = (model.clone(), req.clone(), abort.clone(), sink.is_some());
+    let lease = workers.lease();
     std::thread::Builder::new()
         .name("hatch-model-call".into())
         .spawn(move || {
@@ -62,6 +106,9 @@ pub(crate) fn call(
             } else {
                 m.chat(&r)
             };
+            // Released before the result is sent: once the caller has it,
+            // this worker no longer counts as running.
+            drop(lease);
             let _ = tx.send(Msg::Done(res));
         })
         .map_err(|e| LlmError::transient(format!("cannot start model call thread: {e}")))?;

@@ -686,6 +686,11 @@ pub fn run_mcp_world(
     }
 
     for task in &world.tasks {
+        // Each task is an independent user request with its own budget,
+        // as a daemon run is (pipeline mode builds a router per task).
+        if let Some(router) = live {
+            router.begin_independent_run()?;
+        }
         let scratch = tempfile::tempdir()?;
         let root = scratch.path().canonicalize()?;
         let (mut client, catalog, config) = start_service(&root, world.seed, task)?;
