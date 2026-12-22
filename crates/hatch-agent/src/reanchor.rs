@@ -60,7 +60,7 @@ pub enum CallStage {
     /// Ran, and nobody knows whether it took effect: the step waits for
     /// a readback and the user's reconciliation, and is not done.
     Unsettled,
-    /// A tool search: neither work nor drift.
+    /// A tool search, or control over a proposal: neither work nor drift.
     Discovery,
 }
 

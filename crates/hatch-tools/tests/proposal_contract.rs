@@ -3,8 +3,9 @@
 //!
 //! Viewing and cancelling hold for every kind. Revising needs an executor
 //! that can identify what a proposal acts on, and a tool definition still
-//! trusted at the version proposed: today only third-party calls
-//! (connectors and MCP tools) have both. Every other kind must refuse a
+//! trusted at the version proposed: today third-party calls (connectors
+//! and MCP tools) and the on-device calendar have both. The Google calendar
+//! does not: nothing says which account it is. Every other kind must refuse a
 //! revision outright and keep its proposal; it is a known gap, not
 //! support. A kind that gains a target moves from one list to the other
 //! here.
@@ -222,12 +223,6 @@ fn a_kind_without_an_identifiable_target_refuses_revision_and_keeps_its_proposal
             json!({"to": ["sam@corp.example"], "subject": "Plan", "body": "Draft two."}),
         ),
         (
-            "create_event",
-            "propose_event",
-            json!({"title": "Review", "start": "2027-01-05 15:00"}),
-            json!({"title": "Review", "start": "2027-01-05 16:00"}),
-        ),
-        (
             "create_google_event",
             "propose_event",
             json!({"title": "Review", "start": "2027-01-05 15:00", "calendar": "google"}),
@@ -295,6 +290,31 @@ fn a_third_party_call_is_revised_in_place() {
         assert_eq!(changes[0].path, "/arguments/qty", "{tool}");
         viewed_and_cancelled(&s, &new, 2, tool);
     }
+}
+
+/// The reference says which event is meant, so its title and time may both
+/// change; the calendar it goes to may not.
+#[test]
+fn an_on_device_event_is_revised_in_place_but_never_moved_to_another_calendar() {
+    let s = setup();
+    let q = ApprovalQueue::new(&s.db);
+    let id = pending(&s, "propose_event", &json!({"title": "Review", "start": "2027-01-05 15:00"}));
+    // Another event at the very same time is not part of this.
+    let other = pending(&s, "propose_event", &json!({"title": "Release", "start": "2027-01-05 15:00"}));
+    let moved = json!({"title": "Review", "start": "2027-01-05 15:00", "calendar": "google"});
+    let r = revise(&s, &id, "propose_event", &moved).unwrap();
+    assert!(matches!(r, Revised::Refused(_)), "{r:?}");
+    assert_eq!(q.get(&id).unwrap().status, ApprovalStatus::Pending);
+
+    let changed = json!({"title": "Quarterly review", "start": "2027-01-05 16:00", "calendar": "local"});
+    let Revised::Created { id: new, version, .. } = revise(&s, &id, "propose_event", &changed).unwrap() else {
+        panic!("a local event is revised");
+    };
+    assert_eq!(version, 2);
+    assert_eq!(q.get(&id).unwrap().status, ApprovalStatus::Invalidated);
+    assert_eq!(q.get(&new).unwrap().payload["title"], "Quarterly review");
+    assert_eq!(q.get(&other).unwrap().status, ApprovalStatus::Pending);
+    viewed_and_cancelled(&s, &new, 2, "create_event");
 }
 
 #[test]

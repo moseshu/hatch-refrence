@@ -43,9 +43,11 @@ pub struct DateGuard {
 impl DateGuard {
     /// The refusal for `call` when its date is none of the dates
     /// `user_texts` name, resolved against the local date of `now`.
-    /// `key` identifies the call exactly (tool and canonical
-    /// arguments) and `step` is the model step that made it; a call
-    /// returned in an earlier step is let through.
+    /// `call` is what would be proposed. `key` identifies the call the
+    /// model made exactly (tool and canonical arguments): the same one, or
+    /// the control call that revises a proposal into `call`. It is the one
+    /// the model is told to repeat. `step` is the model step that made it;
+    /// a call returned in an earlier step is let through.
     pub fn check(
         &mut self,
         call: &ToolCall,
@@ -66,7 +68,7 @@ impl DateGuard {
         if first < step {
             return None;
         }
-        Some(refusal(&call.name, date, &mentions))
+        Some(refusal(&key.0, date, &mentions))
     }
 }
 

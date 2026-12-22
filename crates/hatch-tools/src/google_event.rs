@@ -95,6 +95,10 @@ impl ActionExecutor for CreateGoogleEventExecutor {
         Ok(fields)
     }
 
+    // No `correction_target`: the event goes to the primary calendar of
+    // whatever account the helper is signed in to, and neither the payload
+    // nor the writer says which. Until one does, a pending event is
+    // cancelled and proposed again, not revised in place.
     fn kind(&self) -> &'static str {
         "create_google_event"
     }

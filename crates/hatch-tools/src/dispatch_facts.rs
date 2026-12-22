@@ -23,6 +23,10 @@ pub enum DispatchOutcome {
     NotExecuted,
     /// A discovery call: it described tools and ran none of them.
     Discovered,
+    /// A control call that read or withdrew a proposal: it ran no action,
+    /// so it is neither a success nor evidence of one (see
+    /// [`crate::control`]). A revision is `PendingApproval` instead.
+    Controlled,
     /// Queued for the user; nothing ran yet.
     PendingApproval,
     /// Answered without running: an identical call already settled
@@ -148,6 +152,14 @@ impl DispatchFacts {
         DispatchFacts {
             outcome: DispatchOutcome::Discovered,
             ..DispatchFacts::not_executed(None, None)
+        }
+    }
+
+    /// A control call that read or withdrew a proposal; no action ran.
+    pub fn controlled(class: Option<ActionClass>) -> Self {
+        DispatchFacts {
+            outcome: DispatchOutcome::Controlled,
+            ..DispatchFacts::not_executed(class, None)
         }
     }
 

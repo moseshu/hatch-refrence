@@ -27,12 +27,17 @@
 //! cannot ride along, and the trusted scope (origin, turn) is taken from
 //! the [`ToolContext`], never from the arguments.
 //!
-//! Internal only for now: no model-facing protocol calls this yet.
+//! A model reaches these only through [`super::control`].
 
-use super::{apply_floor, resolve_idempotency_key, unknown_recipients, SubmissionCheck};
+use super::{
+    apply_floor, enforce_block, resolve_idempotency_key, review_intent, unknown_recipients,
+    SubmissionCheck,
+};
 use crate::executors::ExecutorRegistry;
+use crate::intent::IntentGateMode;
 use crate::tool::{Registry, ToolContext};
 use hatch_core::Result;
+use hatch_llm::ToolCall;
 use hatch_policy::{
     recheck_class, ActionRequest, ApprovalQueue, Cancelled, Decision, Gatekeeper, ProposalView,
     Revised, RevisionRefusal, RevisionRequest,
@@ -145,6 +150,20 @@ pub fn revise_pending(
     }
     proposal.origin.clone_from(&ctx.origin);
     proposal.turn_id.clone_from(&ctx.turn_id);
+    // The intent gate judges a revision as it judges the proposal it
+    // replaces: being asked for as a change is no way around it.
+    let reviewed = ToolCall {
+        id: ctx.call_id.clone(),
+        name: call.tool.to_string(),
+        arguments: call.arguments.clone(),
+    };
+    let verdict = review_intent(ctx, gate, &reviewed, &plan, class, &req, Some(&proposal));
+    if ctx.intent_review.as_ref().is_some_and(|r| r.mode == IntentGateMode::Enforce) {
+        if let Some(blocked) = verdict.as_ref().and_then(enforce_block) {
+            let why = blocked.content.trim_start_matches("ERROR: ").to_string();
+            return refuse(RevisionRefusal::Denied(why));
+        }
+    }
     // No grant applies: a revision never runs unasked.
     proposal.reasons = match apply_floor(class, &req, gate.evaluate(&req, &[], &ctx.now)) {
         Decision::Deny { reason } => return refuse(RevisionRefusal::Denied(reason)),

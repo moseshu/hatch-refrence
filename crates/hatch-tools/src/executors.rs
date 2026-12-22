@@ -91,10 +91,12 @@ pub trait ActionExecutor: Send + Sync {
     fn state_replacement(&self, _payload: &Value) -> Option<crate::verification::StateReplacement> {
         None
     }
-    /// Operation identity used to validate an explicit correction link
-    /// (`corrects_approval`): dispatch files a resubmission into an earlier
-    /// failed approval's retry chain only when both resolve to the same
-    /// identity. It never links calls on its own; `None` disables links.
+    /// Operation identity used to validate an explicit link between two
+    /// proposals: a correction (`corrects_approval`), which files a
+    /// resubmission into an earlier failed approval's retry chain, and a
+    /// revision of a pending one. Either is accepted only when both resolve
+    /// to the same identity. It never links calls on its own; `None`
+    /// disables both.
     fn correction_target(&self, _payload: &Value) -> Option<Vec<String>> {
         None
     }
@@ -319,6 +321,19 @@ impl ActionExecutor for CreateEventExecutor {
 
     fn kind(&self) -> &'static str {
         "create_event"
+    }
+
+    /// The one calendar this executor writes: the on-device store. Which
+    /// event a proposal means is what the caller's explicit reference
+    /// says; its title and time are content, and a revision may change
+    /// them. Rows from before the field existed were local.
+    fn correction_target(&self, payload: &Value) -> Option<Vec<String>> {
+        match payload.get("calendar") {
+            None => {}
+            Some(c) if matches!(c.as_str(), Some("" | "local")) => {}
+            Some(_) => return None,
+        }
+        Some(vec!["create_event".into(), "local".into()])
     }
 
     fn execute(&self, payload: &Value, ctx: &ExecContext) -> Result<String> {

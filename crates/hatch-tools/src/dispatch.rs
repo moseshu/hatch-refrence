@@ -1241,6 +1241,12 @@ pub fn dispatch_operation(
         .map(str::to_string)
         .or(inline)
         .filter(|_| crate::operation::separate_operations_enabled());
+    // Control over a proposal is no action: it takes no hook, claim or
+    // grant. Only an agent turn has it; a caller without turns (a plan
+    // run, the MCP server) has no proposals of its own to manage.
+    if control::is_control_call(&call.name) && !ctx.turn_id.is_empty() {
+        return control::run(reg, executors, gate, ctx, &call.arguments);
+    }
     let Some(tool) = reg.get(&call.name) else {
         return refused(
             None,
@@ -1471,6 +1477,7 @@ pub fn dispatch_operation(
     }
 }
 
+pub mod control;
 pub mod revision;
 
 #[cfg(test)]

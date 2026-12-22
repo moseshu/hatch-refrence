@@ -128,8 +128,10 @@ pub struct AgentConfig {
     pub date_check: bool,
     /// Let a revised event proposal replace this turn's earlier one (see
     /// [`crate::event_revision`]). Infers "the same meeting" from titles,
-    /// times and attendees, so it stays off until T09 replaces it with
-    /// explicit proposal references.
+    /// times and attendees, so it stays off. Explicit references through
+    /// `hatch_tools::control` replace it: while that protocol is on, this
+    /// has no effect. Kept as the baseline to compare against, and removed
+    /// once the protocol has passed paired runs with real models.
     pub event_revision: bool,
     /// The user's own request, when the turn input wraps it in runtime
     /// context (a scheduled task's trigger-time line). Checks of the

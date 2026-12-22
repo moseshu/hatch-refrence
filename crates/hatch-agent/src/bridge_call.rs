@@ -22,8 +22,9 @@ use hatch_tools::{
 use serde_json::Value;
 
 /// Whether `name` is blocked by the skill allowlist. Meta tools
-/// (list/load skills, find/use tool) are exempt — they are always offered;
-/// the allowlist is enforced on the tool a meta call routes to instead.
+/// (list/load skills, find/use tool, proposal control) are exempt — they are
+/// always offered; the allowlist is enforced on the tool a meta call routes to
+/// instead (see [`blocked_revision`]).
 /// Cancelling, pausing and resuming are part of managing delegations:
 /// an allowlist that names a delegate tool also permits them.
 pub(crate) fn allowlist_blocks(allowlist: &Option<Vec<String>>, name: &str) -> bool {
@@ -34,10 +35,20 @@ pub(crate) fn allowlist_blocks(allowlist: &Option<Vec<String>>, name: &str) -> b
         && name != "load_skill"
         && !crate::todo::is_todo_call(name)
         && !is_meta_call(name)
+        && !hatch_tools::control::is_control_call(name)
         && !a.iter().any(|n| n == name)
         && !(subagent::is_cancel_call(name) && a.iter().any(|n| subagent::is_delegate_call(n)))
         && !(subagent::is_pause_call(name) && a.iter().any(|n| subagent::is_delegate_call(n)))
         && !(subagent::is_resume_call(name) && a.iter().any(|n| subagent::is_delegate_call(n)))
+}
+
+/// The tool a revision would propose with, when the skill allowlist blocks
+/// it: revising a proposal is no way to a tool the skill does not allow.
+pub(crate) fn blocked_revision(
+    allowlist: &Option<Vec<String>>,
+    resolved: &ResolvedCall<'_>,
+) -> Option<String> {
+    resolved.revises_with().filter(|tool| allowlist_blocks(allowlist, tool))
 }
 
 pub(crate) fn skill_refusal(allowlist: &Option<Vec<String>>, name: &str) -> String {
@@ -162,6 +173,13 @@ pub fn bridge_call_with_facts(
             DispatchFacts::not_executed(None, Some("denied".into())),
         );
     }
+    if let Some(tool) = blocked_revision(allowlist, resolved) {
+        return BridgeOutcome::control(
+            skill_refusal(allowlist, &tool),
+            own,
+            DispatchFacts::not_executed(None, Some("denied".into())),
+        );
+    }
     // The inner call carries no operation marker (see `ResolvedCall`);
     // what one declared reaches dispatch on its own.
     let (out, facts) = dispatch_operation(
@@ -176,7 +194,8 @@ pub fn bridge_call_with_facts(
     // A name outside the profile is refused by dispatch as unknown,
     // exactly as a direct call would be — and it keeps use_tool's own
     // name, since nothing ran under it.
-    let reported = if tools.get(name).is_some() { name } else { own };
+    let known = tools.get(name).is_some() || hatch_tools::control::is_control_call(name);
+    let reported = if known { name } else { own };
     BridgeOutcome {
         content: out.content,
         trust: out.trust,

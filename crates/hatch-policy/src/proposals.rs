@@ -210,8 +210,8 @@ fn chain_on(c: &Connection, operation: &str) -> Result<Vec<String>> {
     Ok(ids)
 }
 
-/// `v` with every secret in it redacted.
-fn redacted(v: &Value) -> Value {
+/// `v` with every secret in it redacted, for showing a payload.
+pub fn redacted(v: &Value) -> Value {
     match v {
         Value::Object(m) => Value::Object(m.iter().map(|(k, v)| (k.clone(), redacted(v))).collect()),
         Value::Array(a) => Value::Array(a.iter().map(redacted).collect()),

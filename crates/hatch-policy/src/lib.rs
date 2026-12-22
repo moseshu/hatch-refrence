@@ -50,7 +50,7 @@ pub use grants::{
 pub use ledger::{ActionLedger, LedgerState};
 pub use outbound::{is_outbound_tool_name, recheck_class};
 pub use proposals::{
-    outcome_of, CancelRefusal, Cancellation, Cancelled, ChangeOp, FieldChange, ProposalView,
+    outcome_of, redacted as redacted_payload, CancelRefusal, Cancellation, Cancelled, ChangeOp, FieldChange, ProposalView,
     VersionSummary, PLAN_APPROVAL_KIND,
 };
 pub use reconciliation::Reconciled;

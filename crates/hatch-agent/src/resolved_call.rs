@@ -133,6 +133,20 @@ impl<'a> ResolvedCall<'a> {
         self.separate_from.as_deref()
     }
 
+    /// The proposal this call would make when it is a control call revising
+    /// one (see `hatch_tools::control`), as the direct call that proposes
+    /// the same: a check of what is proposed applies to it, on either path.
+    pub fn revision(&self) -> Option<ToolCall> {
+        let (name, arguments) = hatch_tools::control::revised_call(self.name(), self.arguments())?;
+        Some(ToolCall { id: self.outer.id.clone(), name, arguments })
+    }
+
+    /// The tool a revision proposes with: whatever limits which tools may
+    /// be used applies to that one.
+    pub fn revises_with(&self) -> Option<String> {
+        self.revision().map(|c| c.name)
+    }
+
     /// The usage text for a `use_tool` envelope that could not be read.
     pub fn usage_error(&self) -> Option<&str> {
         match &self.route {

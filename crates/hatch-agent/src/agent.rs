@@ -603,6 +603,9 @@ impl<'a> Agent<'a> {
         if let Some(spec) = crate::todo::tool_spec(&self.config) {
             specs.push(spec);
         }
+        if self.config.depth == 0 && hatch_tools::control::proposal_control_enabled() {
+            specs.push(hatch_tools::control::tool_spec());
+        }
         specs
     }
 
@@ -1592,19 +1595,29 @@ impl<'a> Agent<'a> {
                     ProgressKind::ToolCall,
                     format!("{} {}", call.name, clip(&call.arguments.to_string(), 80)),
                 );
-                // Enforce the skill allowlist even for tools the model calls
-                // after a skill was loaded mid-turn (specs were fixed at
-                // turn start, so the check has to happen here too). A
-                // bridged call is reported under the tool it ran.
-                let blocked_by_skill = bridge_call::allowlist_blocks(&skill_allowlist, &call.name);
-                let plan_refused = blocked_by_plan(&call.name);
-                let blocked = blocked_by_skill || plan_refused;
                 // A bridged call's execution identity is the inner tool:
                 // duplicate detection, intent records, plan coverage,
                 // error streaks and effect accounting must not depend on
                 // the calling convention. The reply keeps the outer id.
                 let resolved = ResolvedCall::resolve(call);
                 let identity = resolved.call();
+                let control = hatch_tools::control::is_control_call(&identity.name);
+                // Enforce the skill allowlist even for tools the model calls
+                // after a skill was loaded mid-turn (specs were fixed at
+                // turn start, so the check has to happen here too). A
+                // bridged call is reported under the tool it ran. A revision
+                // proposes with another tool: the allowlist judges that one.
+                let skill_blocked: Option<String> =
+                    if bridge_call::allowlist_blocks(&skill_allowlist, &call.name) {
+                        Some(call.name.clone())
+                    } else {
+                        bridge_call::blocked_revision(&skill_allowlist, &resolved)
+                    };
+                // Under a plan, the approved steps are the exact actions:
+                // changing one is the plan's to re-confirm.
+                let revision_refused = plan_bound && resolved.revises_with().is_some();
+                let plan_refused = blocked_by_plan(&call.name) || revision_refused;
+                let blocked = skill_blocked.is_some() || plan_refused;
                 let ask = hatch_tools::builtin::ask_user::ASK_KIND;
                 let repeat_question = self.config.repeat_ask_user && identity.name == ask;
                 // Exact-duplicate circuit breaker: an identical call that
@@ -1617,10 +1630,13 @@ impl<'a> Agent<'a> {
                     successful_calls.get(&dup_key).copied()
                 };
                 let dup_of = prior.map(|p| p.step);
+                // A revision is checked as the proposal it would make.
+                let revision = resolved.revision();
+                let proposed = revision.as_ref().unwrap_or(identity);
                 let date_refusal = if self.config.date_check
                     && dup_of.is_none()
                     && !blocked
-                    && crate::date_guard::proposed_date(identity, &self.config.tz).is_some()
+                    && crate::date_guard::proposed_date(proposed, &self.config.tz).is_some()
                 {
                     let answers = hatch_tools::builtin::ask_user::answered_clarifications(
                         self.db, &origin, &turn_id, started_at,
@@ -1628,7 +1644,7 @@ impl<'a> Agent<'a> {
                     .unwrap_or_default();
                     let mut said: Vec<&str> = vec![date_words.as_str()];
                     said.extend(answers.iter().map(|a| a.answer.as_str()));
-                    date_guard.check(identity, &dup_key, step, &said, now, &self.config.tz)
+                    date_guard.check(proposed, &dup_key, step, &said, now, &self.config.tz)
                 } else {
                     None
                 };
@@ -1762,7 +1778,7 @@ impl<'a> Agent<'a> {
                     (
                         format!(
                             "ERROR: {} is unavailable while this turn is bound to a plan.",
-                            call.name
+                            if revision_refused { "revising a proposal" } else { call.name.as_str() }
                         ),
                         Trust::System,
                         Vec::new(),
@@ -1779,10 +1795,10 @@ impl<'a> Agent<'a> {
                         Vec::new(),
                         None,
                     )
-                } else if blocked_by_skill {
+                } else if let Some(tool) = &skill_blocked {
                     facts = Some(DispatchFacts::not_executed(None, None));
                     (
-                        bridge_call::skill_refusal(&skill_allowlist, &call.name),
+                        bridge_call::skill_refusal(&skill_allowlist, tool),
                         Trust::System,
                         Vec::new(),
                         None,
@@ -1865,9 +1881,22 @@ impl<'a> Agent<'a> {
                         out.image,
                     )
                 };
+                // A proposal revised or withdrawn is no longer one the turn
+                // waits for: only the newest version is reported.
+                if control {
+                    let queue = ApprovalQueue::new(self.db);
+                    report.approvals.retain(|id| {
+                        !matches!(queue.closed_by_proposer(id, now), Ok(Some(_)))
+                    });
+                }
                 // A revised proposal for an event this turn already
-                // proposed replaces it instead of queueing a duplicate.
-                if self.config.event_revision && !approvals.is_empty() {
+                // proposed replaces it instead of queueing a duplicate. A
+                // guess from titles and times: with the control protocol
+                // on, only a proposal the model names is replaced.
+                if self.config.event_revision
+                    && !hatch_tools::control::proposal_control_enabled()
+                    && !approvals.is_empty()
+                {
                     if let Some(done) = crate::event_revision::supersede(
                         self.db,
                         &turn_id,
@@ -1993,7 +2022,11 @@ impl<'a> Agent<'a> {
                 // Matching a step is not finishing it: only a call that
                 // ran and succeeded covers one.
                 let stage = match facts.as_ref().map(|f| f.outcome) {
-                    Some(DispatchOutcome::Discovered) => CallStage::Discovery,
+                    Some(DispatchOutcome::Discovered | DispatchOutcome::Controlled) => {
+                        CallStage::Discovery
+                    }
+                    // Refused control over a proposal is no attempt at work.
+                    Some(DispatchOutcome::NotExecuted) if control => CallStage::Discovery,
                     // An intercepted repeat ran nothing, but keeps the
                     // kind of call it repeats: a repeated search is still
                     // a search, not work or drift.
@@ -2140,7 +2173,27 @@ impl<'a> Agent<'a> {
                     ));
                 }
                 for id in approvals {
-                    if !report.approvals.contains(&id) {
+                    // A repeated revision names the version it made before,
+                    // which the user may have decided, or the model have
+                    // withdrawn, since: the turn no longer waits for it.
+                    let settled = if control {
+                        ApprovalQueue::new(self.db)
+                            .get(&id)
+                            .ok()
+                            .map(|a| a.status_at(now))
+                            .filter(|status| *status != ApprovalStatus::Pending)
+                    } else {
+                        None
+                    };
+                    if let Some(status) = settled {
+                        report.approvals.retain(|existing| existing != &id);
+                        // What was decided still belongs to the task: the
+                        // self-check and the verification of what ran read it
+                        // there. A withdrawn proposal leaves nothing to check.
+                        if status != ApprovalStatus::Invalidated && !handoff.approvals.contains(&id) {
+                            handoff.approvals.push(id);
+                        }
+                    } else if !report.approvals.contains(&id) {
                         report.approvals.push(id);
                     }
                 }
