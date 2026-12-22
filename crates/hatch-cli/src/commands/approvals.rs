@@ -4,7 +4,7 @@ use crate::app::App;
 use anyhow::Result;
 use clap::{Subcommand, ValueEnum};
 use hatch_core::time::fmt_local;
-use hatch_policy::{ApprovalQueue, ApprovalStatus};
+use hatch_policy::{ApprovalQueue, ApprovalStatus, ChangeOp};
 use std::path::Path;
 
 #[derive(Subcommand)]
@@ -86,7 +86,8 @@ pub fn run(home: Option<&Path>, cmd: ApprovalsCmd) -> Result<()> {
             }
         }
         ApprovalsCmd::Show { id } => {
-            let a = q.get(&id)?;
+            let view = q.proposal_history(&id, &now)?;
+            let a = &view.approval;
             println!(
                 "{} — {}\n状态：{}  类别：{}  来源：{}",
                 a.id,
@@ -105,7 +106,34 @@ pub fn run(home: Option<&Path>, cmd: ApprovalsCmd) -> Result<()> {
                 println!("  - {r}");
             }
             println!("\n{}\n", a.preview);
-            if !a.payload_intact() {
+            if view.versions.len() > 1 {
+                println!("版本（同一笔操作，只有最新版可以决定）：");
+                for v in &view.versions {
+                    println!(
+                        "  第 {} 版  {}  [{}]{}{}",
+                        v.version,
+                        v.id,
+                        v.status.as_str(),
+                        if v.cancelled { "  已取消" } else { "" },
+                        if v.id == a.id { "  ← 当前查看" } else { "" }
+                    );
+                    for c in v.changes.iter().flatten() {
+                        let show = |x: &Option<serde_json::Value>| {
+                            x.as_ref().map(|x| x.to_string()).unwrap_or_default()
+                        };
+                        let (before, after) = (show(&c.before), show(&c.after));
+                        match c.op {
+                            ChangeOp::Add => println!("      {}: 新增 {after}", c.path),
+                            ChangeOp::Remove => println!("      {}: 删除（原为 {before}）", c.path),
+                            ChangeOp::Replace => println!("      {}: {before} → {after}", c.path),
+                        }
+                    }
+                }
+            }
+            if let Some(c) = &view.cancelled {
+                println!("已取消：{}（{}）", fmt_local(&c.at, &app.tz), c.origin);
+            }
+            if !view.payload_intact {
                 println!("⚠ 内容校验失败：payload 在提交后被修改，批准也不会执行。");
             }
         }
@@ -125,8 +153,11 @@ pub fn run(home: Option<&Path>, cmd: ApprovalsCmd) -> Result<()> {
             }
         }
         ApprovalsCmd::Reject { id, note } => {
-            let s = q.decide(&id, false, &note, &now)?;
-            println!("{id} → {}", s.as_str());
+            use super::approval_service::ApprovalService;
+            match ApprovalService::new(&app).reject(&id, &note, &now)? {
+                Ok(s) => println!("{id} → {}", s.as_str()),
+                Err(why) => anyhow::bail!(why),
+            }
         }
         ApprovalsCmd::Unsettled => {
             let open = hatch_plan::reconcile::unsettled(&app.db)?;

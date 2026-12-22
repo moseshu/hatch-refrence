@@ -93,6 +93,10 @@ pub fn recovery_for(kind: FailureKind) -> Recovery {
 /// state is unknown, so no recovery may retry or assume — a human
 /// must look first.
 ///
+/// For failures known only by their error text. An approval that ended
+/// without running is classified from its recorded status instead, by
+/// the plan runner.
+///
 /// The error text is matched on markers, in both languages, because
 /// tool errors surface in either. Only a clear transient signal
 /// earns `Transient`; an approval outcome earns `NeedsHuman`;

@@ -40,15 +40,12 @@ pub fn list(ctx: &ApiCtx, req: &HttpRequest) -> Result<(u16, Value), ApiError> {
     ))
 }
 
-/// `GET /v1/approvals/{id}` — the exact payload that would execute,
-/// plus whether it is still intact.
+/// `GET /v1/approvals/{id}` — the exact payload that would execute, its
+/// status now (past the deadline is expired, as in the list), whether it is still intact, what its action did, and every version of
+/// the operation it belongs to (`latest_id` names the one still open).
 pub fn show(ctx: &ApiCtx, id: &str) -> Result<(u16, Value), ApiError> {
-    let a = ApprovalQueue::new(&ctx.app.db).get(id)?;
-    let mut v = approval_json(&a);
-    if let Value::Object(ref mut m) = v {
-        m.insert("payload_intact".into(), json!(a.payload_intact()));
-    }
-    Ok((200, v))
+    let view = ApprovalQueue::new(&ctx.app.db).proposal_history(id, &now())?;
+    Ok((200, serde_json::to_value(view)?))
 }
 
 /// `POST /v1/approvals/{id}/approve` — body `{"note"?, "dry_run"?}`.
@@ -80,15 +77,9 @@ pub fn approve(ctx: &ApiCtx, req: &HttpRequest, id: &str) -> Result<(u16, Value)
 pub fn deny(ctx: &ApiCtx, req: &HttpRequest, id: &str) -> Result<(u16, Value), ApiError> {
     let body = json_body(req)?;
     let note = opt_str(&body, "note").unwrap_or_default();
-    let q = ApprovalQueue::new(&ctx.app.db);
-    let current = q.get(id)?.status;
-    if current != ApprovalStatus::Pending {
-        return Err(ApiError::conflict(format!(
-            "审批 {id} 当前状态为 {}，无需再次决定",
-            current.as_str()
-        )));
-    }
-    let s = q.decide(id, false, &note, &now())?;
+    let s = ApprovalService::new(&ctx.app)
+        .reject(id, &note, &now())?
+        .map_err(ApiError::conflict)?;
     crate::commands::task_resident::wake(&ctx.app);
     Ok((200, json!({"id": id, "status": s.as_str()})))
 }

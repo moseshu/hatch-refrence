@@ -118,16 +118,23 @@ impl<'a> ApprovalService<'a> {
         let q = ApprovalQueue::new(&self.app.db);
         let current = q.get(id)?.status;
         if current != ApprovalStatus::Pending {
-            return Ok(ServiceOutcome::Refused(format!(
-                "审批 {id} 当前状态为 {}，不会再次执行",
-                current.as_str()
-            )));
+            return Ok(ServiceOutcome::Refused(self.closed(id, "不会再次执行", now)?));
         }
         let task = match self.guard(id, now)? {
             Guard::Refused(reason) => return Ok(ServiceOutcome::Refused(reason)),
             Guard::Proceed(task) => task,
         };
-        let status = q.decide(id, true, note, now)?;
+        // Decided, revised or cancelled by someone else since it was read:
+        // a refusal like the one above, not a malformed request.
+        let status = match q.decide(id, true, note, now) {
+            Ok(status) => status,
+            Err(e) => {
+                if q.get(id)?.status == ApprovalStatus::Pending {
+                    return Err(e);
+                }
+                return Ok(ServiceOutcome::Refused(self.closed(id, "不会再次执行", now)?));
+            }
+        };
         if status != ApprovalStatus::Approved {
             return Ok(ServiceOutcome::Refused(format!(
                 "审批 {id} 状态为 {}（过期的审批永远不会执行）",
@@ -135,6 +142,35 @@ impl<'a> ApprovalService<'a> {
             )));
         }
         self.execute_decided_with(id, task.as_deref(), dry_run, now)
+    }
+
+    /// Reject a pending approval: the CLI and HTTP entry point. The inner
+    /// error says why there was nothing left to decide.
+    pub fn reject(
+        &self,
+        id: &str,
+        note: &str,
+        now: &Timestamp,
+    ) -> Result<std::result::Result<ApprovalStatus, String>> {
+        let q = ApprovalQueue::new(&self.app.db);
+        if q.get(id)?.status == ApprovalStatus::Pending {
+            match q.decide(id, false, note, now) {
+                Ok(status) => return Ok(Ok(status)),
+                Err(e) if q.get(id)?.status == ApprovalStatus::Pending => return Err(e),
+                Err(_) => {}
+            }
+        }
+        Ok(Err(self.closed(id, "无需再次决定", now)?))
+    }
+
+    /// Why approval `id`, no longer open, is not acted on. A decision names
+    /// one exact version: one made on a revised version is told which
+    /// version is current, never applied to it.
+    fn closed(&self, id: &str, consequence: &str, now: &Timestamp) -> Result<String> {
+        let q = ApprovalQueue::new(&self.app.db);
+        let status = q.get(id)?.status_at(now);
+        let why = q.closed_by_proposer(id, now)?.map(|w| format!("。{w}")).unwrap_or_default();
+        Ok(format!("审批 {id} 当前状态为 {}，{consequence}{why}", status.as_str()))
     }
 
     /// Execute an already-decided approval: the worker recovery path.
@@ -149,10 +185,9 @@ impl<'a> ApprovalService<'a> {
         let q = ApprovalQueue::new(&self.app.db);
         let current = q.get(id)?.status;
         if current != ApprovalStatus::Approved {
-            return Ok(ServiceOutcome::Refused(format!(
-                "审批 {id} 当前状态为 {}，不能执行（只有已批准未执行的审批可以恢复执行）",
-                current.as_str()
-            )));
+            return Ok(ServiceOutcome::Refused(
+                self.closed(id, "不能执行（只有已批准未执行的审批可以恢复执行）", now)?,
+            ));
         }
         let task = match self.guard(id, now)? {
             Guard::Refused(reason) => return Ok(ServiceOutcome::Refused(reason)),

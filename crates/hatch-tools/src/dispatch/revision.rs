@@ -1,6 +1,11 @@
-//! T09: revise a pending proposal through the tool that made it.
+//! T09: view, revise and cancel a proposal in the scope of the running call.
 //!
-//! The runtime's entry to [`ApprovalQueue::revise`]. The new version is
+//! [`view_proposal`] and [`cancel_pending`] take the caller's origin and
+//! turn from the [`ToolContext`], never from arguments, and leave the rest
+//! to the queue (see `hatch_policy::proposals`). The rest of this module is
+//! about revising.
+//!
+//! [`revise_pending`] is the runtime's entry to [`ApprovalQueue::revise`]. The new version is
 //! built exactly as dispatch builds any proposal: the real tool resolves
 //! the complete new arguments into its payload, the call's class is
 //! rechecked, the policy judges it, and the idempotency key is resolved
@@ -13,7 +18,8 @@
 //! the identity explicit corrections are checked against): one kind and
 //! class can still be another connector operation, another account or
 //! another calendar. An executor that cannot identify its target cannot
-//! have its proposals revised.
+//! have its proposals revised: the revision is refused as not revisable,
+//! naming that reason, and the proposal can still be viewed and cancelled.
 //!
 //! Differences from dispatch, all on the safe side: nothing runs (a
 //! revision is always queued for the user, whatever grants or autonomy
@@ -28,8 +34,8 @@ use crate::executors::ExecutorRegistry;
 use crate::tool::{Registry, ToolContext};
 use hatch_core::Result;
 use hatch_policy::{
-    recheck_class, ActionRequest, ApprovalQueue, Decision, Gatekeeper, Revised, RevisionRefusal,
-    RevisionRequest,
+    recheck_class, ActionRequest, ApprovalQueue, Cancelled, Decision, Gatekeeper, ProposalView,
+    Revised, RevisionRefusal, RevisionRequest,
 };
 use serde_json::Value;
 
@@ -50,6 +56,24 @@ pub struct RevisionCall<'a> {
 /// The reason a revised proposal waits for the user when the policy alone
 /// would not have asked.
 pub const REVISION_REASON: &str = "这是对待审提议的修订，需要重新确认";
+
+/// Proposal `approval_id` with every version of its operation, as the
+/// caller may see it: `None` when it is not one of `ctx`'s own.
+pub fn view_proposal(ctx: &ToolContext, approval_id: &str) -> Result<Option<ProposalView>> {
+    ApprovalQueue::new(ctx.db).view_proposal(approval_id, &ctx.origin, &ctx.now)
+}
+
+/// Withdraw pending proposal `approval_id`, seen as `expected_version`, in
+/// the scope of `ctx`. Runs nothing and undoes nothing.
+pub fn cancel_pending(ctx: &ToolContext, approval_id: &str, expected_version: i64) -> Result<Cancelled> {
+    ApprovalQueue::new(ctx.db).cancel_proposal(
+        approval_id,
+        expected_version,
+        &ctx.origin,
+        &ctx.turn_id,
+        &ctx.now,
+    )
+}
 
 fn refuse(why: RevisionRefusal) -> Result<Revised> {
     Ok(Revised::Refused(why))
@@ -110,6 +134,15 @@ pub fn revise_pending(
             "a revision of a pending proposal cannot also correct an executed one".into(),
         ));
     }
+    // Which target the new proposal acts on is only known to its executor.
+    // Without that, no old proposal can be shown to be the same operation.
+    let exec = executors.get(&proposal.kind);
+    if exec.as_ref().and_then(|e| e.correction_target(&proposal.payload)).is_none() {
+        return refuse(RevisionRefusal::NotRevisable(format!(
+            "the executor of `{}` cannot identify what a proposal acts on",
+            proposal.kind
+        )));
+    }
     proposal.origin.clone_from(&ctx.origin);
     proposal.turn_id.clone_from(&ctx.turn_id);
     // No grant applies: a revision never runs unasked.
@@ -123,7 +156,6 @@ pub fn revise_pending(
     };
     proposal.preview = format!("{}\n（修订自审批 {}，旧版本作废）", proposal.preview, call.approval_id);
     let q = ApprovalQueue::new(ctx.db);
-    let exec = executors.get(&proposal.kind);
     let same_target = |old: &hatch_policy::Approval, new: &hatch_policy::NewApproval| {
         exec.as_ref().is_some_and(|exec| {
             matches!(

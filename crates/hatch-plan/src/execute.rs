@@ -398,7 +398,7 @@ pub fn run_plan(deps: &RunDeps, plan_id: &str, now: &Timestamp) -> Result<RunRep
                     // (rejected, expired, voided, executed, unknown).
                     let resolved = resolve_held(deps.db, &held, step)?;
                     let approval = (!held.approval_id.is_empty()).then_some(held.approval_id.as_str());
-                    if matches!(resolved, Resolve::Rejected(_)) {
+                    if matches!(resolved, Resolve::Rejected(..)) {
                         verification_store.rejected(plan_id, plan.version as i64, &step.id)?;
                     }
                     let at = StepAt { deps, plan: &plan, step, idx, now };
@@ -580,13 +580,12 @@ pub fn run_plan(deps: &RunDeps, plan_id: &str, now: &Timestamp) -> Result<RunRep
                         outcome = RunOutcome::StoppedOnFailure;
                         break;
                     }
-                    Settle::Failed(error) => {
+                    Settle::Failed(error, kind) => {
                         verification_store.rejected(plan_id, plan.version as i64, &step.id)?;
-                        // Task 6: classify the tool error so the
-                        // caller routes it (transient retries,
+                        // Task 6: the failure is recorded with its class
+                        // so the caller routes it (transient retries,
                         // permanent fails, needs-human blocks) instead
                         // of treating every failure the same.
-                        let kind = crate::failure::classify_failure(&error, false);
                         store.record_step_classified(
                             plan_id,
                             idx,
@@ -668,7 +667,8 @@ enum Resolve {
         receipt: String,
     },
     StillWaiting,
-    Rejected(String),
+    /// Ended without running, and how that failure recovers.
+    Rejected(String, crate::FailureKind),
     Unknown(String),
 }
 
@@ -679,6 +679,7 @@ fn resolve_awaiting(db: &Db, approval_id: Option<&str>) -> Result<Resolve> {
     let Some(id) = approval_id else {
         return Ok(Resolve::Rejected(
             "等待审批的步骤没有记录 approval id".into(),
+            crate::FailureKind::Permanent,
         ));
     };
     let approval = ApprovalQueue::new(db).get(id)?;
@@ -700,18 +701,32 @@ fn resolve_awaiting(db: &Db, approval_id: Option<&str>) -> Result<Resolve> {
             "审批 {id} 的外部执行结果不明（{}），需要人工对账：核实后用 `hatch approvals settle {id}` 说明是否已生效",
             approval.status.as_str()
         ))),
-        ActionEffect::NotRun => Ok(Resolve::Rejected(not_run(id, &approval))),
+        ActionEffect::NotRun => {
+            let (detail, kind) = not_run(db, id, &approval)?;
+            Ok(Resolve::Rejected(detail, kind))
+        }
     }
 }
 
-/// Why an approval that ran nothing ended. A failed approval carries
-/// its executor's error in the note: the step failure names the reason
+/// Why an approval that ran nothing ended, and how the step recovers. One
+/// that was rejected, expired, voided or cancelled is a decision the
+/// runtime cannot remake: its recorded status says so, whatever the words
+/// shown for it. A failed approval carries its executor's error in the
+/// note, the only evidence there is: the step failure names the reason
 /// (e.g. a time-slot conflict), so the failure classifier can route it
 /// to a human instead of failing the task on a bare "执行失败".
-fn not_run(id: &str, approval: &hatch_policy::Approval) -> String {
-    match approval.status {
+fn not_run(
+    db: &Db,
+    id: &str,
+    approval: &hatch_policy::Approval,
+) -> Result<(String, crate::FailureKind)> {
+    let detail = match approval.status {
         ApprovalStatus::Rejected => format!("审批 {id} 已被拒绝"),
         ApprovalStatus::Expired => format!("审批 {id} 已过期"),
+        // Withdrawn by its proposer: the plan did not move on.
+        ApprovalStatus::Invalidated if ApprovalQueue::new(db).cancellation_of(id)?.is_some() => {
+            format!("审批 {id} 已按请求取消")
+        }
         ApprovalStatus::Invalidated => format!("审批 {id} 已随计划版本失效"),
         _ => format!(
             "审批 {id} 执行失败{}",
@@ -721,7 +736,14 @@ fn not_run(id: &str, approval: &hatch_policy::Approval) -> String {
                 format!("：{}", approval.note)
             }
         ),
-    }
+    };
+    let kind = match approval.status {
+        ApprovalStatus::Rejected | ApprovalStatus::Expired | ApprovalStatus::Invalidated => {
+            crate::FailureKind::NeedsHuman
+        }
+        _ => crate::failure::classify_failure(&detail, false),
+    };
+    Ok((detail, kind))
 }
 
 enum Settle {
@@ -733,7 +755,8 @@ enum Settle {
     Queued {
         approval_id: String,
     },
-    Failed(String),
+    /// Nothing took effect, and how that failure recovers.
+    Failed(String, crate::FailureKind),
     /// The call was answered by an approval this step does not own (it
     /// holds another plan step, or ran outside any): its receipt is not
     /// this step's, so the step is neither done nor retried on its own.
@@ -802,7 +825,10 @@ fn settle_dispatched(
                     "外部执行结果不明，需要人工对账；不会自动重复操作（核实后用 `hatch approvals settle {id}` 说明是否已生效）"
                 ),
             },
-            ActionEffect::NotRun => Settle::Failed(not_run(id, &approval)),
+            ActionEffect::NotRun => {
+                let (error, kind) = not_run(db, id, &approval)?;
+                Settle::Failed(error, kind)
+            }
         });
     }
     if facts.effect.uncertain() {
@@ -825,7 +851,9 @@ fn settle_dispatched(
         // Nothing ran, or it failed with nothing changed.
         _ => {
             let text = result.content.trim();
-            Settle::Failed(text.strip_prefix("ERROR: ").unwrap_or(text).to_string())
+            let error = text.strip_prefix("ERROR: ").unwrap_or(text).to_string();
+            let kind = crate::failure::classify_failure(&error, false);
+            Settle::Failed(error, kind)
         }
     })
 }
@@ -968,11 +996,9 @@ impl StepAt<'_, '_> {
                 });
                 Ok(Flow::Stop(RunOutcome::StoppedOnFailure))
             }
-            Resolve::Rejected(detail) => {
+            Resolve::Rejected(detail, kind) => {
                 // Task 6: a rejected / expired / invalidated approval is
-                // needs-human, never a silent retry — the classifier
-                // reads it off the detail.
-                let kind = crate::failure::classify_failure(&detail, false);
+                // needs-human, never a silent retry.
                 store.record_step_classified(
                     plan_id,
                     idx,

@@ -168,7 +168,7 @@ fn revision_row(c: &Connection, approval_id: &str) -> Result<Option<ProposalVers
     .db()
 }
 
-fn version_on(c: &Connection, approval_id: &str) -> Result<ProposalVersion> {
+pub(crate) fn version_on(c: &Connection, approval_id: &str) -> Result<ProposalVersion> {
     Ok(revision_row(c, approval_id)?.unwrap_or_else(|| ProposalVersion {
         operation: approval_id.to_string(),
         version: 1,
@@ -176,7 +176,7 @@ fn version_on(c: &Connection, approval_id: &str) -> Result<ProposalVersion> {
     }))
 }
 
-fn latest_on(c: &Connection, operation: &str) -> Result<i64> {
+pub(crate) fn latest_on(c: &Connection, operation: &str) -> Result<i64> {
     let latest: Option<i64> = c
         .query_row(
             "SELECT MAX(version) FROM approval_revisions WHERE operation_id = ?1",

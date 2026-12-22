@@ -10,7 +10,7 @@ use hatch_plan::{
     latest_plan_approval, pending_plan_approval, run_plan, Plan, PlanApproveExecutor, PlanStatus,
     PlanStep, PlanStore, RiskLevel, RunDeps, StepEdit, StepStatus, PLAN_APPROVAL_KIND,
 };
-use hatch_policy::{ApprovalQueue, ApprovalStatus, Gatekeeper, PolicyConfig};
+use hatch_policy::{ApprovalQueue, ApprovalStatus, CancelRefusal, Cancelled, Gatekeeper, PolicyConfig};
 use hatch_store::{params, Db};
 use hatch_tools::{execute_approved, ExecOutcome, ExecutorRegistry};
 use serde_json::json;
@@ -274,4 +274,25 @@ fn executor_refuses_steps_changed_after_submission() {
         ApprovalQueue::new(&db).get(&entry.id).unwrap().status,
         ApprovalStatus::Failed
     );
+}
+
+/// A plan waits on its one entry. Withdrawing that entry on its own would
+/// leave the plan pending with nothing to decide, so it is refused and the
+/// plan can still be approved.
+#[test]
+fn a_plans_own_approval_cannot_be_cancelled_as_a_proposal() {
+    let (db, exec) = env();
+    let now = now();
+    let plan = create(&db, "做 X", false, &now);
+    let entry = pending_plan_approval(&db, &plan.id).unwrap().unwrap();
+    let q = ApprovalQueue::new(&db);
+    assert_eq!(
+        q.cancel_proposal(&entry.id, 1, &entry.origin, "", &now).unwrap(),
+        Cancelled::Refused(CancelRefusal::PlanApproval)
+    );
+    assert_eq!(q.cancellation_of(&entry.id).unwrap(), None);
+    let still = pending_plan_approval(&db, &plan.id).unwrap().unwrap();
+    assert_eq!((still.id, still.status), (entry.id, ApprovalStatus::Pending));
+    let approved = approve_via_queue(&db, &exec, &plan.id, &now);
+    assert_eq!(approved.status, PlanStatus::Approved);
 }

@@ -6,6 +6,8 @@
 //! * [`grants`]    — standing orders the user issues ("always OK to reply to my team").
 //! * [`safety_floor`] — six shell command classes that are never auto-approved.
 //! * [`approvals`] — the asynchronous approval queue (nothing ever blocks on stdin).
+//! * [`revisions`] — replacing a pending proposal with a new version of it.
+//! * [`proposals`] — viewing a proposal with its versions, and cancelling it.
 //! * [`ledger`]    — idempotency ledger for external side effects.
 //! * [`step_claims`] — which execution carries out each step of an approved plan.
 //! * [`reconciliation`] — a user's account of actions with an unknown outcome.
@@ -25,6 +27,7 @@ pub mod gate;
 pub mod grants;
 pub mod ledger;
 pub mod outbound;
+pub mod proposals;
 pub mod reconciliation;
 pub mod revisions;
 pub mod safety_floor;
@@ -46,6 +49,10 @@ pub use grants::{
 };
 pub use ledger::{ActionLedger, LedgerState};
 pub use outbound::{is_outbound_tool_name, recheck_class};
+pub use proposals::{
+    outcome_of, CancelRefusal, Cancellation, Cancelled, ChangeOp, FieldChange, ProposalView,
+    VersionSummary, PLAN_APPROVAL_KIND,
+};
 pub use reconciliation::Reconciled;
 pub use revisions::{ProposalVersion, Revised, RevisionRefusal, RevisionRequest};
 pub use safety_floor::{floor_reading, FloorReading, FloorRule};

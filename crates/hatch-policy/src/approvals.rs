@@ -115,6 +115,17 @@ impl Approval {
         self.note.strip_prefix(SUPERSEDED_BY)
     }
 
+    /// The status as of `now`: a pending approval past its deadline is
+    /// expired, whether or not a sweep ([`ApprovalQueue::expire_due`]) has
+    /// recorded it yet. For showing an approval; it writes nothing.
+    pub fn status_at(&self, now: &Timestamp) -> ApprovalStatus {
+        if self.status == ApprovalStatus::Pending && self.expires_at <= *now {
+            ApprovalStatus::Expired
+        } else {
+            self.status
+        }
+    }
+
     /// The approval no longer holds its action: a newer proposal
     /// superseded it, or a user reconciled its attempt as not applied.
     /// Proposing the same action again takes a new key.

@@ -404,6 +404,49 @@ fn second_run_reuses_the_queued_approval() {
     assert_eq!(mails.len(), 1, "恰好一封模拟发送的邮件");
 }
 
+/// A step whose proposal was cancelled did not run: the resumed plan stops
+/// for a person and says it was cancelled, not that the plan moved on. It
+/// neither queues the action again nor sends it.
+#[test]
+fn a_cancelled_step_proposal_stops_the_plan_without_a_second_one() {
+    let db = Db::open_in_memory().unwrap();
+    let out = TempDir::new().unwrap();
+    let account = "alex@corp.example";
+    let plan = approved_plan(
+        &db,
+        vec![step(
+            "send",
+            "propose_email",
+            json!({"to": ["sam@corp.example"], "subject": "Stock", "body": "Reserve 200."}),
+        )],
+    );
+    let origin = format!("plan:{}:v{}", plan.id, plan.version);
+    let registry = default_registry();
+    let outbox = Arc::new(FileOutbox::new(out.path(), account).unwrap());
+    let executors =
+        ExecutorRegistry::new().with(Arc::new(SendEmailExecutor::new(outbox.clone(), account)));
+    let gate = Gatekeeper::new(PolicyConfig::default());
+    let d = deps(&db, &registry, &executors, &gate, None, None);
+    let first = run_plan(&d, &plan.id, &now()).unwrap();
+    assert_eq!(first.outcome, RunOutcome::PausedAwaitingApproval);
+    let held = PlanStore::new(&db).get(&plan.id).unwrap().unwrap().steps[0]
+        .approval_id
+        .clone()
+        .unwrap();
+    let q = ApprovalQueue::new(&db);
+    assert_eq!(
+        q.cancel_proposal(&held, 1, &origin, "", &now()).unwrap(),
+        hatch_policy::Cancelled::Done
+    );
+    let resumed = run_plan(&d, &plan.id, &now()).unwrap();
+    assert_eq!(resumed.outcome, RunOutcome::StoppedOnFailure);
+    let stopped = &resumed.steps[0];
+    assert!(stopped.output.contains("已按请求取消"), "{}", stopped.output);
+    assert_eq!(stopped.failure_kind, Some(hatch_plan::FailureKind::NeedsHuman));
+    assert_eq!(count_approvals(&db, &origin), 1);
+    assert!(outbox.entries().unwrap().is_empty());
+}
+
 // Independent evidence must gate approval recovery and survive process loss.
 struct CountingWrite {
     writes: Arc<std::sync::atomic::AtomicUsize>,

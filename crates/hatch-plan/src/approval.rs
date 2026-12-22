@@ -47,8 +47,9 @@ use hatch_tools::{ActionExecutor, ExecContext};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-/// Kind of the approval-queue entry that approves a plan.
-pub const PLAN_APPROVAL_KIND: &str = "plan_approve";
+/// Kind of the approval-queue entry that approves a plan. Defined by the
+/// queue, which must not let such an entry be withdrawn on its own.
+pub use hatch_policy::PLAN_APPROVAL_KIND;
 
 /// Origin of a plan approval entry: `plan:<plan id>`.
 pub fn plan_approval_origin(plan_id: &str) -> String {

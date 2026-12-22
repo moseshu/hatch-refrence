@@ -399,3 +399,37 @@ fn worker_resume_settles_decided_approval() {
         .count();
     assert_eq!(settled, 1, "one visible settle event for the recovery");
 }
+
+/// The worker recovery path names one exact approval too: a proposal
+/// revised away or cancelled is never executed through it.
+#[test]
+fn a_cancelled_proposal_is_refused_by_every_service_path() {
+    let (db, app, _home, now) = setup();
+    let sent = Arc::new(AtomicUsize::new(0));
+    let id = email_approval(&db, "t09-cancelled", &now);
+    let q = ApprovalQueue::new(&db);
+    assert_eq!(
+        q.cancel_proposal(&id, 1, "drill", "", &now).unwrap(),
+        hatch_policy::Cancelled::Done
+    );
+    let service = ApprovalService::with_sender(
+        &app,
+        Arc::new(CountingSender {
+            sent: Arc::clone(&sent),
+        }),
+    );
+    for outcome in [
+        service.approve_and_execute(&id, "", false, &now).unwrap(),
+        service.execute_decided(&id, false, &now).unwrap(),
+    ] {
+        assert!(
+            matches!(&outcome, ServiceOutcome::Refused(why) if why.contains("取消")),
+            "{outcome:?}"
+        );
+    }
+    let rejected = service.reject(&id, "no", &now).unwrap();
+    assert!(rejected.is_err(), "{rejected:?}");
+    assert!(q.cancellation_of(&id).unwrap().is_some());
+    assert_eq!(sent.load(Ordering::SeqCst), 0);
+    assert_eq!(outbox_files(&app), 0);
+}

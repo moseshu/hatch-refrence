@@ -18,6 +18,7 @@ pub const TABLES: &[&str] = &[
     "people",
     "approvals",
     "approval_revisions",
+    "approval_cancellations",
     "action_ledger",
     "grants",
     "notifications",
@@ -331,6 +332,17 @@ CREATE TABLE IF NOT EXISTS approval_revisions (
     request_hash  TEXT NOT NULL,
     created_at    TEXT NOT NULL,
     UNIQUE (operation_id, version)
+);
+
+-- T09: pending proposals their proposer withdrew. The approval itself ends
+-- `invalidated`; this row says it was a cancellation, which version, and by
+-- whom, apart from a rejection or a plan or tool version moving on.
+CREATE TABLE IF NOT EXISTS approval_cancellations (
+    approval_id   TEXT PRIMARY KEY,
+    version       INTEGER NOT NULL,
+    origin        TEXT NOT NULL,
+    turn_id       TEXT NOT NULL,
+    created_at    TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS action_ledger (

@@ -633,3 +633,126 @@ fn inference_usage_reads_the_ledger() {
     );
     shutdown.store(true, Ordering::SeqCst);
 }
+
+/// An old client still holding a revised approval's id: the id keeps
+/// naming that one version. Deciding it is a conflict that names the
+/// current version, never a decision on the version the user has not seen.
+#[test]
+fn an_old_approval_id_never_decides_a_newer_version() {
+    use hatch_policy::{ActionClass, ApprovalQueue, NewApproval, Revised, RevisionRequest};
+    let env = env();
+    let (addr, shutdown) = start(&env, Some("tok-123".into()), 20);
+    let auth = authed("tok-123");
+    let auth: Vec<(&str, &str)> = auth.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let now = hatch_core::time::now();
+    let q = ApprovalQueue::new(&env.ctx.app.db);
+    let proposal = |content: &str| NewApproval {
+        turn_id: "turn-1".into(),
+        idempotency_key: format!("api-revised-{content}"),
+        kind: "write_file".into(),
+        class: ActionClass::WriteFile,
+        title: "write note.txt".into(),
+        preview: format!("write {content}"),
+        payload: serde_json::json!({
+            "root": env._dir.path(),
+            "path": "note.txt",
+            "content": content,
+            "base_hash": null,
+        }),
+        reasons: vec!["test".into()],
+        origin: "chat:s1".into(),
+        ttl: chrono::Duration::hours(24),
+    };
+    let old = q.submit(&proposal("one"), &now).unwrap().id().to_string();
+    let revised = q
+        .revise(
+            &RevisionRequest {
+                approval_id: old.clone(),
+                expected_version: 1,
+                request_id: "r1".into(),
+                origin: "chat:s1".into(),
+                turn_id: "turn-1".into(),
+                action_key: "api-revised-two".into(),
+                proposal: proposal("two"),
+            },
+            &now,
+            &|_, _| true,
+        )
+        .unwrap();
+    let Revised::Created { id: new, .. } = revised else {
+        panic!("{revised:?}");
+    };
+    let get = |id: &str| -> serde_json::Value {
+        let (status, _, body) = raw(addr, "GET", &format!("/v1/approvals/{id}"), &auth, "");
+        assert_eq!(status, 200, "{body}");
+        serde_json::from_str(&body).unwrap()
+    };
+    for verb in ["approve", "deny"] {
+        let (status, _, body) = raw(addr, "POST", &format!("/v1/approvals/{old}/{verb}"), &auth, "{}");
+        assert_eq!(status, 409, "{verb}: {body}");
+        assert!(body.contains(&new), "{verb} names the current version: {body}");
+        assert_eq!(get(&new)["status"], "pending", "{verb}");
+    }
+    assert!(!env._dir.path().join("note.txt").exists());
+
+    // The old id still shows what it was, and where the operation went.
+    let v = get(&old);
+    assert_eq!(v["id"], old.as_str());
+    assert_eq!(v["payload"]["content"], "one");
+    assert_eq!(v["version"], 1);
+    assert_eq!(v["latest_id"], new.as_str());
+    assert_eq!(v["versions"][1]["changes"][0]["path"], "/content");
+    // Only the current version waits.
+    let (_, _, body) = raw(addr, "GET", "/v1/approvals", &auth, "");
+    let list: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let ids: Vec<_> = list["approvals"].as_array().unwrap().iter().map(|a| a["id"].clone()).collect();
+    assert_eq!(ids, vec![serde_json::Value::from(new.as_str())]);
+
+    // Withdrawn by its proposer: closed for everyone, and not a rejection.
+    q.cancel_proposal(&new, 2, "chat:s1", "turn-2", &now).unwrap();
+    for verb in ["approve", "deny"] {
+        let (status, _, body) = raw(addr, "POST", &format!("/v1/approvals/{new}/{verb}"), &auth, "{}");
+        assert_eq!(status, 409, "{verb}: {body}");
+    }
+    let v = get(&new);
+    assert_eq!(v["status"], "invalidated");
+    assert_eq!(v["outcome"], "not_run");
+    assert_eq!(v["cancelled"]["turn_id"], "turn-2");
+    assert!(!env._dir.path().join("note.txt").exists());
+    shutdown.store(true, Ordering::SeqCst);
+}
+
+/// Shown by id, an approval past its deadline is expired, as the list
+/// would say, even when nothing has swept the queue yet.
+#[test]
+fn an_approval_past_its_deadline_is_shown_expired_before_any_sweep() {
+    use hatch_policy::{ActionClass, ApprovalQueue, ApprovalStatus, NewApproval};
+    let env = env();
+    let (addr, shutdown) = start(&env, Some("tok-123".into()), 20);
+    let auth = authed("tok-123");
+    let auth: Vec<(&str, &str)> = auth.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let q = ApprovalQueue::new(&env.ctx.app.db);
+    let submitted = hatch_core::time::now() - chrono::Duration::hours(2);
+    let proposal = NewApproval {
+        turn_id: "turn-1".into(),
+        idempotency_key: "api-overdue".into(),
+        kind: "write_file".into(),
+        class: ActionClass::WriteFile,
+        title: "write note.txt".into(),
+        preview: "write one".into(),
+        payload: serde_json::json!({"root": env._dir.path(), "path": "note.txt", "content": "one"}),
+        reasons: vec!["test".into()],
+        origin: "chat:s1".into(),
+        ttl: chrono::Duration::hours(1),
+    };
+    let id = q.submit(&proposal, &submitted).unwrap().id().to_string();
+    let (status, _, body) = raw(addr, "GET", &format!("/v1/approvals/{id}"), &auth, "");
+    assert_eq!(status, 200, "{body}");
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["status"], "expired", "{body}");
+    assert_eq!(v["outcome"], "not_run", "{body}");
+    assert_eq!(v["versions"][0]["status"], "expired");
+    assert_eq!(v["versions"][0]["outcome"], "not_run");
+    assert_eq!(q.get(&id).unwrap().status, ApprovalStatus::Pending, "looking records nothing");
+    shutdown.store(true, Ordering::SeqCst);
+}
