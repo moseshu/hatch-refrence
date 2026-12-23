@@ -603,12 +603,17 @@ fn events_that_share_a_time_or_a_title_are_told_apart_by_reference_only() {
     assert_eq!((google, pending(&h).len()), (2, 3));
 }
 
-/// The old heuristic is the baseline to compare against, not a second
-/// opinion: with the protocol on it replaces nothing.
+/// A second proposal never implicitly revises the first, including when
+/// proposal control is absent from the environment.
 #[test]
-fn the_title_and_time_heuristic_has_no_say_while_the_protocol_is_on() {
-    for (on, kept) in [(true, 2), (false, 1)] {
-        let _g = protocol(on);
+fn matching_titles_and_times_do_not_merge_calendars() {
+    for setting in [None, Some("off"), Some("1")] {
+        let _g = protocol(false);
+        match setting {
+            Some(value) => std::env::set_var(PROPOSAL_CONTROL_ENV, value),
+            None => std::env::remove_var(PROPOSAL_CONTROL_ENV),
+        }
+        assert_eq!(hatch_tools::control::proposal_control_enabled(), setting == Some("1"));
         let (h, _) = harness();
         let s = session(&h);
         let event = |id: &'static str, calendar: &'static str| {
@@ -620,10 +625,14 @@ fn the_title_and_time_heuristic_has_no_say_while_the_protocol_is_on() {
             &h,
             &s,
             vec![event("a", "local"), event("b", "google")],
-            AgentConfig { event_revision: true, ..quiet() },
+            quiet(),
         );
-        assert_eq!(pending(&h).len(), kept, "protocol={on}: {}", result(&h, &s, "b"));
-        assert_eq!(r.approvals.len(), kept, "protocol={on}: {:?}", r.approvals);
+        let local = first_id(&result(&h, &s, "a"));
+        let google = first_id(&result(&h, &s, "b"));
+        assert_ne!(local, google);
+        assert_eq!(status(&h, &local), ApprovalStatus::Pending);
+        assert_eq!(status(&h, &google), ApprovalStatus::Pending);
+        assert_eq!(r.approvals, vec![local, google], "protocol={setting:?}");
     }
 }
 
@@ -772,4 +781,41 @@ fn a_repeated_revision_does_not_report_a_version_decided_since() {
             assert!(checked, "{case}: the self-check lost the decided version");
         }
     }
+}
+
+#[test]
+fn revising_an_event_leaves_other_times_and_other_actions_pending() {
+    let _g = protocol(true);
+    let (h, _) = harness();
+    let s = session(&h);
+    let event = |start: &str| json!({"title": "评审", "start": start});
+    let r = turn(
+        &h,
+        &s,
+        vec![
+            step(move |_| call("first", "propose_event", event("2027-01-05 09:00"))),
+            step(move |_| call("later", "propose_event", event("2027-01-12 09:00"))),
+            step(|_| {
+                call(
+                    "mail",
+                    "propose_email",
+                    json!({"to": ["sam@corp.example"], "subject": "评审", "body": "评审时间待定。"}),
+                )
+            }),
+            step(move |seen| {
+                let args = revise_args(&first_id(&seen[0]), 1, "propose_event", event("2027-01-05 10:00"));
+                call("change", PROPOSAL_TOOL, args)
+            }),
+        ],
+        quiet(),
+    );
+    let first = first_id(&result(&h, &s, "first"));
+    let new = ApprovalQueue::new(&h.db).successor_of(&first).unwrap().unwrap();
+    assert_eq!(status(&h, &first), ApprovalStatus::Invalidated);
+    let later = first_id(&result(&h, &s, "later"));
+    let mail = first_id(&result(&h, &s, "mail"));
+    for id in [&later, &mail, &new] {
+        assert_eq!(status(&h, id), ApprovalStatus::Pending);
+    }
+    assert_eq!(r.approvals, vec![later, mail, new]);
 }

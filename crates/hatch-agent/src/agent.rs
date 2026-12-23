@@ -1768,7 +1768,7 @@ impl<'a> Agent<'a> {
                 // Structured facts of what ran, for calls that went
                 // through dispatch (directly or bridged).
                 let mut facts: Option<DispatchFacts> = None;
-                let (mut content, trust, approvals, image): (
+                let (content, trust, approvals, image): (
                     String,
                     Trust,
                     Vec<String>,
@@ -1888,26 +1888,6 @@ impl<'a> Agent<'a> {
                     report.approvals.retain(|id| {
                         !matches!(queue.closed_by_proposer(id, now), Ok(Some(_)))
                     });
-                }
-                // A revised proposal for an event this turn already
-                // proposed replaces it instead of queueing a duplicate. A
-                // guess from titles and times: with the control protocol
-                // on, only a proposal the model names is replaced.
-                if self.config.event_revision
-                    && !hatch_tools::control::proposal_control_enabled()
-                    && !approvals.is_empty()
-                {
-                    if let Some(done) = crate::event_revision::supersede(
-                        self.db,
-                        &turn_id,
-                        &report.approvals,
-                        &approvals,
-                        now,
-                    ) {
-                        report.approvals.retain(|id| !done.replaced.contains(id));
-                        content.push('\n');
-                        content.push_str(&done.note);
-                    }
                 }
                 hatch_core::audit::observe("tool.result", &content);
                 // One structured execution state for intent settling,

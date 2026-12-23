@@ -126,13 +126,6 @@ pub struct AgentConfig {
     /// every entry point until T10b replaces it with generic time
     /// constraints the tools declare.
     pub date_check: bool,
-    /// Let a revised event proposal replace this turn's earlier one (see
-    /// [`crate::event_revision`]). Infers "the same meeting" from titles,
-    /// times and attendees, so it stays off. Explicit references through
-    /// `hatch_tools::control` replace it: while that protocol is on, this
-    /// has no effect. Kept as the baseline to compare against, and removed
-    /// once the protocol has passed paired runs with real models.
-    pub event_revision: bool,
     /// The user's own request, when the turn input wraps it in runtime
     /// context (a scheduled task's trigger-time line). Checks of the
     /// model's actions against what the user said (`date_check`) read
@@ -207,7 +200,6 @@ impl Default for AgentConfig {
             intent_gate: hatch_tools::IntentGateMode::Off,
             recall: RecallMode::Auto,
             date_check: false,
-            event_revision: false,
             request_text: None,
         }
     }
