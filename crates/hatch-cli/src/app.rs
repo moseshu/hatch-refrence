@@ -955,18 +955,19 @@ impl App {
     /// instead of the configured one. M2: an approval bound to a
     /// Gmail task is executed with a `GmailSender`, so the invite is
     /// really sent — the default sender is the fixture outbox, which
-    /// would silently swallow it into a file.
+    /// would silently swallow it into a file. The sender comes with the
+    /// account its mail is from, which need not be the configured user's.
     pub fn executors_with_sender(
         &self,
         force_outbox: bool,
-        sender: Option<Arc<dyn MailSender>>,
+        sender: Option<(Arc<dyn MailSender>, String)>,
     ) -> Result<ExecutorRegistry> {
-        let sender = match sender {
+        let (sender, from) = match sender {
             Some(s) => s,
-            None => self.sender(force_outbox)?,
+            None => (self.sender(force_outbox)?, self.user_email()),
         };
         let mut reg = ExecutorRegistry::new()
-            .with(Arc::new(SendEmailExecutor::new(sender, &self.user_email())))
+            .with(Arc::new(SendEmailExecutor::new(sender, &from)))
             .with(Arc::new(CreateEventExecutor))
             .with(Arc::new(CreateGoogleEventExecutor::new(Arc::new(
                 GoogleCalendar::new(hatch_connectors::gws_cli::cli_path()),

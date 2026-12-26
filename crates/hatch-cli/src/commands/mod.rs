@@ -86,6 +86,40 @@ mod task_delegation_merge_drill;
 #[cfg(test)]
 #[path = "../../tests/unit/commands/task_desensitize_drill.rs"]
 mod task_desensitize_drill;
+pub mod task_driver;
+pub(crate) mod task_instruction;
+#[cfg(test)]
+#[path = "../../tests/unit/commands/task_instruction_tests.rs"]
+mod task_instruction_tests;
+pub(crate) mod task_gaps;
+#[cfg(test)]
+#[path = "../../tests/unit/commands/task_gaps_tests.rs"]
+mod task_gaps_tests;
+#[cfg(test)]
+#[path = "../../tests/unit/commands/task_subtask_tests.rs"]
+mod task_subtask_tests;
+pub mod task_heartbeat;
+pub mod task_run_failure;
+pub mod task_source;
+pub mod task_identity;
+#[cfg(test)]
+#[path = "../../tests/unit/commands/task_identity_tests.rs"]
+mod task_identity_tests;
+#[cfg(test)]
+#[path = "../../tests/unit/commands/task_recovery_tests.rs"]
+mod task_recovery_tests;
+#[cfg(test)]
+#[path = "../../tests/unit/commands/task_driver_tests.rs"]
+mod task_driver_tests;
+#[cfg(test)]
+#[path = "../../tests/unit/commands/task_turn_approval_tests.rs"]
+mod task_turn_approval_tests;
+#[cfg(test)]
+#[path = "../../tests/unit/commands/task_budget_tests.rs"]
+mod task_budget_tests;
+#[cfg(test)]
+#[path = "../../tests/unit/commands/task_submission_tests.rs"]
+mod task_submission_tests;
 pub mod task_edit;
 pub mod task_gather;
 pub mod task_gmail;
@@ -132,6 +166,9 @@ mod p1_plan_drill;
 #[cfg(test)]
 #[path = "../../tests/unit/commands/task_command_edit_tests.rs"]
 mod task_command_edit_tests;
+#[cfg(test)]
+#[path = "../../tests/unit/commands/react_script.rs"]
+mod react_script;
 #[cfg(test)]
 #[path = "../../tests/unit/commands/p1_react_drill.rs"]
 mod p1_react_drill;

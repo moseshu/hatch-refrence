@@ -834,7 +834,11 @@ impl<'a> Agent<'a> {
         }
         // Callers with their own continuation reserve retain control of it.
         // A one-call router can still serve an ordinary single response.
+        // A run capped by its task's budget spends every call on the work:
+        // it goes on where it stopped once the user raises the budget, so
+        // a progress report in place of its last step would only cost one.
         let wrapup_reserve = self.config.depth == 0
+            && !self.router.capped()
             && self.config.reserved_model_calls == 0
             && self.router.call_limit().is_none_or(|limit| limit > 1)
             && (self.router.call_limit().is_some() || self.router.remaining_output_tokens().is_some());

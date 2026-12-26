@@ -179,16 +179,20 @@ pub(crate) fn run_plan_task(
             max_command_timeout_secs: 60,
         },
     );
-    let executors = ExecutorRegistry::new()
+    let mut executors = ExecutorRegistry::new()
         .with(Arc::new(WriteFileExecutor))
         .with(Arc::new(CreateEventExecutor))
-        .with(Arc::new(CreateGoogleEventExecutor::new(Arc::new(
-            GoogleCalendar::new(hatch_connectors::gws_cli::cli_path()),
-        ))))
         .with(Arc::new(SendEmailExecutor::new(
             sender,
             &world.persona.email,
         )));
+    // A fixture world (it has a directory) never reaches a real
+    // calendar; its mail already goes to the local outbox.
+    if world.dir.as_os_str().is_empty() {
+        executors = executors.with(Arc::new(CreateGoogleEventExecutor::new(Arc::new(
+            GoogleCalendar::new(hatch_connectors::gws_cli::cli_path()),
+        ))));
+    }
     let gate = Gatekeeper::new(PolicyConfig::default());
     // L3 semantic grader (Observe): the isolated grader over the
     // shared evidence bundle, only when a real router is present

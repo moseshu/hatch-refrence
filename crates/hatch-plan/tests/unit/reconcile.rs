@@ -59,6 +59,15 @@ fn status(db: &Db, step: &str) -> Option<ClaimStatus> {
         .map(|c| c.status)
 }
 
+/// An action still shown as running is first marked as interrupted.
+#[test]
+fn a_running_action_names_the_answer_it_takes() {
+    let db = db();
+    take(&db, "s1", "exec_a");
+    let open = unsettled(&db).unwrap();
+    assert_eq!(open[0].answer, Some("--interrupted applied|not-applied"));
+}
+
 /// A plan run carried a step out directly and its effect is unknown: it
 /// keeps no intent record, yet it is listed and reconciled by its
 /// execution id like any other action.
@@ -76,6 +85,7 @@ fn a_step_a_plan_run_left_unknown_is_reconciled_by_its_execution() {
         (open[0].subject.as_str(), open[0].owner.as_str()),
         ("exec_a", "plan:p1")
     );
+    assert_eq!(open[0].answer, Some("applied|not-applied"));
     let done = reconcile(&db, "exec_a", None, false, "checked", &now()).unwrap();
     assert_eq!(done, ("exec_a".to_string(), Reconciled::Settled));
     assert_eq!(status(&db, "s1"), None, "the step may be carried out again");

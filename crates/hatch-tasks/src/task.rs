@@ -55,6 +55,13 @@ pub enum BlockedKind {
     /// more branches and cannot advance until they report. A child
     /// completion unblocks it; reconcile never moves it.
     Children,
+    /// Waits on a usable model (T02): the task must run on the real
+    /// model and none is configured. Continues once one is.
+    Model,
+    /// Waits on the user to confirm how to run it (T02): stored before
+    /// the execution driver was recorded, and guessing could turn an
+    /// offline task into a real one.
+    Confirm,
 }
 
 impl BlockedKind {
@@ -67,6 +74,8 @@ impl BlockedKind {
             BlockedKind::Verification => "verification",
             BlockedKind::Paused => "paused",
             BlockedKind::Children => "children",
+            BlockedKind::Model => "model",
+            BlockedKind::Confirm => "confirm",
         }
     }
 
@@ -78,6 +87,8 @@ impl BlockedKind {
             "verification" => BlockedKind::Verification,
             "paused" => BlockedKind::Paused,
             "children" => BlockedKind::Children,
+            "model" => BlockedKind::Model,
+            "confirm" => BlockedKind::Confirm,
             _ => BlockedKind::None,
         }
     }
@@ -150,7 +161,9 @@ impl TaskStatus {
     /// * waiting → running (retry, bumps `retries`), waiting → failed,
     ///   waiting → cancelled, waiting → blocked (user pause);
     /// * blocked → running (the thing it waited on arrived), blocked →
-    ///   failed, blocked → cancelled.
+    ///   queued (the user resumed it, or a child reported or was replaced:
+    ///   it goes on without counting a retry), blocked → failed, blocked →
+    ///   cancelled.
     pub fn can_transition_to(from: TaskStatus, to: TaskStatus) -> bool {
         matches!(
             (from, to),
@@ -168,6 +181,7 @@ impl TaskStatus {
                 | (TaskStatus::Waiting, TaskStatus::Cancelled)
                 | (TaskStatus::Waiting, TaskStatus::Blocked)
                 | (TaskStatus::Blocked, TaskStatus::Running)
+                | (TaskStatus::Blocked, TaskStatus::Queued)
                 | (TaskStatus::Blocked, TaskStatus::Failed)
                 | (TaskStatus::Blocked, TaskStatus::Cancelled)
         )
@@ -241,6 +255,11 @@ pub struct Task {
     /// sender.
     #[serde(default)]
     pub source: String,
+    /// What the task last ran as, `<connector>:<subject>`, in the
+    /// connector's own terms. '' = not run yet, run through the server's
+    /// own executors, or not recorded.
+    #[serde(default)]
+    pub run_identity: String,
 }
 
 fn default_plan_version() -> u64 {

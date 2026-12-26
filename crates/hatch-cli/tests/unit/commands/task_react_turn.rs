@@ -1,4 +1,5 @@
 use super::*;
+use crate::commands::react_script::{first_url, unwrap_fence};
 
 #[test]
 fn first_url_finds_the_page_in_the_goal() {

@@ -48,6 +48,7 @@ fn opts(task_id: Option<String>, now: Timestamp) -> WorkerOpts {
         now_override: Some(now),
         kill: KillPoint::None,
         router: None,
+        router_error: None,
         app: None,
         max_model_calls: None,
     }
@@ -61,6 +62,7 @@ fn invite_opts(task_id: Option<String>, now: Timestamp) -> WorkerOpts {
         now_override: Some(now),
         kill: KillPoint::None,
         router: None,
+        router_error: None,
         app: None,
         max_model_calls: None,
     }

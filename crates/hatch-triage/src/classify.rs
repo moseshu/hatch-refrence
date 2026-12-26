@@ -114,7 +114,7 @@ pub fn classify(
                 None => TriageResult::unclassified(&m.id, "模型未返回 JSON", &model),
             }
         }
-        Err(e) if e.is_budget() => return Err(e),
+        Err(e) if e.is_budget() || e.is_cancelled() => return Err(e),
         Err(e) => TriageResult::unclassified(&m.id, &e.message, "none"),
     };
     adjust(&mut r, m, person, mapper);

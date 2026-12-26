@@ -47,6 +47,7 @@ fn opts(task_id: Option<String>, now: Timestamp) -> WorkerOpts {
         now_override: Some(now),
         kill: KillPoint::None,
         router: None,
+        router_error: None,
         app: None,
         max_model_calls: None,
     }
@@ -86,6 +87,7 @@ fn run_invite_with_calendar(
         create_event: true,
         calendar: "local".into(),
         source: "fixture",
+        gmail: None,
     };
     run_worker_core(
         db,

@@ -85,9 +85,50 @@ pub struct StepEdit {
     pub expected: Option<String>,
 }
 
+/// Give the task's own step its place at `idx`. A delegation may have added
+/// a row (`delegate.child`) under the same step id. The task does that step
+/// itself, once, so the row becomes its own: what was already done on it
+/// stays (an earlier version ran the step on that very row). A delegated
+/// step of another name that holds the place moves behind the `count` steps
+/// of the task.
+fn take_place(
+    c: &hatch_store::Connection,
+    task_id: &str,
+    idx: i64,
+    own: &StepSpec,
+    args: &str,
+    count: i64,
+    ts: &str,
+) -> Result<()> {
+    let shared = own.tool != "delegate.child";
+    if shared {
+        // One row for the step: the task's own if there is one, else the
+        // one it was run on.
+        c.execute(
+            "DELETE FROM task_steps WHERE task_id = ?1 AND step_id = ?2 AND tool = 'delegate.child' AND idx <> (SELECT idx FROM task_steps WHERE task_id = ?1 AND step_id = ?2 ORDER BY tool = 'delegate.child', attempts DESC, idx LIMIT 1)",
+            params![task_id, own.step_id],
+        )
+        .db()?;
+    }
+    c.execute(
+        "UPDATE task_steps SET idx = (SELECT MAX(idx) FROM task_steps WHERE task_id = ?1) + ?4 WHERE task_id = ?1 AND idx = ?2 AND step_id <> ?3 AND tool = 'delegate.child'",
+        params![task_id, idx, own.step_id, count],
+    )
+    .db()?;
+    if shared {
+        c.execute(
+            "UPDATE task_steps SET idx = ?2, title = ?4, tool = ?5, arguments = ?6, expected = ?7, updated_at = ?8 WHERE task_id = ?1 AND step_id = ?3 AND tool = 'delegate.child' AND NOT EXISTS (SELECT 1 FROM task_steps o WHERE o.task_id = ?1 AND o.idx = ?2 AND o.step_id <> ?3)",
+            params![task_id, idx, own.step_id, own.title, own.tool, args, own.expected, ts],
+        )
+        .db()?;
+    }
+    Ok(())
+}
+
 impl<'a> UnitStore<'a> {
     /// Insert the plan's steps if they are not there yet (idempotent on
-    /// `(task_id, idx)`), and return the stored steps in order.
+    /// `(task_id, idx)`), and return the stored steps in order. Steps the
+    /// user delegated before the task first ran give way to them.
     pub fn ensure_steps(
         &self,
         task_id: &str,
@@ -100,6 +141,7 @@ impl<'a> UnitStore<'a> {
             Self::guard(c, task_id, lease, &ts)?;
             for (idx, s) in steps.iter().enumerate() {
                 let args = serde_json::to_string(&s.arguments).unwrap_or_else(|_| "{}".into());
+                take_place(c, task_id, idx as i64, s, &args, steps.len() as i64, &ts)?;
                 c.execute(
                     "INSERT OR IGNORE INTO task_steps(task_id, idx, step_id, title, tool, arguments, expected, status, attempts, input_refs, approval_id, receipt_id, output, created_at, updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,'pending',0,'[]','','','',?8,?8)",
                     params![task_id, idx as i64, s.step_id, s.title, s.tool, args, s.expected, ts],

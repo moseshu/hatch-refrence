@@ -5,7 +5,9 @@
 //! past the 400-line rule; the two modules are one crate, so the
 //! `impl RunParams` block here is the same type.
 
-use super::task_run_params::RunParams;
+use super::task_run_params::{
+    default_gmail_max, default_gmail_query, default_timezone, RunParams,
+};
 use crate::commands::task_gmail::{GmailInviteArgs, GmailRun};
 use hatch_core::{Error, Result};
 use serde::{Deserialize, Serialize};
@@ -51,10 +53,38 @@ fn default_calendar() -> String {
 }
 
 impl RunParams {
+    /// Take over the account and scope of a Gmail run of this task: the
+    /// reverse of [`RunParams::to_gmail_run`]. The title belongs to the
+    /// task, not to the run. A prompt given for the run instructs only
+    /// the mail brief (for other kinds the stored prompt is the goal),
+    /// and it and invite arguments are replaced only by new ones.
+    pub(crate) fn follow_gmail_run(&mut self, run: &GmailRun) {
+        self.gmail_user = Some(run.user_email.clone());
+        self.gmail_name = Some(run.user_name.clone());
+        self.timezone = run.timezone.clone();
+        self.gmail_query = run.query.clone();
+        self.gmail_max = run.max;
+        if self.kind == "meeting-brief" && run.prompt.is_some() {
+            self.prompt = run.prompt.clone();
+        }
+        if let Some(i) = &run.invite {
+            self.invite = Some(InviteParams {
+                event_title: i.event_title.clone(),
+                event_start: i.event_start.clone(),
+                location: i.location.clone(),
+                attendee_name: i.attendee_name.clone(),
+                attendee_email: i.attendee_email.clone(),
+                topics: i.topics.clone(),
+                create_event: i.create_event,
+                calendar: i.calendar.clone(),
+            });
+        }
+    }
+
     /// Build the Gmail run these parameters describe (gmail source).
-    /// Defaults mirror `gmail_run_from_flags`: the title and prompt
-    /// were already defaulted at creation, so this only fills the
-    /// invite arguments through.
+    /// Defaults mirror `gmail_run_from_flags`: the title was
+    /// already defaulted at creation, so this only fills the invite
+    /// arguments through.
     pub fn to_gmail_run(&self) -> Result<GmailRun> {
         let user_email = self
             .gmail_user
@@ -85,12 +115,58 @@ impl RunParams {
             query: self.gmail_query.clone(),
             max: self.gmail_max,
             title: self.title.clone(),
-            prompt: self
-                .prompt
-                .clone()
-                .unwrap_or_else(|| "把最近邮件里的决定整理成简报，每条注明来源邮件".to_string()),
+            prompt: self.prompt.clone(),
             invite,
         })
+    }
+}
+
+/// The `task run` flags that say what a Gmail run reads, as given.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct GmailFlags {
+    pub user: Option<String>,
+    pub name: Option<String>,
+    pub timezone: Option<String>,
+    pub query: Option<String>,
+    pub max: Option<u64>,
+    pub prompt: Option<String>,
+}
+
+/// [`GmailFlags`] with every omission settled.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct GmailScope {
+    pub user: Option<String>,
+    pub name: Option<String>,
+    pub timezone: String,
+    pub query: String,
+    pub max: u64,
+    pub prompt: Option<String>,
+}
+
+impl GmailFlags {
+    /// A flag that was not given keeps what the resumed task recorded
+    /// for Gmail, and only then takes the default. The recorded name
+    /// belongs to the recorded account.
+    pub(crate) fn or_recorded(self, stored: Option<&RunParams>) -> GmailScope {
+        let old = stored.filter(|p| p.source == "gmail");
+        let same_user = old.filter(|p| self.user.is_none() || self.user == p.gmail_user);
+        GmailScope {
+            name: self.name.or_else(|| same_user.and_then(|p| p.gmail_name.clone())),
+            user: self.user.or_else(|| old.and_then(|p| p.gmail_user.clone())),
+            timezone: self
+                .timezone
+                .or_else(|| old.map(|p| p.timezone.clone()))
+                .unwrap_or_else(default_timezone),
+            query: self
+                .query
+                .or_else(|| old.map(|p| p.gmail_query.clone()))
+                .unwrap_or_else(default_gmail_query),
+            max: self
+                .max
+                .or_else(|| old.map(|p| p.gmail_max))
+                .unwrap_or_else(default_gmail_max),
+            prompt: self.prompt.or_else(|| old.and_then(|p| p.prompt.clone())),
+        }
     }
 }
 

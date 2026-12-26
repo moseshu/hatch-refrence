@@ -179,6 +179,84 @@ fn unit_resume_skips_completed_calls() {
     let pos = units.resume_position(&task_id).unwrap().unwrap();
     assert_eq!(pos.step_id, "brief");
     assert_eq!(pos.unit_seq, None);
+    // Calls charged outside a unit count, and no step resumes from them.
+    for _ in 0..4 {
+        assert!(units.reserve_model_call(&task_id, &lease, &t).unwrap());
+    }
+    assert_eq!(units.total_model_calls(&task_id).unwrap(), 6);
+    assert_eq!(units.resume_position(&task_id).unwrap().unwrap(), pos);
+}
+
+#[test]
+fn a_reserved_model_call_is_counted_once_and_never_given_back() {
+    let (db, task_id, lease) = setup();
+    let units = UnitStore::new(&db);
+    let t = now();
+    TaskStore::new(&db).set_budget_leased(&task_id, &lease, 4, &t).unwrap();
+    units.ensure_steps(&task_id, &lease, &specs(), &t).unwrap();
+    let total = || units.total_model_calls(&task_id).unwrap();
+    let reserve = |lease| units.reserve_model_call(&task_id, lease, &t).unwrap();
+    let begin = |lease| {
+        units
+            .begin_unit(&task_id, lease, "triage", &calls(), &UnitContext::default(), &t)
+            .unwrap()
+            .unit_seq
+    };
+    let finish = |lease, unit, made| {
+        units
+            .finish_unit(&task_id, lease, unit, ExecStatus::Done, made, 3, &t)
+            .unwrap()
+    };
+
+    // This run made two calls and died before its unit was finished.
+    assert!(reserve(&lease) && reserve(&lease));
+    let unit = begin(&lease);
+    assert_eq!(total(), 2);
+
+    // The next run's unit takes over its own calls, not the dead run's.
+    let next = hatch_tasks::Lease { generation: lease.generation + 1, ..lease.clone() };
+    db.conn()
+        .execute("UPDATE tasks SET lease_generation = lease_generation + 1", [])
+        .unwrap();
+    assert!(reserve(&next));
+    finish(&next, unit, 1);
+    assert_eq!(total(), 3);
+    // Recording the same count again changes nothing.
+    finish(&next, unit, 1);
+    assert_eq!(total(), 3);
+
+    // The budget covers all runs, and a refused call leaves no trace.
+    assert!(reserve(&next));
+    assert!(!reserve(&next));
+    assert_eq!(total(), 4);
+
+    // Calls nobody reserved (an offline script's) are still added.
+    let other = begin(&next);
+    finish(&next, other, 3);
+    assert_eq!(total(), 6);
+}
+
+/// A run that no longer holds its task may not call a model for it.
+#[test]
+fn only_the_run_that_holds_the_task_reserves_model_calls() {
+    let (db, task_id, lease) = setup();
+    let store = TaskStore::new(&db);
+    let units = UnitStore::new(&db);
+    let t = now();
+    let refused = |lease: &hatch_tasks::Lease| {
+        let result = units.reserve_model_call(&task_id, lease, &t);
+        assert!(matches!(result, Err(hatch_core::Error::Cancelled(_))), "{result:?}");
+    };
+    let other = hatch_tasks::Lease { owner: "other".into(), ..lease.clone() };
+    let older = hatch_tasks::Lease { generation: lease.generation - 1, ..lease.clone() };
+    refused(&other);
+    refused(&older);
+    assert!(units.reserve_model_call(&task_id, &lease, &t).unwrap());
+    store.pause(&task_id, "", &t).unwrap();
+    refused(&lease);
+    store.cancel(&task_id, "", &t).unwrap();
+    refused(&lease);
+    assert_eq!(units.total_model_calls(&task_id).unwrap(), 1);
 }
 
 #[test]
@@ -218,4 +296,44 @@ fn resume_position_is_none_when_all_steps_done() {
             .unwrap();
     }
     assert_eq!(units.resume_position(&task_id).unwrap(), None);
+}
+
+/// Rows an earlier version left: a delegation took the name of one of the
+/// task's own steps, and the task ran that step on it. What was done stays
+/// done, wherever the row is and however many of them there are.
+#[test]
+fn a_step_already_done_on_a_delegated_row_is_kept() {
+    // (place, step, attempts, status) of the delegated rows.
+    let left: [&[(i64, &str, i64, &str)]; 3] = [
+        &[(0, "triage", 1, "done")],
+        &[(0, "other", 0, "pending"), (1, "triage", 1, "done")],
+        &[(0, "triage", 0, "pending"), (3, "triage", 1, "done"), (4, "brief", 0, "pending")],
+    ];
+    for rows in left {
+        let (db, task_id, lease) = setup();
+        for (idx, step, attempts, status) in rows {
+            db.conn()
+                .execute(
+                    "INSERT INTO task_steps(task_id, idx, step_id, title, tool, attempts, status, output, receipt_id, created_at, updated_at) VALUES(?1,?2,?3,'子任务','delegate.child',?4,?5,'结论','r1','t','t')",
+                    hatch_store::params![task_id, idx, step, attempts, status],
+                )
+                .unwrap();
+        }
+        let units = UnitStore::new(&db);
+        let steps = units.ensure_steps(&task_id, &lease, &specs(), &now()).unwrap();
+        let own: Vec<_> = steps.iter().filter(|s| s.tool != "delegate.child").collect();
+        let ids: Vec<&str> = own.iter().map(|s| s.step_id.as_str()).collect();
+        assert_eq!(ids, ["triage", "brief"], "{rows:?}");
+        let done = own[0];
+        assert_eq!((done.idx, done.title.as_str()), (0, "分诊收件箱"), "{rows:?}");
+        assert_eq!(done.arguments, json!({"mailbox": "fixture"}), "{rows:?}");
+        assert_eq!((done.status, done.attempts), (ExecStatus::Done, 1), "{rows:?}");
+        assert_eq!((done.output.as_str(), done.receipt_id.as_str()), ("结论", "r1"), "{rows:?}");
+        assert_eq!(own[1].status, ExecStatus::Pending, "{rows:?}");
+        // The other delegated step is still there, behind them.
+        let others = rows.iter().filter(|(_, step, ..)| *step == "other").count();
+        assert_eq!(steps.len(), 2 + others, "{rows:?}");
+        let again = units.ensure_steps(&task_id, &lease, &specs(), &now()).unwrap();
+        assert_eq!(again, steps, "{rows:?}");
+    }
 }

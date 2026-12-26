@@ -32,13 +32,18 @@
 //!   task lives in the database, and `task show` / `task events`
 //!   read its progress back.
 
-use super::task_control::{cancel_task, pause_task};
+use super::task_control::{
+    cancel_task, pause_task, resume_task_with_budget, resume_task_with_driver,
+};
+use super::task_driver::Driver;
 use super::task_delegate::{consume_task, delegate_task};
 use super::task_edit::edit_step;
 use super::task_gmail::{run_worker_gmail, GmailInviteArgs, GmailRun};
 use super::task_kinds::{is_known_kind, DEFAULT_KIND, KNOWN_KINDS};
 use super::task_replan::replan_task;
 use super::task_view::{detail, list_summaries, render_detail, render_summary_line};
+use super::task_run_params::RunParams;
+use super::task_run_params_gmail::{GmailFlags, GmailScope};
 use super::task_worker::{run_worker, WorkerOpts};
 use crate::app::App;
 use crate::config::home_dir;
@@ -133,6 +138,26 @@ pub enum TaskCmd {
         /// Task id (`tsk_…`).
         id: String,
         /// Why it was paused.
+        #[arg(long, default_value = "")]
+        note: String,
+    },
+    /// Resume a task that is paused, waits for a model, stopped for a
+    /// human who has now dealt with it, or waits for the user to
+    /// confirm how to run it (`--driver`); the resident
+    /// worker continues it from the breakpoint.
+    Resume {
+        /// Task id (`tsk_…`).
+        id: String,
+        /// Execution driver to record: `live` (the configured models)
+        /// or `scripted` (offline, fixture worlds only). Required for
+        /// a task blocked on `confirm`.
+        #[arg(long)]
+        driver: Option<String>,
+        /// A larger model-call budget in total, for a task that spent
+        /// the one it had.
+        #[arg(long, conflicts_with = "driver")]
+        max_model_calls: Option<u64>,
+        /// Why it was resumed.
         #[arg(long, default_value = "")]
         note: String,
     },
@@ -242,25 +267,30 @@ pub enum TaskCmd {
         /// real account; needs `--gmail-user`).
         #[arg(long, default_value = "fixture")]
         source: String,
-        /// Gmail search query for the sync (gmail mode only).
-        #[arg(long, default_value = "is:unread")]
-        gmail_query: String,
-        /// How many recent messages to sync (gmail mode, 1..=20).
-        #[arg(long, default_value_t = 10)]
-        gmail_max: u64,
-        /// The real account's address (gmail mode, required).
+        /// Gmail search query for the sync (gmail mode only; default
+        /// what the resumed task recorded, else `is:unread`).
+        #[arg(long)]
+        gmail_query: Option<String>,
+        /// How many recent messages to sync (gmail mode, 1..=20;
+        /// default what the resumed task recorded, else 10).
+        #[arg(long)]
+        gmail_max: Option<u64>,
+        /// The real account's address (gmail mode; required unless the
+        /// resumed task recorded one).
         #[arg(long)]
         gmail_user: Option<String>,
         /// The account owner's display name (gmail mode).
         #[arg(long)]
         gmail_name: Option<String>,
-        /// IANA timezone for dates (gmail mode).
-        #[arg(long, default_value = "Asia/Shanghai")]
-        timezone: String,
+        /// IANA timezone for dates (gmail mode; default what the
+        /// resumed task recorded, else Asia/Shanghai).
+        #[arg(long)]
+        timezone: Option<String>,
         /// Task title override (gmail mode; default derives from kind).
         #[arg(long)]
         title: Option<String>,
-        /// Gather instruction override (gmail mode).
+        /// Instruction for carrying out the task's goal (gmail mode);
+        /// it is given to the model with the goal, never instead of it.
         #[arg(long)]
         prompt: Option<String>,
         /// Invite: meeting title (gmail invite kind, required).
@@ -457,6 +487,20 @@ pub fn run(home: Option<&Path>, cmd: TaskCmd) -> Result<()> {
             println!("{msg}");
             Ok(())
         }
+        TaskCmd::Resume {
+            id,
+            driver,
+            max_model_calls,
+            note,
+        } => {
+            let driver = driver.as_deref().map(Driver::parse).transpose()?;
+            let msg = match max_model_calls {
+                Some(max) => resume_task_with_budget(&app.db, &id, &note, max, &now)?,
+                None => resume_task_with_driver(&app.db, &id, &note, driver, &now)?,
+            };
+            println!("{msg}");
+            Ok(())
+        }
         TaskCmd::EditStep {
             id,
             step,
@@ -565,6 +609,27 @@ pub fn run(home: Option<&Path>, cmd: TaskCmd) -> Result<()> {
             if !gmail && world.is_none() {
                 return Err(anyhow!("fixture 模式需要 --world <dir>"));
             }
+            // Flags left out of a rerun keep what the task recorded.
+            let stored = match (&task, gmail) {
+                (Some(id), true) => RunParams::load(&app.db, id)?,
+                _ => None,
+            };
+            let GmailScope {
+                user: gmail_user,
+                name: gmail_name,
+                timezone,
+                query: gmail_query,
+                max: gmail_max,
+                prompt,
+            } = GmailFlags {
+                user: gmail_user,
+                name: gmail_name,
+                timezone,
+                query: gmail_query,
+                max: gmail_max,
+                prompt,
+            }
+            .or_recorded(stored.as_ref());
             let gmail_run = if gmail {
                 Some(gmail_run_from_flags(
                     kind.as_deref(),
@@ -693,6 +758,7 @@ pub fn run(home: Option<&Path>, cmd: TaskCmd) -> Result<()> {
                 now_override: None,
                 kill: Default::default(),
                 router,
+                router_error: None,
                 app: Some(Arc::clone(&app)),
                 max_model_calls: if max_model_calls > 0 {
                     Some(max_model_calls)
@@ -718,7 +784,7 @@ pub fn run(home: Option<&Path>, cmd: TaskCmd) -> Result<()> {
                     report.task_id, report.steps_done, report.steps_total
                 );
                 println!("{reason}");
-                println!("批准后重新运行：{rerun_base} --task {}", report.task_id);
+                println!("处理后重新运行：{rerun_base} --task {}", report.task_id);
             } else if report.budget_stopped {
                 println!(
                     "task {} 已暂停：超出模型调用预算（已完成 {} / {} 步，已完成部分见 task show）",
@@ -750,7 +816,7 @@ pub fn run(home: Option<&Path>, cmd: TaskCmd) -> Result<()> {
 }
 
 /// Build the `GmailRun` for `--source gmail`: validate the required
-/// flags and fill the title/prompt defaults from the kind.
+/// flags and fill the title default from the kind.
 #[allow(clippy::too_many_arguments)]
 fn gmail_run_from_flags(
     kind: Option<&str>,
@@ -813,8 +879,6 @@ fn gmail_run_from_flags(
             "简报：最近邮件".to_string()
         }
     });
-    let prompt =
-        prompt.unwrap_or_else(|| "把最近邮件里的决定整理成简报，每条注明来源邮件".to_string());
     Ok(GmailRun {
         user_email,
         user_name,

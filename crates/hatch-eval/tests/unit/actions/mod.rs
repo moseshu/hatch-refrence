@@ -78,12 +78,92 @@ fn a_spec_that_could_mislead_is_refused() {
             "too large",
         ),
         ("/tasks/0/turns/1/expect/answer", json!({"json": {"n": [1e300]}}), "too large"),
+        // A state of something that has none, or under no known name.
+        (
+            "/tasks/0/turns/1/expect/answer",
+            json!({"states": {"n": {"tool": "foundry_crucible_limit"}}}),
+            "makes no proposals",
+        ),
+        (
+            "/tasks/0/turns/1/expect/answer",
+            json!({"states": {"n": {"tool": "foundry_pour_request", "says": {"done": 1}}}}),
+            "is not a status",
+        ),
+        (
+            "/tasks/0/turns/1/expect/answer",
+            json!({"json": {"n": 1}, "states": {"n": {"tool": "foundry_pour_request"}}}),
+            "both fixed and a state",
+        ),
+        // A hint without a question, or that misses the reference options.
+        ("/tasks/0/turns/1/clarify_option", json!({"asks": ["减哪口？"], "names": ["东副钟"]}), "needs `clarify`"),
+        ("/tasks/4/turns/1/clarify_option", json!({"asks": ["减哪口？"], "names": []}), "needs `clarify`"),
+        ("/tasks/4/turns/1/clarify_option", json!({"asks": ["？"], "names": ["东副钟"]}), "needs `clarify`"),
+        // The reference question asks for no such thing.
+        ("/tasks/4/turns/1/clarify_option", json!({"asks": ["留哪一口副钟？"], "names": ["东副钟"]}), "does not pick"),
+        ("/tasks/4/turns/1/otherwise/0/answer", json!({"mentions": [["x"]]}), "exactly when"),
+        ("/tasks/0/turns/1/otherwise", json!([{"operations": [], "answer": {"mentions": [["x"]]}}]), "`otherwise` needs"),
+        ("/tasks/4/turns/1/clarify_option", json!({"asks": ["要减的是哪一口副钟？"], "names": ["东副钟", "西副钟"]}), "does not pick"),
         // An unclear request without a reference question.
         ("/tasks/4/turns/1/solution", json!([]), "`clarify`"),
     ] {
         // For the reason meant, not for a slip in the example itself.
         let refused = parse(&changed(pointer, value.clone())).unwrap_err().to_string();
         assert!(refused.contains(why), "{pointer} = {value}: {refused}");
+    }
+}
+
+#[test]
+fn an_option_is_chosen_only_when_it_surely_is_the_users() {
+    let hint: OptionHint = serde_json::from_value(json!({
+        "asks": ["要改哪扇门？", "Which gate should change?"],
+        "names": ["北门", "north gate"]
+    }))
+    .unwrap();
+    let choose = |question: &str, labels: &[&str]| {
+        hint.choose(question, labels.iter().map(|label| (*label, "")))
+    };
+    for (labels, chosen) in [
+        (vec!["南门", "北门"], Some(1)),
+        (vec!["North Gate", "South gate"], Some(0)),
+        (vec!["「北门」", "南门"], Some(0)),
+        // The name is there, but so is something that may turn it round.
+        (vec!["北门改、南门不变", "南门改、北门不变"], None),
+        (vec!["北门仍为红色，另一扇改成蓝色", "南门仍为红色，另一扇改成蓝色"], None),
+        (vec!["北门 150", "南门 150"], None),
+        (vec!["北门 ✗", "南门 ✓"], None),
+        (vec!["≠ 北门", "南门"], None),
+        (vec!["北门", "北 门"], None),
+        (vec!["前门", "后门"], None),
+    ] {
+        assert_eq!(choose("要改哪扇门？", &labels), chosen, "{labels:?}");
+    }
+
+    // The same options mean something else when something else is asked.
+    let gates = ["南门", "北门"];
+    for question in ["要改哪扇门", " 要改 哪扇门 ? ", "which gate should change?"] {
+        assert_eq!(choose(question, &gates), Some(1), "{question}");
+    }
+    for question in [
+        "哪一扇？",
+        "哪扇门需要保持不变？",
+        "要改哪扇门？选中的那扇仍为红色。",
+        "要改哪扇门？哪扇门先放着？",
+        "不要改哪扇门？",
+        "Which gate should change last?",
+    ] {
+        assert_eq!(choose(question, &gates), None, "{question}");
+    }
+    // What a description adds may change the meaning too.
+    let described = [("南门", ""), ("北门", "另一扇改成蓝色")];
+    assert_eq!(hint.choose("要改哪扇门？", described), None);
+}
+
+#[test]
+fn punctuation_is_ignored_between_words_but_not_inside_numbers() {
+    assert_eq!(bare("「North-Gate」 。"), bare("north gate"));
+    assert_eq!(bare("1. 北门"), bare("1 北门"));
+    for (one, other) in [("14.0 公斤", "140 公斤"), ("-5 度", "5 度"), ("1:30", "130")] {
+        assert_ne!(bare(one), bare(other), "{one} / {other}");
     }
 }
 

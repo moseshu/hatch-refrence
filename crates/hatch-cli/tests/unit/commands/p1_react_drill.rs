@@ -7,6 +7,7 @@
 //! artifact must contain the fact and the page URL as evidence.
 //! No real site, no real login, no real model.
 
+use super::react_script::react_script_router;
 use super::p1_submit_drill::{only_task, run_chat_submit, setup, sweep_detail, sweep_until, EnvGuard};
 use crate::commands::task_resident::ResidentWorker;
 use hatch_tasks::{TaskStatus, TaskStore};
@@ -84,11 +85,12 @@ fn react_reads_unseen_local_page_and_reports_the_fact() {
     let url = serve_local(page, stop.clone());
     let _guard = EnvGuard::set(&[("HATCH_WEB_FETCH_ALLOW_LOCAL", std::path::Path::new("1"))]);
     let (app, _home) = setup();
+    let goal = format!("打开 {url}，找出本周特价甜点的名称和价格，写成调研简报");
     let report = run_chat_submit(
         &app,
-        &format!("打开 {url}，找出本周特价甜点的名称和价格，写成调研简报"),
+        &goal,
         json!({
-            "goal": format!("打开 {url}，找出本周特价甜点的名称和价格，写成调研简报"),
+            "goal": goal.clone(),
             "observe": true,
         }),
     );
@@ -96,7 +98,10 @@ fn react_reads_unseen_local_page_and_reports_the_fact() {
     let task_id = only_task(&app);
     let task = TaskStore::new(&app.db).get(&task_id).unwrap().unwrap();
     assert_eq!(task.kind, "react");
-    let mut worker = ResidentWorker::new(&app);
+    // Production has no scripted fallback: the drill injects its
+    // stand-in model through the router factory.
+    let mut worker =
+        ResidentWorker::with_routers(&app, Some(Arc::new(move || Ok(react_script_router(&goal)))));
     // The artifact write executes at once under ActNotify (a0d32b4),
     // so the resident worker runs the task straight to done — the
     // research write needs no approval pause.

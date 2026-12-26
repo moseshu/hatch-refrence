@@ -6,24 +6,22 @@
 use super::task_react::ReactCaps;
 use super::task_turn::{
     drill_kill_error, finish_turn_unit, is_drill_panic, record_turn_event,
-    replay_unit_into_session, resume_pending_calls, task_turn_state, TaskTurnState,
+    replay_unit_into_session, resume_pending_calls, task_turn_state, Halt, TaskTurnState,
 };
 use super::task_worker::KillPoint;
 use hatch_agent::{
     Agent, AgentConfig, RunOptions, SessionStore, StepEvent, StopReason, TurnReport,
 };
 use hatch_core::time::Timestamp;
-use hatch_core::{CancelToken, Error, Result};
-use hatch_llm::scripted::FnModel;
-use hatch_llm::{ChatResponse, Role, Router, ToolCall};
+use hatch_core::{Error, Result};
+use hatch_llm::Router;
 use hatch_policy::{Gatekeeper, PolicyConfig};
 use hatch_store::Db;
 use hatch_tasks::{Lease, TaskContextStore, UnitStore};
 use hatch_browser::Broker;
 use hatch_tools::builtin::browser::add_browser_tools;
 use hatch_tools::builtin::{add_general_tools, default_registry, GeneralTools};
-use hatch_tools::{Registry};
-use serde_json::json;
+use hatch_tools::Registry;
 use std::cell::Cell;
 use std::sync::Arc;
 use std::time::Instant;
@@ -44,9 +42,20 @@ pub(crate) fn turn_conclusion(
     {
         return Err(Error::Invalid(format!("{blocked_msg}：{reason}")));
     }
-    captured
-        .or_else(|| report.answer.clone())
-        .ok_or_else(|| Error::Invalid(missing_msg.into()))
+    // A model failure is the reason, not a missing answer; whatever
+    // text came before it is not a conclusion.
+    if let StopReason::ModelError(reason) = &report.stop {
+        return Err(Error::Model(reason.clone()));
+    }
+    if let Some(answer) = captured.or_else(|| report.answer.clone()) {
+        return Ok(answer);
+    }
+    Err(match &report.stop {
+        StopReason::Budget(reason) => Error::Model(format!("Budget: {reason}")),
+        StopReason::Truncated(reason) => Error::Model(format!("Truncated: {reason}")),
+        StopReason::Cancelled(reason) => Error::Cancelled(reason.clone()),
+        _ => Error::Invalid(missing_msg.into()),
+    })
 }
 
 /// The registry one bounded ReAct turn runs with: the default set
@@ -74,8 +83,8 @@ pub(crate) fn react_tools(broker: Option<Arc<Broker>>) -> Registry {
 
 /// One bounded agent turn for the `gather` step. Returns
 /// `(answer, model_calls, prompt_tokens, completion_tokens)`.
-/// `live_router` (`--live`) runs the turn on the real model; `None`
-/// keeps the scripted model, so CI makes zero real calls.
+/// The router is always the caller's: this turn has no scripted
+/// fallback (T02), tests inject their own model.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_react_turn(
     db: &Arc<Db>,
@@ -84,7 +93,7 @@ pub(crate) fn run_react_turn(
     now: &Timestamp,
     tz: &chrono_tz::Tz,
     kill: KillPoint,
-    live_router: Option<&Router>,
+    router: &Router,
     broker: Option<Arc<Broker>>,
     prompt: &str,
     user_email: &str,
@@ -107,19 +116,11 @@ pub(crate) fn run_react_turn(
     // registry the resume path re-dispatches through, so a killed
     // turn's pending call still resolves.
     let tools = react_tools(broker.clone());
-    // L0 intent gate (Observe): the judge rides the live router
-    // when there is one; scripted runs get a scripted allow-judge
-    // so the wiring is exercised with zero real calls. Off unless
-    // HATCH_INTENT_GATE says observe.
+    // L0 intent gate (Observe): the judge rides the turn's router.
+    // Off unless HATCH_INTENT_GATE says observe.
     let intent_mode = hatch_tools::IntentGateMode::configured().unwrap_or_default();
-    let judge_router = Router::single(std::sync::Arc::new(FnModel::new("intent-script", |_| {
-        Ok(ChatResponse::text(
-            "{\"verdict\":\"allow\",\"reason\":\"scripted\",\"cited_intent\":\"\",\"cited_field\":\"\"}",
-        ))
-    })));
-    let judge_ref: &Router = live_router.unwrap_or(&judge_router);
     let intent_judge = (intent_mode != hatch_tools::IntentGateMode::Off)
-        .then(|| hatch_agent::intent_judge::RouterIntentJudge::new(judge_ref));
+        .then(|| hatch_agent::intent_judge::RouterIntentJudge::new(router));
     // Resume: a unit with pending calls is re-dispatched directly (the
     // model batch is already recorded), then replayed into the session
     // so the turn only has to answer.
@@ -151,47 +152,6 @@ pub(crate) fn run_react_turn(
         }
         replay_unit_into_session(db_ref, &sessions, &session, task_id, "gather", seq, now)?;
     }
-    // The scripted model opens the first URL in the goal and answers
-    // from the fetched page. It never knows the fact in advance: the
-    // page is genuinely read through `web_fetch`, and the answer
-    // quotes the observation with its source URL.
-    let prompt_owned = prompt.to_string();
-    let script_router;
-    let router: &Router = match live_router {
-        Some(r) => r,
-        None => {
-            let model = FnModel::new("react-script", move |req| {
-                let seen_tool = req.messages.iter().any(|m| m.role == Role::Tool);
-                if seen_tool {
-                    let url = first_url(&prompt_owned).unwrap_or_default();
-                    let observed: Vec<String> = req
-                        .messages
-                        .iter()
-                        .filter(|m| m.role == Role::Tool)
-                        .map(|m| unwrap_fence(&m.text_content()))
-                        .collect();
-                    let body = observed.join("\n");
-                    let excerpt: String = body.chars().take(2000).collect();
-                    Ok(ChatResponse::text(format!(
-                        "来源：{url}\n要点：\n{excerpt}"
-                    )))
-                } else {
-                    match first_url(&prompt_owned) {
-                        Some(url) => Ok(ChatResponse::calls(vec![ToolCall {
-                            id: "c-web".into(),
-                            name: "web_fetch".into(),
-                            arguments: json!({"url": url}),
-                        }])),
-                        None => Ok(ChatResponse::text(
-                            "目标里没有要打开的页面，无法调研。".to_string(),
-                        )),
-                    }
-                }
-            });
-            script_router = Router::single(Arc::new(model));
-            &script_router
-        }
-    };
     // The turn's executors: `web_fetch` routes through the action
     // queue, and the gate auto-executes it (FetchWeb defaults to
     // Silent) — but only when the `fetch_url` executor is actually
@@ -237,8 +197,7 @@ pub(crate) fn run_react_turn(
     // instead of running on.
     let started = Instant::now();
     let tool_calls: Cell<usize> = Cell::new(0);
-    let cancel = CancelToken::new();
-    let cancel_hook = cancel.clone();
+    let halt = Halt::default();
     let kill_after_decision = matches!(kill, KillPoint::AfterDecision);
     let turn = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         agent.run_with_continuation(
@@ -246,7 +205,7 @@ pub(crate) fn run_react_turn(
             prompt,
             now,
             RunOptions {
-                cancel: cancel.clone(),
+                cancel: halt.cancel.clone(),
                 on_step_event: Some(&mut |ev: StepEvent| {
                     if matches!(ev, StepEvent::Result { .. }) {
                         let n = tool_calls.get() + 1;
@@ -254,7 +213,7 @@ pub(crate) fn run_react_turn(
                         if n > caps.max_tool_calls
                             || started.elapsed().as_secs() > caps.timeout_secs
                         {
-                            cancel_hook.cancel("超过有界 ReAct 上限（工具次数或时间）");
+                            halt.cancel.cancel("超过有界 ReAct 上限（工具次数或时间）");
                         }
                     }
                     record_turn_event(
@@ -268,6 +227,7 @@ pub(crate) fn run_react_turn(
                         &origin,
                         now,
                         kill_after_decision,
+                        &halt,
                     )
                 }),
                 ..Default::default()
@@ -282,6 +242,7 @@ pub(crate) fn run_react_turn(
         (_, Err(p)) => std::panic::resume_unwind(p),
         (_, Ok(r)) => r?,
     };
+    halt.check()?;
     let answer = turn_conclusion(
         &report,
         answer.take(),
@@ -306,64 +267,6 @@ pub(crate) fn run_react_turn(
         report.usage.prompt_tokens,
         report.usage.completion_tokens,
     ))
-}
-
-/// The first http(s) URL in the text, if any — the page the turn
-/// opens. The scripted model reads the goal the same way a real
-/// model would: it finds the URL the user named. Goals are Chinese
-/// text with no spaces, so the URL is scanned out of the middle of
-/// a run of characters: it ends at whitespace or Chinese
-/// punctuation, not at a word boundary.
-fn first_url(text: &str) -> Option<String> {
-    let mut best: Option<(usize, &str)> = None;
-    for prefix in ["http://", "https://"] {
-        if let Some(at) = text.find(prefix) {
-            if best.map(|(b, _)| at < b).unwrap_or(true) {
-                best = Some((at, prefix));
-            }
-        }
-    }
-    let (at, _) = best?;
-    let rest = &text[at..];
-    let end = rest
-        .find(|c: char| {
-            c.is_whitespace()
-                || matches!(
-                    c,
-                    '。' | '，' | '、' | '；' | '：' | '！' | '？' | '）' | ')' | '”' | '"' | '\''
-                )
-        })
-        .unwrap_or(rest.len());
-    let url = rest[..end].trim_end_matches('.');
-    if url.is_empty() {
-        None
-    } else {
-        Some(url.to_string())
-    }
-}
-
-/// Strip the `<external_content>` envelope the session puts around
-/// an untrusted tool result, so the scripted model quotes the page
-/// itself instead of the fence. Text without the envelope passes
-/// through unchanged.
-fn unwrap_fence(text: &str) -> String {
-    let Some(after_open) = text.strip_prefix("<external_content") else {
-        return text.to_string();
-    };
-    let Some(after_tag) = after_open.find('>').map(|i| &after_open[i + 1..]) else {
-        return text.to_string();
-    };
-    let after_disclaimer = after_tag
-        .strip_prefix('\n')
-        .unwrap_or(after_tag)
-        .lines()
-        .skip(1)
-        .collect::<Vec<_>>()
-        .join("\n");
-    after_disclaimer
-        .strip_suffix("</external_content>")
-        .map(|s| s.trim_end().to_string())
-        .unwrap_or(after_disclaimer)
 }
 
 #[cfg(test)]

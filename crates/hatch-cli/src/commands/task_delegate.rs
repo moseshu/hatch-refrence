@@ -17,8 +17,8 @@ use hatch_core::time::{to_rfc3339, Timestamp};
 use hatch_core::{Error, Result};
 use hatch_store::{params, Db, DbResultExt};
 use hatch_tasks::{
-    has_pending_children, BlockedKind, ChildResult, ChildSpec, DelegationStore, EvidenceRef,
-    ExecStatus, FileWrite, Lease, TaskContextStore, TaskStatus, TaskStore, UnitStore,
+    has_pending_children, BlockedKind, ChildResult, ChildSpec, DelegationStatus, DelegationStore,
+    EvidenceRef, ExecStatus, FileWrite, Lease, TaskContextStore, TaskStatus, TaskStore, UnitStore,
 };
 use serde_json::json;
 
@@ -39,6 +39,7 @@ pub(crate) fn run_join(
     // turn. Reconcile bound runs first, so their results are in the
     // ledger before the exactly-once consume below.
     let _ = report_finished_bound_runs(db, task_id, now);
+    report_ended_children(db, task_id, now)?;
     let consumed = delegations.consume_ready(task_id, Some(lease), now)?;
     let _ = delegations.complete_consumed_steps(task_id, lease, now)?;
     let failures = delegations.handle_failed(task_id, Some(lease), now)?;
@@ -96,17 +97,33 @@ pub(crate) fn report_child_if_delegated(db: &Db, task_id: &str, now: &Timestamp)
     if !task.status.is_terminal() {
         return Ok(());
     }
-    let result = build_child_result(db, task_id)?;
-    let failure_kind = if task.status == TaskStatus::Failed {
-        failed_step_kind(db, task_id)?.unwrap_or_else(|| "permanent".to_string())
-    } else {
-        String::new()
+    let mut result = build_child_result(db, task_id)?;
+    let failure_kind = match task.status {
+        TaskStatus::Done => String::new(),
+        // The user does not want it done: never re-run, and not a result.
+        TaskStatus::Cancelled => "permanent".to_string(),
+        _ => failed_step_kind(db, task_id)?.unwrap_or_else(|| "permanent".to_string()),
     };
+    if !failure_kind.is_empty() && !task.error.is_empty() {
+        result.summary = truncate(&task.error, 200);
+    }
     // Best-effort: the child's own run already finished; a report
     // failure must not turn it into an error. The parent can still
     // consume on its next run (the delegation is done, the result is
     // in the child's own records).
     let _ = delegations.report_result(task_id, &result, &failure_kind, now);
+    Ok(())
+}
+
+/// Report every child that ended without a run of its own to report it:
+/// cancelled on its own, given up by the watchdog, or cut off by a crash
+/// right after it finished. The parent would wait for it forever.
+pub(crate) fn report_ended_children(db: &Db, parent_id: &str, now: &Timestamp) -> Result<()> {
+    for d in DelegationStore::new(db).list_for_parent(parent_id)? {
+        if matches!(d.status, DelegationStatus::Delegated | DelegationStatus::Running) {
+            report_child_if_delegated(db, &d.child_task, now)?;
+        }
+    }
     Ok(())
 }
 
@@ -243,37 +260,42 @@ pub fn delegate_task(
     budget: u64,
     now: &Timestamp,
 ) -> Result<String> {
-    let store = TaskStore::new(db);
-    let parent = store
-        .get(parent_id)?
-        .ok_or_else(|| Error::NotFound(format!("task {parent_id} 不存在")))?;
-    if parent.status.is_terminal() {
-        return Err(Error::Invalid(format!(
-            "task {parent_id} 已{}，不能再派生子任务",
-            parent.status.as_str()
-        )));
-    }
-    ensure_delegation_step(db, parent_id, step_id, title, now)?;
-    let d = DelegationStore::new(db).spawn(
-        parent_id,
-        step_id,
-        ChildSpec::new(kind, title, "cli", budget),
-        now,
-    )?;
-    // P0 (product closed loop): the child inherits the parent's
-    // execution parameters (world, source, account, scope) with its
-    // own kind and title, so the resident worker can run it with no
-    // further input. A parent without parameters (a pre-v20 CLI
-    // task) leaves the child parameter-less too — it stays runnable
-    // via an explicit `task run`.
-    let _ = crate::commands::task_run_params_child::inherit_params_for_child(
-        db,
-        parent_id,
-        &d.child_task,
-        kind,
-        title,
-        now,
-    );
+    // One transaction: a child without its parameters would never run, and
+    // its parent would wait for it.
+    let d = db.transaction(|_| {
+        let store = TaskStore::new(db);
+        let parent = store
+            .get(parent_id)?
+            .ok_or_else(|| Error::NotFound(format!("task {parent_id} 不存在")))?;
+        if parent.status.is_terminal() {
+            return Err(Error::Invalid(format!(
+                "task {parent_id} 已{}，不能再派生子任务",
+                parent.status.as_str()
+            )));
+        }
+        // A child cancelled a moment ago no longer holds its step.
+        report_ended_children(db, parent_id, now)?;
+        ensure_delegation_step(db, parent_id, step_id, title, now)?;
+        let d = DelegationStore::new(db).spawn(
+            parent_id,
+            step_id,
+            ChildSpec::new(kind, title, "cli", budget),
+            now,
+        )?;
+        // P0 (product closed loop): the child inherits the parent's
+        // execution parameters (world, source, account, scope) with its
+        // own kind and title, so the resident worker can run it with no
+        // further input. A parent without parameters (a pre-v20 CLI
+        // task) leaves the child parameter-less too — it stays runnable
+        // via an explicit `task run`.
+        crate::commands::task_run_params_child::inherit_params_for_child(
+            db,
+            parent_id,
+            &d.child_task,
+            now,
+        )?;
+        Ok(d)
+    })?;
     Ok(format!(
         "子任务 {} 已派生（步骤 {step_id}，kind {kind}，预算 {} 次模型调用）；用 `hatch task run --task {}` 执行它",
         d.child_task,
@@ -324,9 +346,11 @@ pub fn consume_task(db: &Db, parent_id: &str, now: &Timestamp) -> Result<String>
     Ok(msg)
 }
 
-/// One step row for a delegated step, created idempotently
-/// (control-plane write, no lease — the worker's `ensure_steps`
-/// needs a lease and cannot run here).
+/// The one step row of a delegated step (control-plane write, no lease —
+/// the worker's `ensure_steps` needs a lease and cannot run here). Call
+/// before the child is spawned: a step whose child is still good stays as
+/// it is, and one about to get another child takes that child's title.
+/// `(task_id, idx)` is the table's key, so the step id is checked here.
 pub(crate) fn ensure_delegation_step(
     db: &Db,
     parent_id: &str,
@@ -337,6 +361,16 @@ pub(crate) fn ensure_delegation_step(
     let ts = to_rfc3339(now);
     let args = json!({});
     db.transaction(|c| {
+        if UnitStore::new(db).get_step(parent_id, step_id)?.is_some() {
+            if DelegationStore::new(db).live_for_step(parent_id, step_id)?.is_none() {
+                c.execute(
+                    "UPDATE task_steps SET title = ?3, updated_at = ?4 WHERE task_id = ?1 AND step_id = ?2 AND tool = 'delegate.child'",
+                    params![parent_id, step_id, title, ts],
+                )
+                .db()?;
+            }
+            return Ok(());
+        }
         let idx: i64 = c
             .query_row(
                 "SELECT COALESCE(MAX(idx), -1) + 1 FROM task_steps WHERE task_id = ?1",
@@ -348,7 +382,7 @@ pub(crate) fn ensure_delegation_step(
             // 16 columns, 16 values: approval_id / receipt_id /
             // output / failure_kind are all empty at delegation time;
             // created_at / updated_at share the timestamp (?6).
-            "INSERT OR IGNORE INTO task_steps(task_id, idx, step_id, title, tool, arguments, expected, status, attempts, input_refs, approval_id, receipt_id, output, failure_kind, created_at, updated_at) VALUES(?1,?2,?3,?4,'delegate.child',?5,'子任务完成并已合并','pending',0,'[]','','','','',?6,?6)",
+            "INSERT INTO task_steps(task_id, idx, step_id, title, tool, arguments, expected, status, attempts, input_refs, approval_id, receipt_id, output, failure_kind, created_at, updated_at) VALUES(?1,?2,?3,?4,'delegate.child',?5,'子任务完成并已合并','pending',0,'[]','','','','',?6,?6)",
             params![parent_id, idx, step_id, title, serde_json::to_string(&args).unwrap_or_else(|_| "{}".into()), ts],
         )
         .db()?;

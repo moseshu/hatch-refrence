@@ -16,8 +16,9 @@
 //!    path can execute it either (M1 §10.2);
 //! 3. a cancelled task's approvals never execute;
 //! 4. the executor is chosen by the bound task's source — a Gmail
-//!    task sends with the Gmail sender, a fixture task lands in the
-//!    outbox (M2), `--dry-run` always forces the outbox;
+//!    task sends with the Gmail sender, a fixture run lands in the
+//!    outbox whatever sender is configured and never writes a real
+//!    calendar (T02), `--dry-run` always forces the outbox;
 //! 5. the execution itself runs through [`execute_approved`], so the
 //!    idempotency ledger, the 72h TTL and the approval snapshot keep
 //!    their semantics: a second attempt reports `AlreadyDone`, a
@@ -32,15 +33,23 @@
 //! executes atomically inside one request, so the stale-version and
 //! cancel windows do not apply to it the same way.
 
+use super::task_driver::is_fixture_run;
+use super::task_source::{mail_route, MailRoute};
 use crate::app::App;
-use hatch_connectors::mail::gmail::{GmailConfig, GmailSender};
+#[cfg(test)]
 use hatch_connectors::MailSender;
 use hatch_core::time::Timestamp;
 use hatch_core::{Error, Result};
 use hatch_policy::{ApprovalQueue, ApprovalStatus};
 use hatch_tasks::{Task, TaskApprovals, TaskStatus, TaskStore};
 use hatch_tools::{execute_approved, ExecOutcome};
+#[cfg(test)]
 use std::sync::Arc;
+
+/// The approval kind that writes the real Google Calendar.
+const GOOGLE_EVENT_KIND: &str = "create_google_event";
+/// The approval kind that sends mail.
+const MAIL_KIND: &str = "send_email";
 
 /// What the service did. `Refused` means nothing was decided and
 /// nothing executed (the approval may have been invalidated as part
@@ -252,38 +261,51 @@ impl<'a> ApprovalService<'a> {
                 "{id} 所属任务已取消，审批已失效，不会执行。"
             )));
         }
+        // The outbox covers a fixture run's mail; a real calendar has
+        // no local stand-in, so that write is refused.
+        if q.get(id)?.kind == GOOGLE_EVENT_KIND && is_fixture_run(&self.app.db, &task)? {
+            let _ = q.invalidate(id, "夹具任务不能写入真实日历", now);
+            return Ok(Guard::Refused(format!(
+                "{id} 属于夹具任务，不会写入真实日历。"
+            )));
+        }
+        // Sent from another address it would not be the mail the user
+        // approved. It stays open: naming the account settles it.
+        if q.get(id)?.kind == MAIL_KIND {
+            if let MailRoute::Unknown(how) = mail_route(&self.app.db, &task)? {
+                return Ok(Guard::Refused(format!(
+                    "{id} 所属任务没有记录以哪个账户运行，无法确认发件人，不会执行。{how}。"
+                )));
+            }
+        }
         Ok(Guard::Proceed(Some(Box::new(task))))
     }
 
-    /// Choose the executor registry by the bound task's source (M2):
-    /// a Gmail task sends with the Gmail sender, everything else uses
-    /// the app's configured sender. `--dry-run` always forces the
-    /// outbox, so a dry run can never send for real.
+    /// Choose the executor registry by what the bound task ran as (M2):
+    /// its mail leaves through the same connector and from the same
+    /// address, see [`mail_route`]. `--dry-run` always forces the outbox,
+    /// so a dry run can never send for real.
     fn executors_for(
         &self,
         task: Option<&Task>,
         dry_run: bool,
     ) -> Result<hatch_tools::ExecutorRegistry> {
-        let app_exec = |dry_run: bool| {
-            self.app
-                .executors(dry_run)
-                .map_err(|e| Error::Config(format!("执行器配置失败：{e}")))
-        };
-        let Some(task) = task else {
+        let config = |e: anyhow::Error| Error::Config(format!("执行器配置失败：{e}"));
+        let app_exec = |dry_run: bool| self.app.executors(dry_run).map_err(config);
+        let Some(task) = task.filter(|_| !dry_run) else {
             return app_exec(dry_run);
         };
-        if task.source == "gmail" && !dry_run {
-            let gmail = || Arc::new(GmailSender::new(GmailConfig::cli_path())) as Arc<dyn MailSender>;
-            #[cfg(test)]
-            let sender = self.sender_override.clone().unwrap_or_else(gmail);
-            #[cfg(not(test))]
-            let sender = gmail();
-            return self
-                .app
-                .executors_with_sender(dry_run, Some(sender))
-                .map_err(|e| Error::Config(format!("执行器配置失败：{e}")));
+        match mail_route(&self.app.db, task)? {
+            MailRoute::Connector { sender, from } => {
+                #[cfg(test)]
+                let sender = self.sender_override.clone().unwrap_or(sender);
+                self.app.executors_with_sender(false, Some((sender, from))).map_err(config)
+            }
+            MailRoute::Configured => app_exec(false),
+            // The guard refused the mail of an unknown one; whatever else
+            // it asked for needs no sender.
+            MailRoute::Outbox | MailRoute::Unknown(_) => app_exec(true),
         }
-        app_exec(dry_run)
     }
 
     fn execute_decided_with(

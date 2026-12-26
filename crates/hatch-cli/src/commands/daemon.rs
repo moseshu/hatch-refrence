@@ -203,7 +203,7 @@ pub fn run(home: Option<&Path>, cmd: DaemonCmd) -> Result<()> {
             };
             let engine = sched::engine(&app)?;
             if sched::router_factory(&app).is_none() {
-                eprintln!("提示：没有配置模型。每日简报会只列出事项原文，邮件分诊任务会失败。");
+                eprintln!("提示：没有配置模型。每日简报会只列出事项原文，邮件分诊任务会失败，需要模型的后台任务会停下等待配置。");
             }
             let tick =
                 Duration::from_secs(tick_secs.unwrap_or(app.config.scheduler.tick_secs).max(1));

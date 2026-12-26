@@ -32,6 +32,9 @@ pub struct Receipt {
     pub conflicts: Vec<String>,
     pub not_done: Vec<String>,
     pub errors: Vec<String>,
+    /// Mails a model call failed for: what failed and why → how many.
+    #[serde(default)]
+    pub failed: BTreeMap<String, usize>,
     pub budget_stopped: bool,
     pub model_calls: u64,
     pub prompt_tokens: u64,
@@ -39,7 +42,30 @@ pub struct Receipt {
     pub cached_tokens: u64,
 }
 
+/// Different failures named one by one before the rest is only counted.
+const NAMED_FAILURES: usize = 5;
+
 impl Receipt {
+    /// What this run was meant to do and could not, one line per cause.
+    pub fn gaps(&self) -> Vec<String> {
+        let line = |text: &str| -> String {
+            let text = hatch_core::secrets::redact(text);
+            text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(200).collect()
+        };
+        let mut gaps: Vec<String> = self
+            .failed
+            .iter()
+            .take(NAMED_FAILURES)
+            .map(|(why, mails)| format!("{mails} 封邮件{}", line(why)))
+            .collect();
+        let rest: usize = self.failed.values().skip(NAMED_FAILURES).sum();
+        if rest > 0 {
+            gaps.push(format!("另有 {rest} 封邮件因其他原因处理失败"));
+        }
+        gaps.extend(self.errors.iter().map(|e| format!("出错：{}", line(e))));
+        gaps
+    }
+
     pub fn render_markdown(&self) -> String {
         let mut s = String::new();
         s.push_str(&format!("## 邮件分诊回执（{}）\n\n", self.run_id));

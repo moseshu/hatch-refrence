@@ -13,6 +13,7 @@
 //! the spec (no model-drafted body in M1).
 
 use super::task_plan_mirror::{fail_task, mirror_done_steps, mirror_plan};
+use super::task_run_failure::block_for_human;
 use super::task_worker::is_cancelled;
 use super::task_worker::is_paused;
 use super::task_worker::RunnerOutcome;
@@ -804,7 +805,7 @@ pub(crate) fn route_stopped_on_failure(
             Ok(outcome)
         }
         Recovery::BlockForHuman => {
-            store.block(task_id, Some(lease), BlockedKind::MissingInfo, &reason, now)?;
+            let reason = block_for_human(db, task_id, lease, &reason, tz, now)?;
             outcome.blocked = Some(reason);
             outcome.blocked_kind = Some(BlockedKind::MissingInfo);
             outcome.blocked_step = blocked_step;

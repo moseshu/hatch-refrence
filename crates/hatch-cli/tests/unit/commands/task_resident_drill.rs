@@ -47,6 +47,7 @@ fn setup(sweep_secs: u64) -> (Arc<App>, TempDir) {
 fn brief_params() -> RunParams {
     RunParams::from_create_body(&serde_json::json!({
         "kind": "meeting-brief",
+        "driver": "scripted",
         "title": "会前准备",
         "world": world_dir().to_string_lossy(),
         "source": "fixture",
@@ -240,6 +241,7 @@ fn resident_wakes_parent_on_subtask_completion() {
     let (app, _home) = setup(2);
     let parent_params = RunParams::from_create_body(&serde_json::json!({
         "kind": "delegate-join",
+        "driver": "scripted",
         "title": "并行简报汇总",
         "world": world_dir().to_string_lossy(),
         "source": "fixture",
@@ -389,12 +391,11 @@ fn resident_waits_on_needs_review_instead_of_failing() {
         Some("in_progress".to_string()),
         "账本应保持 in_progress，而不是失败"
     );
-    // A second sweep re-claims the task — the executed plan approval
-    // keeps it "ready" (`is_ready` treats Executed as decided) —
-    // but the re-run is a no-op, not a retry: the approval stays
-    // NeedsReview, the ledger stays in_progress, the task stays
+    // A second sweep leaves the task alone: the executed plan approval
+    // is old news while the send approval is under review. The approval
+    // stays NeedsReview, the ledger stays in_progress, the task stays
     // Blocked, and no mail is sent.
-    assert!(worker.sweep_once(), "已执行的计划审批会让任务保持可领取");
+    assert!(!worker.sweep_once(), "待核查期间不应反复领取任务");
     assert_eq!(status(&app.db, &id), TaskStatus::Blocked);
     assert_eq!(
         q.get(&approval).unwrap().status,

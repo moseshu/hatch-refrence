@@ -160,7 +160,7 @@ pub(crate) fn sweep_detail(app: &Arc<App>, task_id: &str) -> String {
 /// Approve every pending approval linked to the task, through the
 /// shared service (plan / create-event / send / write all go
 /// through it, so the right executor runs for each).
-fn approve_pending(app: &Arc<App>, task_id: &str) {
+pub(crate) fn approve_pending(app: &Arc<App>, task_id: &str) {
     let svc = ApprovalService::new(app);
     let links = TaskApprovals::new(&app.db).for_task(task_id).unwrap();
     for link in links {
@@ -204,6 +204,7 @@ fn chat_submit_meeting_brief_runs_to_done() {
             "goal": "给我准备明天和李婷的会，看看最近邮件里的决定",
             "kind": "meeting-brief",
             "world": world_dir().to_string_lossy(),
+            "driver": "scripted",
             "source": "fixture",
             "acceptance": ["简报引用每条决定的来源邮件"],
         }),

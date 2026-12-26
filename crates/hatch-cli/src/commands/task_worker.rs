@@ -26,13 +26,20 @@
 
 use super::approval_service::ApprovalService;
 use super::task_delegate::{report_child_if_delegated, run_join};
+use super::task_driver::{preflight, Supplies};
+use super::task_gaps;
+use super::task_instruction;
 use super::task_gather::run_gather;
+use super::task_gmail::GmailRun;
+use super::task_heartbeat::{interval, Heartbeat};
 use super::task_invite::{run_invite, InviteSpec};
 use super::task_kinds::{is_known_kind, DEFAULT_KIND};
 use super::task_plan_runner::run_plan_task;
 use super::task_react::run_react;
 use super::task_routing::validate_mode_for_kind;
+use super::task_run_failure::{settle_failed_run, wait_for_budget};
 use super::task_run_params::RunParams;
+use super::task_source::{check_change, leaves_server, of_run, record, recorded};
 use super::task_steps::{run_artifact, run_triage, ArtifactResult};
 use crate::app::App;
 use hatch_connectors::mail::fixture::{FileOutbox, FixtureMailbox};
@@ -41,11 +48,11 @@ use hatch_core::time::{now as now_now, parse_rfc3339, parse_tz, Timestamp};
 use hatch_core::{CancelToken, Error, Result};
 use hatch_eval::runner::seed_world;
 use hatch_eval::World;
-use hatch_llm::Router;
-use hatch_policy::{AttentionPolicy, Notifier, Priority};
+use hatch_llm::{CallCharge, LlmError, Router};
+use hatch_policy::{ApprovalQueue, AttentionPolicy, Notifier, Priority};
 use hatch_store::Db;
 use hatch_tasks::{
-    BlockedKind, EventLog, ExecStatus, StepSpec, TaskStatus, TaskStore, UnitCallSpec, UnitContext, UnitStore,
+    BlockedKind, EventLog, ExecStatus, Lease, StepSpec, TaskStatus, TaskStore, UnitCallSpec, UnitContext, UnitStore,
     DEFAULT_LEASE_TTL_SECS,
 };
 use hatch_workers::weekly_report::{self, WeeklyReportWorker};
@@ -106,9 +113,13 @@ pub struct WorkerOpts {
     /// stale on the second run.
     pub now_override: Option<Timestamp>,
     pub kill: KillPoint,
-    /// A real model router (`--live`): `None` keeps the scripted
-    /// model, so CI makes zero real calls.
+    /// The real model router. `None` = the run has no model: only a
+    /// task whose driver is the offline script may still execute its
+    /// model steps, everything else is held by `task_driver::preflight`.
     pub router: Option<Arc<Router>>,
+    /// Why `router` is missing although models are configured; shown
+    /// to the user when the task is held for a model.
+    pub router_error: Option<String>,
     /// The app (config, senders, executors) for the worker's
     /// recovery path: when set, the worker settles decided-but-
     /// unexecuted approvals right after claiming the task, through
@@ -195,7 +206,7 @@ pub struct RunnerOutcome {
 pub(crate) struct RunInput {
     /// Task title override; None derives it from the world (fixture).
     pub title: Option<String>,
-    /// Gather instruction override; None keeps the fixture prompt.
+    /// Instruction for this run; None keeps what the task records.
     pub prompt: Option<String>,
     /// Invite spec override; None derives it from the world.
     pub invite_spec: Option<InviteSpec>,
@@ -217,6 +228,9 @@ pub(crate) struct RunInput {
     /// Mail source recorded on the task (`fixture` / `gmail`): an
     /// approval bound to the task executes with this source's sender.
     pub source: &'static str,
+    /// The Gmail run behind this input: its scope is recorded with the
+    /// task, so a retry or a resume reads the same mail.
+    pub gmail: Option<GmailRun>,
 }
 
 impl Default for RunInput {
@@ -230,6 +244,7 @@ impl Default for RunInput {
             create_event: false,
             calendar: "local".into(),
             source: "fixture",
+            gmail: None,
         }
     }
 }
@@ -277,6 +292,87 @@ pub(crate) fn run_worker_core(
     source: &mut dyn MailSource,
     input: RunInput,
 ) -> Result<WorkerReport> {
+    let (kill, fixed_clock) = (opts.kill, opts.now_override);
+    let router = opts.router.clone();
+    let calls = || router.as_ref().map_or(0, |r| r.totals().calls);
+    let calls_before = calls();
+    let mut claimed = None;
+    let result = run_claimed(
+        db, world, world_dir, out_dir, opts, source, input, &mut claimed,
+    );
+    // A drill's kill simulates a crash, which by definition settles
+    // nothing.
+    if let (Some(c), KillPoint::None) = (&claimed, kill) {
+        let ended = fixed_clock.unwrap_or_else(now_now);
+        // A run that ended in an error leaves no owner behind: settle
+        // the task now, with the real reason.
+        if let Err(e) = &result {
+            let waits_for_budget = settle_failed_run(db, &c.task_id, &c.lease, e, &c.tz, &ended);
+            // Running out of calls is a pause, like at a step boundary.
+            if waits_for_budget && matches!(e, Error::Model(m) if m.starts_with("Budget")) {
+                let mut report = finished_report(db, &c.task_id, c.started)?;
+                report.model_calls = calls().saturating_sub(calls_before);
+                report.budget_stopped = true;
+                return Ok(report);
+            }
+            // Cancelled or paused by the user while a step was at work: it
+            // made no further model call. The same as at a step boundary.
+            if matches!(e, Error::Cancelled(_)) {
+                let store = TaskStore::new(db);
+                let cancelled = is_cancelled(&store, &c.task_id)?;
+                let paused = is_paused(&store, &c.task_id)?;
+                if cancelled || paused {
+                    let mut report = finished_report(db, &c.task_id, c.started)?;
+                    report.model_calls = calls().saturating_sub(calls_before);
+                    (report.cancelled, report.paused) = (cancelled, paused);
+                    return Ok(report);
+                }
+            }
+        }
+    }
+    result
+}
+
+/// What a run holds once it claimed its task.
+struct Claimed {
+    task_id: String,
+    lease: Lease,
+    tz: chrono_tz::Tz,
+    started: Instant,
+}
+
+/// Puts every model call of the run on the task's record before it is made.
+fn charge_to(
+    db: &Arc<Db>,
+    task_id: &str,
+    lease: &Lease,
+    fixed_clock: Option<Timestamp>,
+) -> CallCharge {
+    let (db, task_id, lease) = (Arc::clone(db), task_id.to_string(), lease.clone());
+    Arc::new(move || {
+        let now = fixed_clock.unwrap_or_else(now_now);
+        match UnitStore::new(&db).reserve_model_call(&task_id, &lease, &now) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(LlmError::budget("任务的模型调用预算已用完")),
+            Err(Error::Cancelled(why)) => Err(LlmError::cancelled(why)),
+            Err(e) => Err(LlmError::transient(format!("模型调用没有记到任务上，未发出：{e}"))),
+        }
+    })
+}
+
+/// The body of [`run_worker_core`]; `claimed` is filled as soon as the
+/// task is claimed, so an error after that point can be settled.
+#[allow(clippy::too_many_arguments)]
+fn run_claimed(
+    db: &Arc<Db>,
+    world: &World,
+    world_dir: Option<&Path>,
+    out_dir: &Path,
+    opts: WorkerOpts,
+    source: &mut dyn MailSource,
+    input: RunInput,
+    claimed: &mut Option<Claimed>,
+) -> Result<WorkerReport> {
     let started = Instant::now();
     let db_ref: &Db = db;
     // Two clocks (M1): the runtime clock is real time — leases,
@@ -297,6 +393,8 @@ pub(crate) fn run_worker_core(
     let units = UnitStore::new(db_ref);
     let log = EventLog::new(db_ref);
 
+    let run_as = of_run(input.source, world_dir, &world.persona.email);
+
     // Claim — one transition per status, never the M0 catch-all
     // reclaim (a Blocked task is not running, so `reclaim` refused
     // it; a Failed/Cancelled task is never resumed).
@@ -305,6 +403,10 @@ pub(crate) fn run_worker_core(
             let task = store
                 .get(id)?
                 .ok_or_else(|| Error::NotFound(format!("task {id} 不存在")))?;
+            if !task.status.is_terminal() {
+                let params = RunParams::load(db_ref, id)?;
+                check_change(db_ref, &task, params.as_ref(), &run_as, &now)?;
+            }
             match task.status {
                 TaskStatus::Done => return finished_report(db_ref, id, started),
                 TaskStatus::Queued => {
@@ -372,10 +474,30 @@ pub(crate) fn run_worker_core(
             (task.id, claimed.lease().unwrap())
         }
     };
+    *claimed = Some(Claimed {
+        task_id: task_id.clone(),
+        lease: lease.clone(),
+        tz,
+        started,
+    });
+    // Alive for as long as this run is. A drill's fixed clock has no
+    // real time to beat with.
+    let _heartbeat = opts.now_override.is_none().then(|| {
+        let stale_after = opts.app.as_ref().map_or(DEFAULT_LEASE_TTL_SECS, |a| {
+            a.config.tasks.watchdog_stale_after_secs
+        });
+        Heartbeat::start(db, &task_id, &lease, interval(ttl(&opts), stale_after))
+    });
     // This run's budget override (the claiming worker owns the lease,
     // so it may raise the budget it was resumed with).
     if let Some(b) = opts.max_model_calls {
         store.set_budget_leased(&task_id, &lease, b, &now)?;
+        // The resident worker applies the stored parameters' budget on its
+        // next run: it must be this one, not the one it replaced.
+        if let Some(mut p) = RunParams::load(db_ref, &task_id)?.filter(|p| p.max_model_calls != b) {
+            p.max_model_calls = b;
+            p.update(db_ref, &task_id, &now)?;
+        }
     }
     let task = store
         .get(&task_id)?
@@ -395,8 +517,66 @@ pub(crate) fn run_worker_core(
             }
         }
     }
+    // The budget holds for every attempt this run makes, not only for its
+    // steps: a tool loop, a retry or a grader stops at the task's last call.
+    // Each is recorded before it is made, so a crash gives none back.
+    let _cap = match &opts.router {
+        Some(router) => {
+            let left = match task.max_model_calls {
+                0 => None,
+                max => Some(max.saturating_sub(units.total_model_calls(&task_id)?)),
+            };
+            Some(router.charge_calls(left, charge_to(db, &task_id, &lease, opts.now_override)))
+        }
+        None => None,
+    };
+    // T02: no model, no mail source or no confirmed driver holds the
+    // task with a reason, before any step runs.
+    let have = Supplies {
+        router: opts.router.is_some(),
+        router_error: opts.router_error.as_deref(),
+        fixture_world: world_dir.is_some(),
+        real_mail: input.source == "gmail",
+    };
+    if let Some(hold) = preflight(db_ref, &task, params.as_ref(), have)? {
+        let _ = log.append_event(&task_id, &lease, "run_held", "", &hold.reason, &now);
+        store.block(&task_id, Some(&lease), hold.kind, &hold.reason, &now)?;
+        notify_task(
+            db_ref,
+            &task_id,
+            "held",
+            Priority::High,
+            &format!("任务《{}》未能开始：{}", task.title, hold.reason),
+            // Per run: being held again after a resume is news again.
+            &format!("task:{task_id}:held:{}", lease.generation),
+            tz,
+            &now,
+        );
+        let mut report = finished_report(db_ref, &task_id, started)?;
+        report.blocked = Some(hold.reason);
+        return Ok(report);
+    }
+    // The run is going ahead: record where it works before any approval
+    // can be bound to the task. A held run records nothing, so the user
+    // can still name the source.
+    let leaves_server = leaves_server(recorded(&task, params.as_ref()).as_ref(), &run_as);
+    let params = record(
+        db_ref, &task, params, &run_as, world, world_dir, input.gmail.as_ref(), out_dir, &now,
+    )?;
+    if leaves_server {
+        let note = "任务改在夹具世界上运行：之后的邮件只写入本机 outbox，不会真正发出";
+        eprintln!("提示：task {task_id} {note}");
+        let _ = log.append_event(&task_id, &lease, "source_changed", "", note, &now);
+    }
     let _ = log.append_event(&task_id, &lease, "task_started", "", "任务开始", &now);
     seed_world(db_ref, world, &now)?;
+
+    // An approval past its deadline ends here, on the record: the
+    // runners read the stored status, and one still stored as pending
+    // would be waited on forever. A drill's fixed clock expires nothing.
+    if opts.now_override.is_none() {
+        ApprovalQueue::new(db_ref).expire_due(&now)?;
+    }
 
     // P0 (approval unification): settle decided-but-unexecuted
     // approvals before dispatching any step. A decision persisted
@@ -441,7 +621,12 @@ pub(crate) fn run_worker_core(
             &opts,
             task.max_model_calls,
             source,
-            input.prompt,
+            task_instruction::of_brief(
+                db_ref,
+                &task_id,
+                input.prompt.as_deref().or(params.as_ref().and_then(|p| p.prompt.as_deref())),
+                input.source,
+            )?,
         )?,
         "meeting-invite" => {
             let spec = match &input.invite_spec {
@@ -603,16 +788,22 @@ pub(crate) fn run_worker_core(
         let used = units.total_model_calls(&task_id)?;
         let note = format!("已用 {used} 次模型调用，超出预算 {}", task.max_model_calls);
         let _ = log.append_event(&task_id, &lease, "budget_exceeded", "", &note, &now);
-        store.wait(&task_id, Some(&lease), &note, &now)?;
+        wait_for_budget(db_ref, &task, &lease, &note, &tz, &now)?;
         return Ok(report);
     }
+    let gaps = task_gaps::of_task(db_ref, &task_id)?;
     store.finish(&task_id, Some(&lease), &now)?;
+    let done = if gaps.is_empty() {
+        format!("任务《{}》已完成", task.title)
+    } else {
+        format!("任务《{}》已完成，但结果不完整：{}", task.title, gaps.join("；"))
+    };
     notify_task(
         db_ref,
         &task_id,
         "completed",
         Priority::Normal,
-        &format!("任务《{}》已完成", task.title),
+        &done,
         &format!("task:{task_id}:completed"),
         tz,
         &now,
@@ -697,7 +888,8 @@ fn run_weekly_report(
             outcome.paused = true;
             return Ok(outcome);
         }
-        if budget > 0 && units.total_model_calls(task_id)? >= budget {
+        // Only a step that calls a model needs budget left.
+        if step.step_id == "triage" && budget > 0 && units.total_model_calls(task_id)? >= budget {
             outcome.budget_stopped = true;
             return Ok(outcome);
         }
@@ -734,6 +926,7 @@ fn run_weekly_report(
                     out_dir,
                     opts.router.as_deref(),
                 )?;
+                triage_finished(&r)?;
                 outcome.model_calls += r.model_calls;
                 outcome.prompt_tokens += r.prompt_tokens;
                 outcome.completion_tokens += r.completion_tokens;
@@ -741,6 +934,7 @@ fn run_weekly_report(
                     "分诊完成：处理 {} 封，模型调用 {}",
                     r.processed, r.model_calls
                 );
+                task_gaps::record(db_ref, task_id, lease, "triage", &r.gaps(), now)?;
                 let _ = units.record_result(
                     task_id,
                     lease,
@@ -773,12 +967,14 @@ fn run_weekly_report(
                     mail_configured: true,
                 };
                 let generated = worker.generate(db_ref, world_now, tz, &CancelToken::new())?;
+                let content =
+                    task_gaps::append_to(generated.content, &task_gaps::of_task(db_ref, task_id)?);
                 units.complete_step(
                     task_id,
                     lease,
                     "gather",
                     ExecStatus::Done,
-                    &generated.content,
+                    &content,
                     now,
                 )?;
             }
@@ -918,7 +1114,8 @@ fn run_brief(
             outcome.paused = true;
             return Ok(outcome);
         }
-        if budget > 0 && units.total_model_calls(task_id)? >= budget {
+        // Only a step that calls a model needs budget left.
+        if step.step_id != "artifact" && budget > 0 && units.total_model_calls(task_id)? >= budget {
             outcome.budget_stopped = true;
             return Ok(outcome);
         }
@@ -955,6 +1152,7 @@ fn run_brief(
                     out_dir,
                     opts.router.as_deref(),
                 )?;
+                triage_finished(&r)?;
                 outcome.model_calls += r.model_calls;
                 outcome.prompt_tokens += r.prompt_tokens;
                 outcome.completion_tokens += r.completion_tokens;
@@ -962,6 +1160,7 @@ fn run_brief(
                     "分诊完成：处理 {} 封，模型调用 {}",
                     r.processed, r.model_calls
                 );
+                task_gaps::record(db_ref, task_id, lease, "triage", &r.gaps(), now)?;
                 let _ = units.record_result(
                     task_id,
                     lease,
@@ -1004,6 +1203,7 @@ fn run_brief(
                         "drill: worker terminated after gather turn".into(),
                     ));
                 }
+                let answer = task_gaps::append_to(answer, &task_gaps::of_task(db_ref, task_id)?);
                 units.complete_step(task_id, lease, "gather", ExecStatus::Done, &answer, now)?;
             }
             "artifact" => {
@@ -1089,6 +1289,19 @@ fn run_brief(
         }
     }
     Ok(outcome)
+}
+
+/// A triage that ran out of calls returns what it got to. That is not a
+/// finished step: the mail it never read would silently be missing from
+/// everything after it. The mails already sorted are kept for the next run.
+fn triage_finished(r: &hatch_triage::Receipt) -> Result<()> {
+    if r.budget_stopped {
+        return Err(Error::Model(format!(
+            "Budget: 分诊未完成（已处理 {} 封），模型调用次数用完",
+            r.processed
+        )));
+    }
+    Ok(())
 }
 
 /// Whether the task was cancelled (a control-plane action the worker

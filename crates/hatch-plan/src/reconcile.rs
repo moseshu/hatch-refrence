@@ -52,7 +52,14 @@ pub struct Unsettled {
     /// What it was: the tool and arguments, the plan step, the approval title.
     pub detail: String,
     pub since: String,
+    /// The arguments `hatch approvals settle <subject>` takes for it;
+    /// `None` when it cannot be settled as it stands.
+    pub answer: Option<&'static str>,
 }
+
+const EITHER: &str = "applied|not-applied";
+/// Still shown as running: first say its process is gone.
+const INTERRUPTED: &str = "--interrupted applied|not-applied";
 
 /// Replanning can carry the blocker forward to guard against replay.
 /// Only the current definition of the step can authorize coverage.
@@ -86,6 +93,7 @@ pub fn unsettled(db: &Db) -> Result<Vec<Unsettled>> {
                 state: format!("审批已尝试、结果未知（{}）", a.status.as_str()),
                 detail: a.title.clone(),
                 since: hatch_core::time::to_rfc3339(&a.decided_at.unwrap_or(a.created_at)),
+                answer: Some(EITHER),
             });
         }
     }
@@ -101,6 +109,7 @@ pub fn unsettled(db: &Db) -> Result<Vec<Unsettled>> {
                 state: "未执行：原操作记录缺失或损坏，无法核对步骤。请恢复原始证据，禁止重试或直接核销".into(),
                 detail: format!("{} v{} 步骤 {}，原操作 {}", claim.scope, claim.version, claim.step_id, claim.blocked_by),
                 since: String::new(),
+                answer: None,
             }),
         }
     }
@@ -133,6 +142,7 @@ pub fn unsettled(db: &Db) -> Result<Vec<Unsettled>> {
             },
             detail: format!("{tool} {args}{waiting}"),
             since: o.recorded_at.clone(),
+            answer: Some(if o.phase == "dispatching" { INTERRUPTED } else { EITHER }),
         });
     }
     // A step blocked by an action that took effect: nothing ran for it,
@@ -148,6 +158,7 @@ pub fn unsettled(db: &Db) -> Result<Vec<Unsettled>> {
             state: format!("未执行：同一操作 {named} 已在本步骤之外生效，需确认它是否已完成本步骤（只能记为 applied）"),
             detail: format!("{} v{} 步骤 {}", c.scope, c.version, c.step_id),
             since: String::new(),
+            answer: Some("applied"),
         });
     }
     for c in StepClaims::new(db).unsettled()? {
@@ -164,6 +175,10 @@ pub fn unsettled(db: &Db) -> Result<Vec<Unsettled>> {
             },
             detail: format!("{} v{} 步骤 {}", c.scope, c.version, c.step_id),
             since: String::new(),
+            answer: Some(match c.status {
+                ClaimStatus::Unknown | ClaimStatus::Awaiting => EITHER,
+                _ => INTERRUPTED,
+            }),
         });
     }
     Ok(out)

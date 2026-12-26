@@ -251,10 +251,25 @@ pub type RequestObserver = Arc<dyn Fn(Workload, &ChatRequest) + Send + Sync>;
 pub type ExchangeObserver =
     Arc<dyn Fn(Workload, &ChatRequest, &str, &Result<ChatResponse, LlmError>) + Send + Sync>;
 
+/// Called before every provider attempt of a run whose calls are accounted
+/// for outside the router. An error refuses the attempt.
+pub type CallCharge = Arc<dyn Fn() -> Result<(), LlmError> + Send + Sync>;
+
+/// What one [`CallCap`] holds the router to.
+struct Hold {
+    id: u64,
+    /// The value `used` may not pass.
+    cap: Option<u64>,
+    charge: Option<CallCharge>,
+}
+
 #[derive(Default)]
 struct CallBudget {
     /// Attempts charged to the current run's `max_calls`.
     used: u64,
+    /// Every [`CallCap`] in force, in no particular order.
+    holds: Vec<Hold>,
+    next_hold: u64,
     /// Attempts over the router's lifetime, for usage reports. Unlike
     /// `used`, never reset when an independent run begins.
     attempts: u64,
@@ -269,6 +284,11 @@ struct CallBudget {
 }
 
 impl CallBudget {
+    /// The tightest of the router's own limit and the caps in force.
+    fn limit(&self, max: Option<u64>) -> Option<u64> {
+        self.holds.iter().filter_map(|hold| hold.cap).chain(max).min()
+    }
+
     fn remaining_output(&self) -> Option<u64> {
         self.output_limit.map(|limit| {
             if self.output_final_spent { 0 } else { limit.saturating_sub(self.output_used) }
@@ -325,6 +345,20 @@ impl CallProtection<'_> {
 impl Drop for CallProtection<'_> {
     fn drop(&mut self) {
         self.router.call_budget.lock().unwrap().final_call_guards -= 1;
+    }
+}
+
+/// Bounds the attempts of one run (see [`Router::cap_calls`]) until it is
+/// dropped. Overlapping ones may end in any order.
+pub struct CallCap<'r> {
+    router: &'r Router,
+    id: u64,
+}
+
+impl Drop for CallCap<'_> {
+    fn drop(&mut self) {
+        let mut budget = self.router.call_budget.lock().unwrap_or_else(|p| p.into_inner());
+        budget.holds.retain(|hold| hold.id != self.id);
     }
 }
 
@@ -455,7 +489,9 @@ impl Router {
     /// a late call never overlaps the next run. Its answer is discarded and
     /// its attempt stays charged to the run that made it.
     pub fn begin_independent_run(&self) -> Result<(), LlmError> {
-        let busy = |b: &CallBudget| b.final_call_guards > 0 || b.in_flight > 0 || b.output_in_flight > 0;
+        let busy = |b: &CallBudget| {
+            b.final_call_guards > 0 || b.in_flight > 0 || b.output_in_flight > 0 || !b.holds.is_empty()
+        };
         let refused = || {
             LlmError::permanent("上一次运行仍在进行（有在途调用或预留的最后一次调用），不能开始新的独立运行")
         };
@@ -479,9 +515,41 @@ impl Router {
 
     pub fn wrapup_due(&self) -> bool {
         let budget = self.call_budget.lock().unwrap();
-        let calls = self.max_calls.map(|max| max.saturating_sub(budget.used));
+        let calls = budget.limit(self.max_calls).map(|max| max.saturating_sub(budget.used));
         calls != Some(0) && budget.remaining_output() != Some(0)
             && (calls == Some(1) || budget.output_wrapup_due())
+    }
+
+    /// Allow at most `calls` more attempts while the returned guard is held:
+    /// what one run has left of a budget that outlives the router (a durable
+    /// task's). Checked before every attempt like the router's own limit, so
+    /// tool loops, retries, fallbacks and auxiliary workloads all count. A
+    /// tighter limit already in force stays in force.
+    pub fn cap_calls(&self, calls: u64) -> CallCap<'_> {
+        self.hold(Some(calls), None)
+    }
+
+    /// Like [`Router::cap_calls`], and `charge` runs before every attempt:
+    /// a call that was not accounted for is not made, so a process that
+    /// dies at any point has never made more calls than it recorded.
+    /// `calls` = `None` only accounts.
+    pub fn charge_calls(&self, calls: Option<u64>, charge: CallCharge) -> CallCap<'_> {
+        self.hold(calls, Some(charge))
+    }
+
+    fn hold(&self, calls: Option<u64>, charge: Option<CallCharge>) -> CallCap<'_> {
+        let mut budget = self.call_budget.lock().unwrap();
+        let id = budget.next_hold;
+        budget.next_hold += 1;
+        let cap = calls.map(|calls| budget.used.saturating_add(calls));
+        budget.holds.push(Hold { id, cap, charge });
+        CallCap { router: self, id }
+    }
+
+    /// Whether the caller holds a [`CallCap`] with a limit: it decides
+    /// itself what happens when the calls run out.
+    pub fn capped(&self) -> bool {
+        self.call_budget.lock().unwrap().holds.iter().any(|hold| hold.cap.is_some())
     }
 
     /// Maximum model request attempts for this router, including retries.
@@ -564,22 +632,54 @@ impl Router {
         final_call: bool,
         auxiliary: bool,
     ) -> Result<InFlight<'_>, LlmError> {
+        let (attempt, charges, took_final) = self.admit(req, final_call, auxiliary)?;
+        // Outside the lock: a charge may wait for a database.
+        for charge in charges {
+            if let Err(error) = charge() {
+                let mut budget = self.call_budget.lock().unwrap();
+                budget.used -= 1;
+                budget.attempts -= 1;
+                if budget.output_limit.is_some() && !auxiliary {
+                    budget.output_in_flight -= u64::from(req.max_tokens.expect("bounded attempt"));
+                }
+                if took_final {
+                    budget.output_final_spent = false;
+                }
+                return Err(error);
+            }
+        }
+        Ok(attempt)
+    }
+
+    /// Reserve everything the attempt may use. Also returns what to charge
+    /// it to, and whether it took the one final answer the output allowance
+    /// keeps back.
+    fn admit(
+        &self,
+        req: &mut ChatRequest,
+        final_call: bool,
+        auxiliary: bool,
+    ) -> Result<(InFlight<'_>, Vec<CallCharge>, bool), LlmError> {
         let mut budget = self.call_budget.lock().unwrap();
-        if let Some(max) = self.max_calls {
+        let limit = budget.limit(self.max_calls);
+        if let Some(max) = limit {
             if !budget.allows(max, final_call) {
                 return Err(LlmError::budget(format!("call budget of {max} exhausted")));
             }
         }
+        let mut took_final = false;
         if let Some(left) = budget.remaining_output().filter(|_| !auxiliary) {
             let protected = budget.final_call_guards > 0 && !final_call;
             let reserve = if protected { budget.reserve() } else { 0 };
             let available = left.saturating_sub(budget.output_in_flight).saturating_sub(reserve);
             let cap = available.min(u64::from(req.max_tokens.unwrap_or(u32::MAX)));
-            if cap == 0 || (final_call && self.max_calls.is_none() && !budget.output_wrapup_due()) {
+            if cap == 0 || (final_call && limit.is_none() && !budget.output_wrapup_due()) {
                 return Err(LlmError::budget("output token budget exhausted"));
             }
+            // Not set yet, or nothing would have been left to give out.
             if final_call && budget.output_wrapup_due() {
                 budget.output_final_spent = true;
+                took_final = true;
             }
             req.max_tokens = Some(cap as u32);
             budget.output_in_flight += cap;
@@ -587,7 +687,8 @@ impl Router {
         budget.used += 1;
         budget.attempts += 1;
         budget.in_flight += 1;
-        Ok(InFlight { router: self })
+        let charges = budget.holds.iter().filter_map(|hold| hold.charge.clone()).collect();
+        Ok((InFlight { router: self }, charges, took_final))
     }
 
     /// Protect the last attempt of a bounded router from ordinary calls,
@@ -768,7 +869,8 @@ impl Router {
             return Ok(false);
         };
         let budget_allows_retry = || {
-            self.max_calls.is_none_or(|max| self.call_budget.lock().unwrap().allows(max, false))
+            let budget = self.call_budget.lock().unwrap();
+            budget.limit(self.max_calls).is_none_or(|max| budget.allows(max, false))
         };
         if delay > MAX_RETRY_AFTER
             || retried
@@ -1105,14 +1207,14 @@ impl Router {
 
     pub fn budget_exhausted(&self) -> bool {
         let budget = self.call_budget.lock().unwrap();
-        self.max_calls.is_some_and(|max| budget.used >= max)
+        budget.limit(self.max_calls).is_some_and(|max| budget.used >= max)
             || budget.remaining_output() == Some(0)
     }
 
     /// Remaining provider attempts across all workloads and turns.
     pub fn remaining_calls(&self) -> Option<u64> {
-        self.max_calls
-            .map(|limit| limit.saturating_sub(self.call_budget.lock().unwrap().used))
+        let budget = self.call_budget.lock().unwrap();
+        budget.limit(self.max_calls).map(|limit| limit.saturating_sub(budget.used))
     }
 
     /// Per-workload cache stats from successful calls only (see

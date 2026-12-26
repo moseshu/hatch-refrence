@@ -12,11 +12,10 @@
 //!
 //! The turn itself reuses the durable-turn bookkeeping
 //! ([`task_turn`]): a kill mid-turn resumes from the recorded
-//! decision instead of re-deciding. The scripted model is the
-//! stand-in for a real model: it opens the first URL in the goal
-//! and answers from the fetched page — it never knows the fact in
-//! advance, so the acceptance page is genuinely read, not baked in.
+//! decision instead of re-deciding. The turn always runs on the
+//! router the caller supplies; there is no scripted fallback here.
 
+use super::task_instruction::of_task;
 use super::task_plan_mirror::fail_task;
 use super::task_react_turn::run_react_turn;
 use super::task_run_params::RunParams;
@@ -125,7 +124,8 @@ pub(crate) fn run_react(
             outcome.paused = true;
             return Ok(outcome);
         }
-        if budget > 0 && units.total_model_calls(task_id)? >= budget {
+        // Only a step that calls a model needs budget left.
+        if step.step_id == "gather" && budget > 0 && units.total_model_calls(task_id)? >= budget {
             outcome.budget_stopped = true;
             return Ok(outcome);
         }
@@ -141,9 +141,15 @@ pub(crate) fn run_react(
         units.start_step(task_id, lease, &step.step_id, now)?;
         match step.step_id.as_str() {
             "gather" => {
-                let prompt = params.and_then(|p| p.prompt.clone()).unwrap_or_else(|| {
+                let given = params.and_then(|p| p.prompt.as_deref());
+                let prompt = of_task(db_ref, task_id, given)?.unwrap_or_else(|| {
                     format!("调研：{}", store.get(task_id).ok().flatten().map(|t| t.title).unwrap_or_default())
                 });
+                // The worker's preflight already held a task without a
+                // model; this keeps the runner honest on its own.
+                let router = opts.router.as_deref().ok_or_else(|| {
+                    Error::Config("react 步骤需要真实模型，没有可用的路由".into())
+                })?;
                 let caps = params.map(ReactCaps::from_params).unwrap_or_default();
                 let (answer, calls, prompt_tokens, completion_tokens) = run_react_turn(
                     db,
@@ -152,7 +158,7 @@ pub(crate) fn run_react(
                     now,
                     tz,
                     opts.kill,
-                    opts.router.as_deref(),
+                    router,
                     // Browser tools join the turn when the app has a
                     // broker (`[browser]` enabled); drills without an
                     // app keep the fetch-only registry.

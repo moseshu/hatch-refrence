@@ -9,7 +9,57 @@ use hatch_core::time::{to_rfc3339, Timestamp};
 use hatch_core::{Error, Result};
 use hatch_store::{params, DbResultExt};
 
+/// How the note about a failed branch starts, whatever the reason.
+fn gap_prefix(step: &str) -> String {
+    format!("分支 {step} 失败（")
+}
+
+/// A step delegated again is open again: the earlier failure is history,
+/// and the parent no longer lacks the step for it. Part of the transaction
+/// that adds the new child, so nobody reads the failure as still standing.
+/// A step the task does itself keeps its failure, whatever its name: another
+/// child says nothing about what that step did.
+pub(super) fn reopen_step(
+    c: &hatch_store::Connection,
+    parent_task: &str,
+    step_id: &str,
+    ts: &str,
+) -> Result<()> {
+    c.execute(
+        "UPDATE task_steps SET status = 'pending', output = '', failure_kind = '', updated_at = ?3 WHERE task_id = ?1 AND step_id = ?2 AND status = 'failed' AND tool = 'delegate.child'",
+        params![parent_task, step_id, ts],
+    )
+    .db()?;
+    let replaced = c
+        .execute(
+            "UPDATE task_delegations SET status = 'superseded', updated_at = ?3 WHERE parent_task = ?1 AND step_id = ?2 AND status = 'failed'",
+            params![parent_task, step_id, ts],
+        )
+        .db()?;
+    if replaced > 0 {
+        // A parent that stopped to ask what to do about the failure has its
+        // answer: it waits for the new child now, however that one ends.
+        c.execute(
+            "UPDATE tasks SET status = 'queued', blocked_kind = '', error = '', updated_at = ?2 WHERE id = ?1 AND status = 'blocked' AND blocked_kind = 'verification'",
+            params![parent_task, ts],
+        )
+        .db()?;
+    }
+    let (mut ctx, has_ctx) = load_context(c, parent_task)?;
+    let noted = ctx.open_items.len();
+    let prefix = gap_prefix(step_id);
+    ctx.open_items.retain(|item| !item.starts_with(&prefix));
+    if ctx.open_items.len() < noted {
+        save_context(c, &ctx, has_ctx, ts)?;
+    }
+    Ok(())
+}
+
 impl<'a> DelegationStore<'a> {
+    /// Settle every failed branch by its failure kind. A failure whose
+    /// step was delegated again since is only history: the later child
+    /// answers for the step, whatever the earlier one failed of. (`spawn`
+    /// marks it so; rows written before it did are marked here.)
     pub fn handle_failed(
         &self,
         parent_task: &str,
@@ -17,8 +67,13 @@ impl<'a> DelegationStore<'a> {
         now: &Timestamp,
     ) -> Result<FailureReport> {
         let mut report = FailureReport::default();
-        for d in self.list_for_parent(parent_task)? {
+        let all = self.list_for_parent(parent_task)?;
+        for (i, d) in all.iter().enumerate() {
             if d.status != DelegationStatus::Failed {
+                continue;
+            }
+            if all[i + 1..].iter().any(|later| later.step_id == d.step_id) {
+                self.supersede(&d.child_task, now)?;
                 continue;
             }
             match d.failure_kind.as_str() {
@@ -33,12 +88,12 @@ impl<'a> DelegationStore<'a> {
                         report.respawned.push(new.child_task);
                     } else {
                         report.failed_branches.push(d.step_id.clone());
-                        self.record_gap(parent_task, &d, "暂时失败但重试已用完", lease, now)?;
+                        self.record_gap(parent_task, d, "暂时失败但重试已用完", lease, now)?;
                     }
                 }
                 "permanent" => {
                     report.failed_branches.push(d.step_id.clone());
-                    self.record_gap(parent_task, &d, "永久失败", lease, now)?;
+                    self.record_gap(parent_task, d, "永久失败", lease, now)?;
                 }
                 _ => {
                     report.blocked_reason = Some(format!(
@@ -67,7 +122,7 @@ impl<'a> DelegationStore<'a> {
         let ts = to_rfc3339(now);
         let parent = parent_task.to_string();
         let step = delegation.step_id.clone();
-        let note = format!("分支 {step} 失败（{reason}），其余分支的结果已合并");
+        let note = format!("{}{reason}），其余分支的结果已合并", gap_prefix(&step));
         let lease = lease.cloned();
         self.db.transaction(|c| {
             let (mut ctx, has_ctx) = load_context(c, &parent)?;
@@ -102,42 +157,77 @@ impl<'a> DelegationStore<'a> {
 
     /// Re-spawn one failed branch: the old delegation is superseded
     /// (kept for audit) and a fresh child takes the same step, kind,
-    /// title and budget. Every other branch is untouched.
+    /// title and budget. Every other branch is untouched. A step that
+    /// already has a live child keeps it, exactly as it is.
     pub fn respawn_branch(
         &self,
         parent_task: &str,
         step_id: &str,
         now: &Timestamp,
     ) -> Result<Delegation> {
-        let old = self
-            .list_for_parent(parent_task)?
-            .into_iter()
-            .find(|d| d.step_id == step_id && d.status == DelegationStatus::Failed)
-            .ok_or_else(|| {
-                Error::NotFound(format!("no failed delegation for {parent_task}/{step_id}"))
-            })?;
-        let child = crate::store::TaskStore::new(self.db)
-            .get(&old.child_task)?
-            .ok_or_else(|| Error::NotFound(format!("child {} not found", old.child_task)))?;
-        let ts = to_rfc3339(now);
+        // One transaction: a new child without its parameters would never run.
+        self.db.transaction(|_| {
+            let old = self
+                .list_for_parent(parent_task)?
+                .into_iter()
+                .rfind(|d| d.step_id == step_id && d.status == DelegationStatus::Failed)
+                .ok_or_else(|| {
+                    Error::NotFound(format!("no failed delegation for {parent_task}/{step_id}"))
+                })?;
+            let child = crate::store::TaskStore::new(self.db)
+                .get(&old.child_task)?
+                .ok_or_else(|| Error::NotFound(format!("child {} not found", old.child_task)))?;
+            self.supersede(&old.child_task, now)?;
+            if let Some(live) = self.live_for_step(parent_task, step_id)? {
+                return Ok(live);
+            }
+            let new = self.spawn(
+                parent_task,
+                step_id,
+                ChildSpec::new(
+                    &child.kind,
+                    &child.title,
+                    &child.owner,
+                    child.max_model_calls,
+                ),
+                now,
+            )?;
+            // It is asked the same: the goal and its limits go along, what the
+            // failed run found does not.
+            let contexts = crate::context::TaskContextStore::new(self.db);
+            if let Some(asked) = contexts.load(&old.child_task)? {
+                let context = crate::context::TaskContext {
+                    task_id: new.child_task.clone(),
+                    goal: asked.goal,
+                    constraints: asked.constraints,
+                    ..Default::default()
+                };
+                contexts.save(&context, now)?;
+            }
+            // The re-run keeps the branch's execution parameters (driver,
+            // source, world): without them the resident worker skips the
+            // new child and the parent would wait for it forever.
+            self.db
+                .conn()
+                .execute(
+                    "INSERT OR IGNORE INTO task_run_params(task_id, payload_hash, params_json, created_at, updated_at) \
+                     SELECT ?1, payload_hash, params_json, ?3, ?3 FROM task_run_params WHERE task_id = ?2",
+                    params![new.child_task, old.child_task, to_rfc3339(now)],
+                )
+                .db()?;
+            Ok(new)
+        })
+    }
+
+    fn supersede(&self, child_task: &str, now: &Timestamp) -> Result<()> {
         self.db
             .conn()
             .execute(
                 "UPDATE task_delegations SET status = 'superseded', updated_at = ?2 WHERE child_task = ?1",
-                params![old.child_task, ts],
+                params![child_task, to_rfc3339(now)],
             )
             .db()?;
-        self.spawn(
-            parent_task,
-            step_id,
-            ChildSpec::new(
-                &child.kind,
-                &child.title,
-                &child.owner,
-                child.max_model_calls,
-            ),
-            now,
-        )
+        Ok(())
     }
 
     /// Cancel every non-terminal child of a parent, recursively, and

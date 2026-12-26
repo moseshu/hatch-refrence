@@ -94,6 +94,6 @@ mod tests {
         assert_eq!(run.user_email, "user@example.com");
         assert_eq!(run.user_name, "user@example.com");
         assert_eq!(run.title, "简报：最近邮件");
-        assert!(run.prompt.contains("简报"));
+        assert_eq!(run.prompt, None, "没有给出的指令不由默认值顶替");
     }
 }

@@ -326,6 +326,7 @@ fn worker_resume_settles_decided_approval() {
         now_override: Some(now),
         kill: KillPoint::None,
         router: None,
+        router_error: None,
         app: Some(Arc::clone(&app)),
         max_model_calls: None,
     };

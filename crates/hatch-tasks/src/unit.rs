@@ -167,6 +167,14 @@ pub(crate) fn result_row(r: &hatch_store::Row) -> hatch_store::rusqlite::Result<
     })
 }
 
+/// The step id of the calls a run made that no unit has recorded yet.
+const USAGE_STEP: &str = "usage";
+
+/// The run those calls belong to. Every claim has its own generation.
+fn run_origin(lease: &Lease) -> String {
+    format!("run:{}", lease.generation)
+}
+
 pub struct UnitStore<'a> {
     db: &'a Db,
 }
@@ -206,6 +214,58 @@ impl<'a> UnitStore<'a> {
             )
             .db()?;
         Ok(total as u64)
+    }
+
+    /// Record one model call of the run holding `lease`, before the call
+    /// is made: a process that dies at any later point has it on record.
+    /// Returns false, and records nothing, once the task's budget is spent.
+    /// A run that no longer holds the task (cancelled, paused, taken over)
+    /// gets [`Error::Cancelled`]: it has no business calling a model.
+    ///
+    /// The run's calls stay on a finished unit under a step id of their
+    /// own, which no step ever resumes from, until [`Self::finish_unit`]
+    /// moves them to the unit that used them. The task's total counts each
+    /// call once throughout.
+    pub fn reserve_model_call(&self, task_id: &str, lease: &Lease, now: &Timestamp) -> Result<bool> {
+        let (run, ts) = (run_origin(lease), to_rfc3339(now));
+        self.db.transaction(|c| {
+            let holds: bool = c
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM tasks WHERE id = ?1 AND status = 'running' AND lease_owner = ?2 AND lease_generation = ?3)",
+                    params![task_id, lease.owner, lease.generation as i64],
+                    |r| r.get(0),
+                )
+                .db()?;
+            if !holds {
+                return Err(Error::Cancelled(format!(
+                    "task {task_id} 已取消、暂停或被接管，不再调用模型"
+                )));
+            }
+            let allowed: bool = c
+                .query_row(
+                    "SELECT max_model_calls = 0 OR max_model_calls > (SELECT COALESCE(SUM(model_calls), 0) FROM task_units WHERE task_id = ?1) FROM tasks WHERE id = ?1",
+                    params![task_id],
+                    |r| r.get(0),
+                )
+                .db()?;
+            if !allowed {
+                return Ok(false);
+            }
+            let known = c
+                .execute(
+                    "UPDATE task_units SET model_calls = model_calls + 1, updated_at = ?4 WHERE task_id = ?1 AND step_id = ?2 AND origin = ?3",
+                    params![task_id, USAGE_STEP, run, ts],
+                )
+                .db()?;
+            if known == 0 {
+                c.execute(
+                    "INSERT INTO task_units(task_id, unit_seq, step_id, calls_json, status, model_calls, tool_calls, created_at, updated_at, origin) SELECT ?1, COALESCE(MAX(unit_seq), 0) + 1, ?2, '[]', ?5, 1, 0, ?4, ?4, ?3 FROM task_units WHERE task_id = ?1",
+                    params![task_id, USAGE_STEP, run, ts, ExecStatus::Done.as_str()],
+                )
+                .db()?;
+            }
+            Ok(true)
+        })
     }
 
     /// The lease guard, inside a transaction: proves the caller still
@@ -342,6 +402,8 @@ impl<'a> UnitStore<'a> {
 
     /// Parameters are the unit's identity, its final status, and the
     /// turn's usage counts; see `record_result` for the same judgement.
+    /// Model calls this adds to the unit come out of the ones the run
+    /// reserved, so they are not counted twice.
     #[allow(clippy::too_many_arguments)]
     pub fn finish_unit(
         &self,
@@ -356,6 +418,11 @@ impl<'a> UnitStore<'a> {
         let ts = to_rfc3339(now);
         self.db.transaction(|c| {
             Self::guard(c, task_id, lease, &ts)?;
+            c.execute(
+                "UPDATE task_units SET model_calls = MAX(0, model_calls - MAX(0, ?5 - (SELECT u.model_calls FROM task_units u WHERE u.task_id = ?1 AND u.unit_seq = ?2))) WHERE task_id = ?1 AND step_id = ?3 AND origin = ?4 AND EXISTS(SELECT 1 FROM task_units u WHERE u.task_id = ?1 AND u.unit_seq = ?2)",
+                params![task_id, unit_seq, USAGE_STEP, run_origin(lease), model_calls as i64],
+            )
+            .db()?;
             c.execute(
                 "UPDATE task_units SET status = ?3, model_calls = ?4, tool_calls = ?5, updated_at = ?6 WHERE task_id = ?1 AND unit_seq = ?2",
                 params![task_id, unit_seq, status.as_str(), model_calls as i64, tool_calls as i64, ts],

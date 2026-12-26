@@ -14,11 +14,12 @@
 //! regardless of field order). A repeated idempotency key with a
 //! different hash is a conflict, not a silent duplicate.
 
+use super::task_driver::Driver;
 use super::task_run_params_gmail::{default_title, parse_invite, InviteParams};
 use crate::commands::task_kinds::is_known_kind;
 use hatch_core::{Error, Result};
 use hatch_store::Db;
-use hatch_tasks::{RunParamsRecord, TaskRunParams};
+use hatch_tasks::{CreateOutcome, RunParamsRecord, TaskRunParams, TaskStore};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -74,6 +75,11 @@ pub struct RunParams {
     /// does not validate the mode.
     #[serde(default)]
     pub mode: String,
+    /// Who drives the model steps (T02, see `task_driver`). `None` =
+    /// a row stored before the driver was recorded; it is never
+    /// silently upgraded to `live`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub driver: Option<Driver>,
     /// Bounded-ReAct caps (P1, §6.1: every step limits model calls,
     /// tool calls and time). 0 = the runner default (6 / 20 / 300).
     #[serde(default)]
@@ -92,15 +98,15 @@ fn default_source() -> String {
     "fixture".to_string()
 }
 
-fn default_timezone() -> String {
+pub(crate) fn default_timezone() -> String {
     "Asia/Shanghai".to_string()
 }
 
-fn default_gmail_query() -> String {
+pub(crate) fn default_gmail_query() -> String {
     "is:unread".to_string()
 }
 
-fn default_gmail_max() -> u64 {
+pub(crate) fn default_gmail_max() -> u64 {
     10
 }
 
@@ -183,6 +189,13 @@ impl RunParams {
         // dispatching (parsed in `task_routing`).
         let (mode, react_max_steps, react_max_tool_calls, react_timeout_secs) =
             crate::commands::task_routing::parse_mode_caps(body)?;
+        // T02: a new task always records its driver. `live` unless the
+        // offline script is asked for by name.
+        let driver = match body.get("driver") {
+            None | Some(serde_json::Value::Null) => Driver::Live,
+            Some(v) => Driver::parse(v.as_str().unwrap_or_default())?,
+        };
+        driver.check(&kind, source, world.is_some())?;
         let title = body
             .get("title")
             .and_then(|v| v.as_str())
@@ -229,10 +242,39 @@ impl RunParams {
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0),
             mode,
+            driver: Some(driver),
             react_max_steps,
             react_max_tool_calls,
             react_timeout_secs,
         })
+    }
+
+    /// A key first used before the driver was recorded has a stored
+    /// hash without that field. The same submission repeated after the
+    /// upgrade is still a duplicate, not a conflict: the stored row
+    /// (and its undecided driver) stays exactly as it is.
+    pub fn settle_conflict(&self, db: &Db, outcome: CreateOutcome) -> Result<CreateOutcome> {
+        let CreateOutcome::Conflict { existing_id } = &outcome else {
+            return Ok(outcome);
+        };
+        if self.driver != Some(Driver::Live) || !self.stored_without_driver(db, existing_id)? {
+            return Ok(outcome);
+        }
+        match TaskStore::new(db).get(existing_id)? {
+            Some(task) => Ok(CreateOutcome::Duplicate(task)),
+            None => Ok(outcome),
+        }
+    }
+
+    /// Whether `task_id` stores the hash these parameters had before the
+    /// driver was recorded.
+    pub(crate) fn stored_without_driver(&self, db: &Db, task_id: &str) -> Result<bool> {
+        let before = RunParams {
+            driver: None,
+            ..self.clone()
+        };
+        let stored = TaskRunParams::new(db).get(task_id)?;
+        Ok(stored.map(|r| r.payload_hash) == Some(before.payload_hash()?))
     }
 
     /// Canonical JSON for storage + hashing. Keys sort (serde_json
@@ -286,6 +328,24 @@ impl RunParams {
         let json = self.to_canonical_json()?;
         TaskRunParams::new(db).save(task_id, &hash, &json, now)?;
         Ok(hash)
+    }
+
+    /// Store changed parameters of an existing task. The stored hash
+    /// identifies what the user submitted; it stays, so submitting the
+    /// same thing again still finds this task.
+    pub(crate) fn update(
+        &self,
+        db: &Db,
+        task_id: &str,
+        now: &hatch_core::time::Timestamp,
+    ) -> Result<()> {
+        let store = TaskRunParams::new(db);
+        let hash = match store.get(task_id)? {
+            Some(r) => r.payload_hash,
+            None => self.payload_hash()?,
+        };
+        store.save(task_id, &hash, &self.to_canonical_json()?, now)?;
+        Ok(())
     }
 
 }

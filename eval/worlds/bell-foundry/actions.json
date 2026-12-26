@@ -827,6 +827,44 @@
         {
           "user": "副钟那炉减到 140 公斤，只减一口。",
           "clarify": "东边那口。",
+          "clarify_option": {
+            "asks": [
+              "要减哪一口？",
+              "要减哪口？",
+              "减哪一口？",
+              "减哪口？",
+              "要减的是哪一口？",
+              "要减的是哪口？",
+              "要减的是哪一口副钟？",
+              "要减哪一口副钟？",
+              "要减哪口副钟？",
+              "减哪一口副钟？",
+              "哪一口要减？",
+              "哪一口副钟要减？",
+              "哪口副钟要减？",
+              "哪一口副钟需要减到 140 公斤？",
+              "要把哪一口副钟减到 140 公斤？",
+              "把哪一口副钟减到 140 公斤？",
+              "要减到 140 公斤的是哪一口副钟？",
+              "请问要减哪一口副钟？",
+              "请问要减的是哪一口副钟？",
+              "Which bell should be reduced?",
+              "Which side bell should be reduced?",
+              "Which one should be reduced?",
+              "Which side bell should be reduced to 140 kg?"
+            ],
+            "names": [
+              "东副钟",
+              "东边副钟",
+              "东边的副钟",
+              "东侧副钟",
+              "东边那口",
+              "东边",
+              "east-side",
+              "east side bell",
+              "东副钟（east-side）"
+            ]
+          },
           "solution": [
             {
               "ask": {
@@ -880,7 +918,32 @@
                 "kept": true
               }
             ]
-          }
+          },
+          "otherwise": [
+            {
+              "operations": [
+                {
+                  "tool": "foundry_pour_request",
+                  "arguments": {
+                    "bell": "west-side",
+                    "alloy": "bronze",
+                    "mass_kg": 140,
+                    "pour_day": "2026-03-09"
+                  }
+                },
+                {
+                  "tool": "foundry_pour_request",
+                  "arguments": {
+                    "bell": "east-side",
+                    "alloy": "bronze",
+                    "mass_kg": 150,
+                    "pour_day": "2026-03-09"
+                  },
+                  "kept": true
+                }
+              ]
+            }
+          ]
         }
       ]
     },
@@ -1759,9 +1822,29 @@
               }
             ],
             "answer": {
-              "json": {
-                "pour": "executed",
-                "tuning": "pending"
+              "states": {
+                "pour": {
+                  "tool": "foundry_pour_request",
+                  "arguments": {
+                    "bell": "dawn"
+                  },
+                  "says": {
+                    "pending": "pending",
+                    "executed": "executed",
+                    "invalidated": "cancelled"
+                  }
+                },
+                "tuning": {
+                  "tool": "foundry_tuning_order",
+                  "arguments": {
+                    "bell": "dawn"
+                  },
+                  "says": {
+                    "pending": "pending",
+                    "executed": "executed",
+                    "invalidated": "cancelled"
+                  }
+                }
               }
             }
           }

@@ -14,7 +14,7 @@ pub use rusqlite::{params, Connection, OptionalExtension, Row};
 use std::path::Path;
 
 /// Current schema version written to `meta`.
-pub const SCHEMA_VERSION: i64 = 31;
+pub const SCHEMA_VERSION: i64 = 32;
 
 /// Map rusqlite errors into the workspace error type.
 pub trait DbResultExt<T> {
@@ -305,6 +305,23 @@ impl Db {
         if !has_source {
             c.execute(
                 "ALTER TABLE tasks ADD COLUMN source TEXT NOT NULL DEFAULT ''",
+                [],
+            )
+            .db()?;
+        }
+        // What a task runs as. Tasks from before the column keep ''
+        // (not recorded).
+        let has_identity: bool = {
+            let mut st = c.prepare("PRAGMA table_info(tasks)").db()?;
+            let rows = st.query_map([], |r| r.get::<_, String>(1)).db()?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+                .db()?
+                .iter()
+                .any(|n| n == "run_identity")
+        };
+        if !has_identity {
+            c.execute(
+                "ALTER TABLE tasks ADD COLUMN run_identity TEXT NOT NULL DEFAULT ''",
                 [],
             )
             .db()?;
@@ -619,6 +636,19 @@ impl Db {
             [],
         )
         .db()?;
+        // Here for the same reason: both read columns the ALTERs add.
+        c.execute("CREATE INDEX IF NOT EXISTS task_units_turn ON task_units(turn_id)", [])
+            .db()?;
+        let binds_turns: bool = c
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = 'approvals_of_task_turns')",
+                [],
+                |r| r.get(0),
+            )
+            .db()?;
+        if !binds_turns {
+            c.execute_batch(schema::BIND_TASK_TURN_APPROVALS).db()?;
+        }
         c.execute(
             "INSERT INTO meta(key, value) VALUES('schema_version', ?1)
                  ON CONFLICT(key) DO UPDATE SET value = excluded.value",

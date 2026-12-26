@@ -62,7 +62,7 @@ impl ReconcileReport {
     }
 }
 
-const COLS: &str = "id, kind, title, owner, parent_task, status, retries, max_retries, last_heartbeat, idempotency_key, error, created_at, updated_at, finished_at, lease_owner, lease_generation, lease_ttl_secs, lease_expires_at, blocked_kind, plan_id, plan_version, max_model_calls, source";
+const COLS: &str = "id, kind, title, owner, parent_task, status, retries, max_retries, last_heartbeat, idempotency_key, error, created_at, updated_at, finished_at, lease_owner, lease_generation, lease_ttl_secs, lease_expires_at, blocked_kind, plan_id, plan_version, max_model_calls, source, run_identity";
 
 fn row(r: &hatch_store::Row) -> hatch_store::rusqlite::Result<Task> {
     Ok(Task {
@@ -89,6 +89,7 @@ fn row(r: &hatch_store::Row) -> hatch_store::rusqlite::Result<Task> {
         plan_version: r.get::<_, i64>(20)? as u64,
         max_model_calls: r.get::<_, i64>(21)? as u64,
         source: r.get(22)?,
+        run_identity: r.get(23)?,
     })
 }
 
@@ -311,6 +312,18 @@ impl<'a> TaskStore<'a> {
             .execute(
                 "UPDATE tasks SET source = ?2, updated_at = ?3 WHERE id = ?1",
                 params![id, source, to_rfc3339(now)],
+            )
+            .db()?;
+        Ok(())
+    }
+
+    /// Record what the task runs as (see `Task::run_identity`).
+    pub fn set_run_identity(&self, id: &str, identity: &str, now: &Timestamp) -> Result<()> {
+        self.db
+            .conn()
+            .execute(
+                "UPDATE tasks SET run_identity = ?2, updated_at = ?3 WHERE id = ?1",
+                params![id, identity, to_rfc3339(now)],
             )
             .db()?;
         Ok(())
@@ -783,15 +796,25 @@ impl<'a> TaskStore<'a> {
 
     /// blocked(paused) → queued (P0 product closed loop): the user
     /// resumes a paused task, so the resident worker may claim it
-    /// again via `start`. Only a pause is resumable this way — a
+    /// again via `start`. A task held for a model or for a driver
+    /// confirmation (T02), or one that stopped for a human
+    /// (`missing_info`), resumes the same way: the user says it was
+    /// dealt with. Nothing else does — a
     /// task blocked on an approval waits for the approval, not for
     /// a resume, and claiming it early would just re-request the
     /// same approval. Refused otherwise (including terminal tasks).
     pub fn resume(&self, id: &str, note: &str, now: &Timestamp) -> Result<Task> {
         let task = self.load(id)?;
-        if task.status != TaskStatus::Blocked || task.blocked_kind != BlockedKind::Paused {
+        let resumable = matches!(
+            task.blocked_kind,
+            BlockedKind::Paused
+                | BlockedKind::Model
+                | BlockedKind::Confirm
+                | BlockedKind::MissingInfo
+        );
+        if task.status != TaskStatus::Blocked || !resumable {
             return Err(Error::Invalid(format!(
-                "task {} 处于 {}（{}），不能恢复（只有用户暂停的任务可以恢复）",
+                "task {} 处于 {}（{}），不能恢复（只有用户暂停、等待模型、等待确认或等待人工处理的任务可以恢复）",
                 task.id,
                 task.status.as_str(),
                 task.blocked_kind.as_str(),
@@ -807,6 +830,23 @@ impl<'a> TaskStore<'a> {
         )
     }
 
+    /// waiting → queued with a larger model-call budget: the user lets a
+    /// task that spent its budget go on. Control plane, no lease.
+    pub fn requeue_with_budget(
+        &self,
+        id: &str,
+        max_model_calls: u64,
+        note: &str,
+        now: &Timestamp,
+    ) -> Result<Task> {
+        self.db.transaction(|_| {
+            let task = self.load(id)?;
+            self.must_be(&task, &[TaskStatus::Waiting], "提高预算")?;
+            self.set_budget(id, max_model_calls, now)?;
+            self.transition(id, TaskStatus::Queued, None, None, note, now)
+        })
+    }
+
     /// Refresh the heartbeat of a running task: proof its owner is alive,
     /// and extend the lease expiry by the stored TTL. Only the lease
     /// holder may heartbeat — a stale owner gets `Err`. Expiry alone
@@ -815,6 +855,9 @@ impl<'a> TaskStore<'a> {
     /// Only `running` tasks heartbeat; a queued task never started and a
     /// waiting / blocked one is paused by design. D7 owns live heartbeat
     /// updates and liveness probing; D6 only stores the field.
+    /// A beat never moves the clock back: a runner that beats with the
+    /// time it was claimed at must not undo a fresher beat (the
+    /// timestamps are fixed-width, so MAX is the later one).
     pub fn heartbeat(&self, id: &str, lease: &Lease, now: &Timestamp) -> Result<Task> {
         let task = self.load(id)?;
         if task.status != TaskStatus::Running {
@@ -829,7 +872,7 @@ impl<'a> TaskStore<'a> {
             .db
             .conn()
             .execute(
-                "UPDATE tasks SET last_heartbeat = ?2, lease_expires_at = ?3, updated_at = ?2 WHERE id = ?1 AND status = 'running' AND lease_owner = ?4 AND lease_generation = ?5",
+                "UPDATE tasks SET last_heartbeat = MAX(last_heartbeat, ?2), lease_expires_at = MAX(lease_expires_at, ?3), updated_at = MAX(updated_at, ?2) WHERE id = ?1 AND status = 'running' AND lease_owner = ?4 AND lease_generation = ?5",
                 params![id, to_rfc3339(now), expires, lease.owner, lease.generation as i64],
             )
             .db()?;

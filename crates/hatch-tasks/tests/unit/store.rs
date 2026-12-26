@@ -246,6 +246,24 @@ fn set_budget_guards_running_and_terminal() {
     assert_eq!(linked.plan_id, "plan_x");
 }
 
+/// A task that stopped for a human goes on when the user resumes it.
+#[test]
+fn resume_releases_a_task_that_stopped_for_a_human() {
+    let db = Db::open_in_memory().unwrap();
+    let store = TaskStore::new(&db);
+    let t = now();
+    let task = store
+        .create("worker", "核查", "daemon", "", 3, None, &t)
+        .unwrap();
+    let lease = store.start(&task.id, "w", 60, &t).unwrap().lease().unwrap();
+    store
+        .block(&task.id, Some(&lease), BlockedKind::MissingInfo, "请核查", &t)
+        .unwrap();
+    let back = store.resume(&task.id, "已核查", &t).unwrap();
+    assert_eq!(back.status, TaskStatus::Queued);
+    assert_eq!(back.blocked_kind, BlockedKind::None);
+}
+
 /// P0 (product closed loop): only a user-paused task resumes to
 /// queued — a task blocked on an approval, a waiting task, and a
 /// terminal task are all refused, and a resumed task claims again
@@ -292,4 +310,21 @@ fn resume_only_unpauses_a_paused_task() {
     let lease2 = running.lease().unwrap();
     store.finish(&paused.id, Some(&lease2), &t).unwrap();
     assert!(store.resume(&paused.id, "恢复", &t).is_err());
+}
+
+/// A runner beating with the time it was claimed at must not undo a
+/// fresher beat: the watchdog would take a live task for a dead one.
+#[test]
+fn heartbeat_never_moves_the_clock_back() {
+    let db = Db::open_in_memory().unwrap();
+    let store = TaskStore::new(&db);
+    let claimed_at = now();
+    let task = store.create("worker", "长任务", "daemon", "", 3, None, &claimed_at).unwrap();
+    let lease = store.start(&task.id, "worker", 60, &claimed_at).unwrap().lease().unwrap();
+    let fresh = store
+        .heartbeat(&task.id, &lease, &(claimed_at + Duration::seconds(600)))
+        .unwrap();
+    let after = store.heartbeat(&task.id, &lease, &claimed_at).unwrap();
+    assert_eq!(after.last_heartbeat, fresh.last_heartbeat);
+    assert_eq!(after.lease_expires_at, fresh.lease_expires_at);
 }

@@ -30,6 +30,9 @@ fn blocked_kind_roundtrip() {
         BlockedKind::MissingInfo,
         BlockedKind::Verification,
         BlockedKind::Paused,
+        BlockedKind::Children,
+        BlockedKind::Model,
+        BlockedKind::Confirm,
     ] {
         assert_eq!(BlockedKind::parse(k.as_str()), k);
     }
@@ -64,6 +67,7 @@ fn transition_table() {
     assert!(!TaskStatus::can_transition_to(TaskStatus::Queued, TaskStatus::Done));
     assert!(!TaskStatus::can_transition_to(TaskStatus::Queued, TaskStatus::Waiting));
     assert!(!TaskStatus::can_transition_to(TaskStatus::Waiting, TaskStatus::Done));
+    assert!(TaskStatus::can_transition_to(TaskStatus::Blocked, TaskStatus::Queued));
     assert!(!TaskStatus::can_transition_to(TaskStatus::Blocked, TaskStatus::Waiting));
     assert!(!TaskStatus::can_transition_to(TaskStatus::Running, TaskStatus::Queued));
 }

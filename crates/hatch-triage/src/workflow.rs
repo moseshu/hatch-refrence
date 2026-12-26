@@ -19,7 +19,7 @@ use chrono_tz::Tz;
 use hatch_connectors::{CalendarRepo, MailRepo, MailSource, StoredMail};
 use hatch_core::time::{fmt_local, Timestamp};
 use hatch_core::{ids, Result};
-use hatch_llm::Router;
+use hatch_llm::{LlmError, Router};
 use hatch_memory::{MemoryStore, People};
 use hatch_policy::{
     ActionClass, ActionRequest, ApprovalQueue, AttentionPolicy, DataLabel, Gatekeeper, NewApproval,
@@ -58,8 +58,8 @@ pub struct TriageWorkflow<'a> {
     pub config: TriageConfig,
 }
 
-/// Signals that the run must stop (call budget exhausted).
-struct Stop;
+/// Signals that the run must stop (call budget exhausted, or cancelled).
+struct Stop(LlmError);
 
 impl<'a> TriageWorkflow<'a> {
     pub fn run(&self, source: &mut dyn MailSource, now: &Timestamp) -> Result<Receipt> {
@@ -82,10 +82,15 @@ impl<'a> TriageWorkflow<'a> {
         // rebuilds the identical mapping from the same database.
         let mapper = mapper_for(self.db, &self.config.user_email, &self.config.user_name)?;
         let pending = Steps::new(self.db).unfinished_mails()?;
+        let mut cancelled = None;
         for mail_id in pending {
             match self.process(&mail_id, now, &mut r, &mapper) {
                 Ok(()) => {}
-                Err(Ok(Stop)) => {
+                Err(Ok(Stop(e))) if e.is_cancelled() => {
+                    cancelled = Some(e.message);
+                    break;
+                }
+                Err(Ok(Stop(_))) => {
                     r.budget_stopped = true;
                     break;
                 }
@@ -97,7 +102,9 @@ impl<'a> TriageWorkflow<'a> {
         r.prompt_tokens = t.prompt_tokens;
         r.completion_tokens = t.completion_tokens;
         r.cached_tokens = t.cached_tokens;
-        let status = if r.budget_stopped {
+        let status = if cancelled.is_some() {
+            "cancelled"
+        } else if r.budget_stopped {
             "budget_stopped"
         } else if r.errors.is_empty() {
             "ok"
@@ -110,7 +117,8 @@ impl<'a> TriageWorkflow<'a> {
             "run_finished",
             &format!("{run_id} status={status} processed={}", r.processed),
         )?;
-        Ok(r)
+        // The mails not reached stay unfinished for the next run.
+        cancelled.map_or(Ok(r), |why| Err(hatch_core::Error::Cancelled(why)))
     }
 
     fn sync(&self, source: &mut dyn MailSource, now: &Timestamp, r: &mut Receipt) {
@@ -167,7 +175,7 @@ impl<'a> TriageWorkflow<'a> {
                 .unwrap_or_else(|| TriageResult::unclassified(mail_id, "missing", "none"))
         } else {
             let t = classify(self.router, &mail, person.as_ref(), now, &tz, mapper)
-                .map_err(|_| Ok(Stop))?;
+                .map_err(|e| Ok(Stop(e)))?;
             TriageRepo::new(self.db).save(&t, now).map_err(Err)?;
             let status = if t.category == Category::Unclassified {
                 "failed"
@@ -198,6 +206,8 @@ impl<'a> TriageWorkflow<'a> {
             actions: vec![],
         };
         if triage.category == Category::Unclassified {
+            let why = triage.notes.iter().find(|n| n.starts_with("分类失败"));
+            *r.failed.entry(why.map_or("分类失败", |n| n.as_str()).to_string()).or_default() += 1;
             r.not_done
                 .push(format!("「{}」分类失败，下次运行会重试", mail.subject));
             r.items.push(item);
@@ -239,7 +249,7 @@ impl<'a> TriageWorkflow<'a> {
                 calendar_note: &calendar_note,
                 reply_hint: &triage.reply_hint,
             };
-            match draft_body(self.router, &input, &tz, mapper).map_err(|_| Ok(Stop))? {
+            match draft_body(self.router, &input, &tz, mapper).map_err(|e| Ok(Stop(e)))? {
                 Ok(body) => {
                     let id = self
                         .queue_reply(&mail, &body, now, r, &mut item)
@@ -247,6 +257,7 @@ impl<'a> TriageWorkflow<'a> {
                     steps.set(mail_id, "draft", "done", &id, now).map_err(Err)?;
                 }
                 Err(reason) => {
+                    *r.failed.entry(format!("草稿生成失败：{reason}")).or_default() += 1;
                     steps
                         .set(mail_id, "draft", "failed", &reason, now)
                         .map_err(Err)?;

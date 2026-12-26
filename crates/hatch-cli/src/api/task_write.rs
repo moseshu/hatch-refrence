@@ -7,20 +7,23 @@
 
 use super::{json_body, opt_str, req_str, ApiCtx, ApiError};
 use crate::commands::task_command_edit::{apply_command_edit, CommandEdit};
-use crate::commands::task_control::{pause_task, resume_task};
+use crate::commands::task_control::{
+    pause_task, resume_task_with_budget, resume_task_with_driver,
+};
+use crate::commands::task_driver::Driver;
 use crate::commands::task_run_params::RunParams;
 use hatch_core::time::now;
 use hatch_mcp::http_proto::HttpRequest;
-use hatch_tasks::{CreateOutcome, TaskStatus, TaskStore};
+use hatch_tasks::{CreateOutcome, TaskStore};
 use serde_json::{json, Value};
 
 /// `POST /v1/tasks` — create a task on the durable ledger and hand
-/// it to the resident worker. The task's mail source and budget are
-/// recorded on the row (the approval executor reads them), the full
-/// execution parameters go to `task_run_params` in the same
-/// transaction (see `TaskStore::create_with_params`). This is a
-/// new-task entry: the task-9 flag closes it exactly like
-/// `task create`.
+/// it to the resident worker. The task, its mail source and budget, and
+/// its execution parameters (`task_run_params`) are written in one
+/// transaction. Submitting the same thing again only finds the task:
+/// what the user changed since (a raised budget, another source)
+/// stays. This is a new-task entry: the task-9 flag closes it exactly
+/// like `task create`.
 pub fn create(ctx: &ApiCtx, req: &HttpRequest) -> Result<(u16, Value), ApiError> {
     hatch_release::ensure_new_task_entry(&ctx.app.db).map_err(ApiError::from)?;
     let body = json_body(req)?;
@@ -29,18 +32,32 @@ pub fn create(ctx: &ApiCtx, req: &HttpRequest) -> Result<(u16, Value), ApiError>
     let hash = params.payload_hash().map_err(ApiError::from)?;
     let params_json = params.to_canonical_json().map_err(ApiError::from)?;
     let store = TaskStore::new(&ctx.app.db);
-    let outcome = store
-        .create_with_params(
-            &params.kind,
-            &params.title,
-            "api",
-            "",
-            3,
-            key.as_deref(),
-            &hash,
-            &params_json,
-            &now(),
-        )
+    let outcome = ctx
+        .app
+        .db
+        .transaction(|_| {
+            let created = store.create_with_params(
+                &params.kind,
+                &params.title,
+                "api",
+                "",
+                3,
+                key.as_deref(),
+                &hash,
+                &params_json,
+                &now(),
+            )?;
+            let CreateOutcome::Created(task) = &created else {
+                return params.settle_conflict(&ctx.app.db, created);
+            };
+            // The approval executor and the budget check read these from
+            // the task row, not from the params JSON.
+            store.set_source(&task.id, &params.source, &now())?;
+            if params.max_model_calls > 0 {
+                store.set_budget(&task.id, params.max_model_calls, &now())?;
+            }
+            Ok(created)
+        })
         .map_err(ApiError::from)?;
     let (task, duplicate) = match outcome {
         CreateOutcome::Created(t) => (t, false),
@@ -51,26 +68,6 @@ pub fn create(ctx: &ApiCtx, req: &HttpRequest) -> Result<(u16, Value), ApiError>
             )));
         }
     };
-    // The source and budget live on the task row (the approval
-    // executor and the budget check read them there, not from the
-    // params JSON). Idempotent UPDATEs, so the duplicate path repairs
-    // a create that crashed between the transaction and this write.
-    // A duplicate of a task that is already running keeps its stored
-    // budget — `set_budget` refuses running tasks, and the content
-    // is identical anyway (the hash matched).
-    store
-        .set_source(&task.id, &params.source, &now())
-        .map_err(ApiError::from)?;
-    if params.max_model_calls > 0
-        && matches!(
-            task.status,
-            TaskStatus::Queued | TaskStatus::Waiting | TaskStatus::Blocked
-        )
-    {
-        store
-            .set_budget(&task.id, params.max_model_calls, &now())
-            .map_err(ApiError::from)?;
-    }
     // The task is queued; the resident worker sweeps within seconds,
     // and this wake skips the wait entirely.
     crate::commands::task_resident::wake(&ctx.app);
@@ -95,13 +92,37 @@ pub fn pause(ctx: &ApiCtx, req: &HttpRequest, id: &str) -> Result<(u16, Value), 
     Ok((200, json!({ "message": msg })))
 }
 
-/// `POST /v1/tasks/{id}/resume` — body `{"note"?}`. Resumes a
-/// paused task to queued and wakes the resident worker, which claims
-/// it from the breakpoint — no manual `task run`.
+/// `POST /v1/tasks/{id}/resume` — body `{"note"?, "driver"?,
+/// "max_model_calls"?}`.
+/// Resumes a paused task to queued and wakes the resident worker,
+/// which claims it from the breakpoint — no manual `task run`. A task
+/// blocked on `confirm` needs `driver` (T02): how to run it is the
+/// user's decision, never a default. A task that spent its model-call
+/// budget needs a larger `max_model_calls`.
 pub fn resume(ctx: &ApiCtx, req: &HttpRequest, id: &str) -> Result<(u16, Value), ApiError> {
     let body = json_body(req)?;
     let note = opt_str(&body, "note").unwrap_or_default();
-    let msg = resume_task(&ctx.app.db, id, &note, &now())?;
+    let driver = match body.get("driver") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(Driver::parse(v.as_str().unwrap_or_default())?),
+    };
+    let msg = match (body.get("max_model_calls"), driver) {
+        (None | Some(Value::Null), driver) => {
+            resume_task_with_driver(&ctx.app.db, id, &note, driver, &now())?
+        }
+        (Some(v), None) => {
+            let max = v
+                .as_u64()
+                .ok_or_else(|| hatch_core::Error::Invalid("max_model_calls 须为非负整数".into()))?;
+            resume_task_with_budget(&ctx.app.db, id, &note, max, &now())?
+        }
+        (Some(_), Some(_)) => {
+            return Err(hatch_core::Error::Invalid(
+                "driver 与 max_model_calls 不能同时用".into(),
+            )
+            .into())
+        }
+    };
     crate::commands::task_resident::wake(&ctx.app);
     Ok((200, json!({ "message": msg })))
 }

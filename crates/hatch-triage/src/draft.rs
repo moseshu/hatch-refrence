@@ -55,7 +55,8 @@ pub fn build_request(i: &DraftInput, tz: &Tz, mapper: &AddressMapper) -> ChatReq
     req
 }
 
-/// `Ok(Ok(body))` on success, `Ok(Err(reason))` if the model failed, `Err` on budget exhaustion.
+/// `Ok(Ok(body))` on success, `Ok(Err(reason))` if the model failed, `Err` when the run
+/// must stop (budget spent, cancelled).
 /// The returned body is mapped back to real names before delivery:
 /// the model addressed the sender's code name, the user reads (and
 /// the approval shows) the real one.
@@ -80,7 +81,7 @@ pub fn draft_body(
                 .map(|b| mapper.reverse(&b))
                 .ok_or_else(|| "模型未返回可用的草稿".to_string()))
         }
-        Err(e) if e.is_budget() => Err(e),
+        Err(e) if e.is_budget() || e.is_cancelled() => Err(e),
         Err(e) => Ok(Err(e.message)),
     }
 }

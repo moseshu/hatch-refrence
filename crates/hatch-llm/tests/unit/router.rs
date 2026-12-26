@@ -502,6 +502,128 @@ fn an_independent_run_starts_with_a_fresh_budget_and_keeps_usage() {
     assert_eq!(r.remaining_calls(), Some(1));
 }
 
+#[test]
+fn a_held_cap_bounds_every_attempt_until_it_is_dropped() {
+    let failing = || Err(LlmError::transient("503"));
+    let a = Arc::new(ScriptedModel::new(
+        "a",
+        vec![Ok(ChatResponse::text("1")), failing(), Ok(ChatResponse::text("2"))],
+    ));
+    let r = Router::single(a.clone()).with_backoff(Duration::ZERO);
+    assert_eq!(r.remaining_calls(), None);
+    let cap = r.cap_calls(2);
+    assert!(r.capped() && r.remaining_calls() == Some(2));
+    assert!(r.begin_independent_run().is_err(), "another run would refund its calls");
+    assert!(r.chat(Workload::Main, &req()).is_ok());
+    // The second attempt fails and there is no third to retry it with,
+    // for this workload or another.
+    assert!(r.chat(Workload::Main, &req()).is_err());
+    assert_eq!(a.requests().len(), 2);
+    assert!(r.budget_exhausted());
+    assert!(r.chat(Workload::Triage, &req()).unwrap_err().is_budget());
+    assert_eq!(a.requests().len(), 2);
+    drop(cap);
+    assert!(!r.capped() && !r.budget_exhausted());
+    assert!(r.chat(Workload::Main, &req()).is_ok());
+}
+
+#[test]
+fn the_tighter_of_the_limits_in_force_wins() {
+    let a = Arc::new(ScriptedModel::ok("a", vec![ChatResponse::text("1")]));
+    let r = Router::single(a).with_max_calls(3);
+    assert!(r.chat(Workload::Main, &req()).is_ok());
+    // Counted from here, not from the router's first call.
+    let outer = r.cap_calls(1);
+    assert_eq!(r.remaining_calls(), Some(1));
+    let inner = r.cap_calls(9);
+    assert_eq!(r.remaining_calls(), Some(1), "a wider cap inside does not widen it");
+    // Ending the outer one first leaves the inner one in force.
+    drop(outer);
+    assert_eq!(r.remaining_calls(), Some(2));
+    let short = r.cap_calls(1);
+    drop(inner);
+    assert_eq!(r.remaining_calls(), Some(1));
+    drop(short);
+    assert_eq!(r.remaining_calls(), Some(2));
+    let wide = r.cap_calls(50);
+    assert_eq!(r.remaining_calls(), Some(2), "the router's own limit still holds");
+    drop(wide);
+    assert_eq!(r.call_limit(), Some(3));
+}
+
+#[test]
+fn caps_may_end_in_any_order() {
+    let a = Arc::new(ScriptedModel::ok("a", vec![]));
+    let r = Router::single(a);
+    let wide = r.cap_calls(3);
+    let narrow = r.cap_calls(1);
+    drop(wide);
+    assert_eq!(r.remaining_calls(), Some(1));
+    drop(narrow);
+    assert_eq!(r.remaining_calls(), None);
+    assert!(!r.capped());
+}
+
+#[test]
+fn an_attempt_that_cannot_be_charged_is_not_made() {
+    let mut reply = ChatResponse::text("1");
+    reply.usage.completion_tokens = 20;
+    let a = Arc::new(ScriptedModel::new(
+        "a",
+        vec![Err(LlmError::transient("503")), Ok(reply)],
+    ));
+    let r = Router::single(a.clone()).with_backoff(Duration::ZERO).with_max_output_tokens(60);
+    let charged = Arc::new(Mutex::new(0));
+    let count = charged.clone();
+    let hold = r.charge_calls(
+        None,
+        Arc::new(move || {
+            let mut count = count.lock().unwrap();
+            if *count == 2 {
+                return Err(LlmError::budget("spent"));
+            }
+            *count += 1;
+            Ok(())
+        }),
+    );
+    assert!(!r.capped(), "it only accounts");
+    // The failed attempt and its retry were both charged.
+    assert!(r.chat(Workload::Main, &req()).is_ok());
+    assert_eq!((*charged.lock().unwrap(), a.requests().len()), (2, 2));
+    let left = r.remaining_output_tokens();
+    assert_eq!(left, Some(40));
+    assert!(r.chat(Workload::Main, &req()).unwrap_err().is_budget());
+    assert_eq!((a.requests().len(), r.totals().calls), (2, 2));
+    assert_eq!(r.remaining_output_tokens(), left);
+    drop(hold);
+    r.begin_independent_run().expect("the refused attempt holds nothing back");
+}
+
+/// The final answer has its own share of the output allowance. One that was
+/// never sent has not used it.
+#[test]
+fn a_final_answer_that_cannot_be_charged_keeps_its_allowance() {
+    let mut reply = ChatResponse::text("1");
+    reply.usage.completion_tokens = 40;
+    let a = Arc::new(ScriptedModel::ok("a", vec![reply, ChatResponse::text("final")]));
+    let r = Router::single(a.clone()).with_max_output_tokens(60);
+    assert!(r.chat(Workload::Main, &req()).is_ok());
+    let left = r.remaining_output_tokens();
+    assert_eq!(left, Some(20));
+
+    let guard = r.protect_final_call();
+    assert!(r.wrapup_due());
+    let hold = r.charge_calls(None, Arc::new(|| Err(LlmError::transient("not recorded"))));
+    assert!(guard.chat(Workload::Main, &req(), None).is_err());
+    assert_eq!((a.requests().len(), r.totals().calls), (1, 1));
+    assert_eq!(r.remaining_output_tokens(), left);
+    drop(hold);
+
+    let out = guard.chat(Workload::Main, &req(), None).unwrap();
+    assert_eq!(out.content.as_deref(), Some("final"));
+    assert_eq!(r.remaining_output_tokens(), Some(0), "there is only one");
+}
+
 /// A plain call-capped router has no output reservation, so the in-flight
 /// guard cannot lean on it: an attempt still waiting on the provider
 /// blocks the next independent run from refunding its call.

@@ -398,6 +398,7 @@ fn record_event(
         origin,
         now,
         false,
+        &Halt::default(),
     );
 }
 

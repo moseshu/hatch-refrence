@@ -61,6 +61,9 @@ pub(crate) fn make_task(db: &Db, kind: &str, source: &str, now: &Timestamp) -> S
         .create(kind, "drill task", "drill", "", 3, None, now)
         .unwrap();
     store.set_source(&task.id, source, now).unwrap();
+    if source == "gmail" {
+        store.set_run_identity(&task.id, "gmail:alex@corp.example", now).unwrap();
+    }
     task.id
 }
 

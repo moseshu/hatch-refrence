@@ -17,7 +17,7 @@
 
 use super::task_turn::{
     drill_kill_error, finish_turn_unit, is_drill_panic, record_turn_event,
-    replay_unit_into_session, resume_pending_calls, task_turn_state, TaskTurnState,
+    replay_unit_into_session, resume_pending_calls, task_turn_state, Halt, TaskTurnState,
 };
 use super::task_worker::KillPoint;
 use chrono::TimeZone;
@@ -70,8 +70,9 @@ pub(crate) fn run_gather(
     } = task_turn_state(db_ref, task_id, now)?;
     let current_unit: Cell<Option<i64>> = Cell::new(None);
     let answer: Cell<Option<String>> = Cell::new(None);
-    // L0 intent gate (Observe): scripted allow-judge (this turn is
-    // scripted-only); off unless HATCH_INTENT_GATE says observe.
+    // L0 intent gate (Observe): the judge rides the live router when
+    // there is one, else a scripted allow-judge; off unless
+    // HATCH_INTENT_GATE says observe.
     let intent_mode = hatch_tools::IntentGateMode::configured().unwrap_or_default();
     let judge_router = Router::single(std::sync::Arc::new(FnModel::new("intent-script", |_| {
         Ok(ChatResponse::text(
@@ -79,7 +80,7 @@ pub(crate) fn run_gather(
         ))
     })));
     let intent_judge = (intent_mode != hatch_tools::IntentGateMode::Off)
-        .then(|| hatch_agent::intent_judge::RouterIntentJudge::new(&judge_router));
+        .then(|| hatch_agent::intent_judge::RouterIntentJudge::new(live_router.unwrap_or(&judge_router)));
     // Resume: a unit with pending calls is re-dispatched directly (the
     // model batch is already recorded), then replayed into the session
     // so the turn only has to answer. A unit that is already complete
@@ -195,12 +196,14 @@ pub(crate) fn run_gather(
         },
     };
     let kill_after_decision = matches!(kill, KillPoint::AfterDecision);
+    let halt = Halt::default();
     let turn = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         agent.run_with_continuation(
             &session,
             prompt.unwrap_or("明天开会前，把李婷最近邮件里的决定整理成简报"),
             now,
             RunOptions {
+                cancel: halt.cancel.clone(),
                 on_step_event: Some(&mut |ev: StepEvent| {
                     record_turn_event(
                         &units,
@@ -213,6 +216,7 @@ pub(crate) fn run_gather(
                         &origin,
                         now,
                         kill_after_decision,
+                        &halt,
                     )
                 }),
                 ..Default::default()
@@ -227,6 +231,7 @@ pub(crate) fn run_gather(
         (_, Err(p)) => std::panic::resume_unwind(p),
         (_, Ok(r)) => r?,
     };
+    halt.check()?;
     let answer = super::task_react_turn::turn_conclusion(
         &report,
         answer.take(),

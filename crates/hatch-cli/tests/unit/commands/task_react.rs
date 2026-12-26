@@ -19,6 +19,7 @@ fn caps_default_when_params_leave_them_zero() {
         max_model_calls: 0,
         lease_ttl_secs: 0,
         mode: "bounded-react".into(),
+        driver: None,
         react_max_steps: 0,
         react_max_tool_calls: 0,
         react_timeout_secs: 0,

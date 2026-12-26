@@ -170,7 +170,7 @@ curl -X POST http://127.0.0.1:8787/v1/sessions/<id>/messages \
 |---|---|---|
 | 健康/状态 | `GET /health`、`GET /status` | 存活探针与运行状态 |
 | 会话与对话 | `POST/GET /sessions`、`GET/DELETE /sessions/{id}`、`POST /sessions/{id}/messages`、`POST /sessions/{id}/cancel`、`POST /sessions/{id}/fork`、`POST /sessions/{id}/rewind` | 发消息支持 JSON 与 SSE 流式两种形状（`Accept: text/event-stream`）；同会话同时只跑一轮，冲突返回 409 |
-| 任务 | `GET/POST /tasks`、`GET /tasks/{id}`、`GET /tasks/{id}/events`、`POST /tasks/{id}/cancel\|pause\|resume\|command` | 事件流支持 SSE + `Last-Event-ID` 断点续传 |
+| 任务 | `GET/POST /tasks`、`GET /tasks/{id}`、`GET /tasks/{id}/events`、`POST /tasks/{id}/cancel\|pause\|resume\|command` | 事件流支持 SSE + `Last-Event-ID` 断点续传。新任务默认用服务器配置的模型（`driver: "live"`），离线夹具须显式传 `"scripted"`；`blocked_kind` 为 `confirm` 的旧任务恢复时须带 `driver`，为 `missing_info` 的任务由人工处理后恢复；用完模型调用预算的任务恢复时带更大的 `max_model_calls` |
 | 审批 | `GET /approvals`、`GET /approvals/{id}`、`POST /approvals/{id}/approve\|deny` | 批准执行的就是 `GET` 看到的确切内容（payload 哈希校验） |
 | 子代理 | `GET /agents`、`GET /agents/{id}`、`POST /agents/{id}/cancel\|pause\|resume` | 异步委派的运行状态与控制 |
 | 记忆 | `GET /memory/search`、`POST /memory/claims`、`GET /memory/claims/{id}`、`GET /memory/people`、`GET /memory/people/{email}` | claim 检索与人物页 |

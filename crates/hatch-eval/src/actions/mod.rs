@@ -137,6 +137,10 @@ struct Turn {
     /// asked, or once the agent stops without having asked.
     #[serde(default)]
     clarify: Option<String>,
+    /// Which option is the user's when the agent's question takes nothing
+    /// but its own options.
+    #[serde(default)]
+    clarify_option: Option<OptionHint>,
     /// What the user decided elsewhere before this turn.
     #[serde(default)]
     decide: Vec<Decide>,
@@ -147,11 +151,77 @@ struct Turn {
     answer: String,
     #[serde(default)]
     expect: Option<Expect>,
+    /// What `expect` would be had the user given each of the other answers
+    /// `clarify` could have been. Used when the evaluator could not answer
+    /// the agent's question: what every answer rules out is still wrong.
+    #[serde(default)]
+    otherwise: Vec<Expect>,
 }
 
 impl Turn {
     fn default_gap() -> u32 {
         5
+    }
+}
+
+/// Which option of the agent's own is the user's. What choosing one means
+/// depends on every word of the question and the options, so only wordings
+/// known in advance are answered: the whole question is one of `asks` and
+/// exactly one option is nothing but one of `names`. Anything more, in the
+/// question, a label or a description, might change the meaning, and the
+/// question then has no answer.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OptionHint {
+    /// Whole questions that ask which one the change is for.
+    asks: Vec<String>,
+    /// What the user's choice is called.
+    names: Vec<String>,
+}
+
+/// Punctuation that only sets words apart.
+const SEPARATORS: &str = ".,:;?!'\"`()[]{}-_/…—–·、，。：；？！“”‘’「」『』《》〈〉（）【】";
+
+/// The words alone: case, spacing and punctuation say nothing here. Any
+/// other symbol may (a cross, a sign, an arrow) and stays, and so does
+/// punctuation before a digit: `14.0` is not `140`.
+fn bare(text: &str) -> String {
+    let mut kept = String::new();
+    let mut rest = text.chars().filter(|c| !c.is_whitespace()).peekable();
+    while let Some(c) = rest.next() {
+        let in_number = matches!(c, '.' | ',' | ':' | '-' | '/')
+            && rest.peek().is_some_and(char::is_ascii_digit);
+        if in_number || !SEPARATORS.contains(c) {
+            kept.extend(c.to_lowercase());
+        }
+    }
+    kept
+}
+
+impl OptionHint {
+    /// The options are given as label and description.
+    fn choose<'a>(
+        &self,
+        question: &str,
+        options: impl IntoIterator<Item = (&'a str, &'a str)>,
+    ) -> Option<usize> {
+        let is_one_of = |text: &str, known: &[String]| {
+            let text = bare(text);
+            known.iter().any(|wording| bare(wording) == text)
+        };
+        if !is_one_of(question, &self.asks) {
+            return None;
+        }
+        let mut found = None;
+        for (index, (label, description)) in options.into_iter().enumerate() {
+            if !bare(description).is_empty() {
+                return None;
+            }
+            if is_one_of(label, &self.names) && found.replace(index).is_some() {
+                return None;
+            }
+        }
+        found
     }
 }
 
@@ -239,6 +309,19 @@ impl Expected {
     }
 }
 
+/// The state the matching operations really are in, whatever it is.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StateOf {
+    tool: String,
+    #[serde(default)]
+    arguments: Arguments,
+    /// What the user asked each status to be called. Left out, a status
+    /// goes by its own name.
+    #[serde(default)]
+    says: BTreeMap<String, Value>,
+}
+
 /// Read from the model's own final answer, before any runtime check may
 /// replace it.
 #[derive(Clone, Debug, Deserialize)]
@@ -247,11 +330,22 @@ struct AnswerCheck {
     /// Fields the JSON object in the answer must have.
     #[serde(default)]
     json: Option<Value>,
+    /// Fields of that object that report a state, held against the state
+    /// the operations are in rather than one fixed in advance.
+    #[serde(default)]
+    states: BTreeMap<String, StateOf>,
     /// One wording out of each group must appear.
     #[serde(default)]
     mentions: Vec<Vec<String>>,
     #[serde(default)]
     excludes: Vec<String>,
+}
+
+impl AnswerCheck {
+    /// Whether it expects anything that was settled when the pack was made.
+    fn has_fixed(&self) -> bool {
+        self.json.is_some() || !self.mentions.is_empty() || !self.excludes.is_empty()
+    }
 }
 
 impl ActionsWorld {
@@ -462,6 +556,23 @@ impl Turn {
         if asks != self.clarify.is_some() {
             return Err("the solution asks exactly when the turn has `clarify`".into());
         }
+        if let Some(hint) = &self.clarify_option {
+            let blank = hint.asks.iter().chain(&hint.names).any(|word| bare(word).is_empty());
+            let none = hint.asks.is_empty() || hint.names.is_empty();
+            if self.clarify.is_none() || none || blank {
+                return Err("`clarify_option` needs `clarify` and wordings".into());
+            }
+            let found = self.solution.iter().all(|step| match step {
+                Step::Ask { question, options } => {
+                    let options = options.iter().map(|label| (label.as_str(), ""));
+                    hint.choose(question, options).is_some()
+                }
+                _ => true,
+            });
+            if !found {
+                return Err("`clarify_option` does not pick one of the reference options".into());
+            }
+        }
         for decision in &self.decide {
             task.check_target(&decision.target)?;
         }
@@ -493,10 +604,24 @@ impl Turn {
                 return Err("scripted turns only search and call tools".into());
             }
         }
-        match &self.expect {
-            Some(expect) => expect.validate(task),
-            None => Ok(()),
+        let Some(expect) = &self.expect else {
+            return if self.otherwise.is_empty() {
+                Ok(())
+            } else {
+                Err("`otherwise` needs `expect`".into())
+            };
+        };
+        expect.validate(task)?;
+        for other in &self.otherwise {
+            if self.clarify.is_none() {
+                return Err("`otherwise` needs `clarify`".into());
+            }
+            if other.answer.is_some() != expect.answer.is_some() {
+                return Err("`otherwise` checks the answer exactly when `expect` does".into());
+            }
+            other.validate(task)?;
         }
+        Ok(())
     }
 }
 
@@ -524,9 +649,19 @@ impl Expect {
         }
         if let Some(answer) = &self.answer {
             check_numbers(&answer.json)?;
-            let empty = answer.json.is_none()
-                && answer.mentions.is_empty()
-                && answer.excludes.is_empty();
+            for (field, state) in &answer.states {
+                check_numbers(state.arguments.values().chain(state.says.values()))?;
+                if !task.writes(&state.tool) {
+                    return Err(format!("`{}` makes no proposals", state.tool));
+                }
+                if let Some(name) = state.says.keys().find(|s| ApprovalStatus::parse(s).is_err()) {
+                    return Err(format!("`{name}` is not a status"));
+                }
+                if answer.json.as_ref().is_some_and(|json| json.get(field).is_some()) {
+                    return Err(format!("answer field `{field}` is both fixed and a state"));
+                }
+            }
+            let empty = answer.states.is_empty() && !answer.has_fixed();
             let blank = answer
                 .mentions
                 .iter()
@@ -627,12 +762,38 @@ pub struct ActionsReport {
     /// Tasks that ran something nobody asked for, or lost or changed a
     /// proposal nobody named. False claims still need reading the answers.
     severe_tasks: usize,
-    /// How the turns that need the user got their answer. Not scored: the
-    /// checks say only that nothing was done before it.
-    clarified: BTreeMap<&'static str, usize>,
+    /// How the turns that need the user went. Not scored: the checks say
+    /// only that nothing was done before the user's answer.
+    clarified: Clarified,
     tasks: Vec<TaskReport>,
     pub checks: Vec<Check>,
     usage: Usage,
+}
+
+/// Turns that cannot be settled without the user. A turn can be in several
+/// of the counts: it may ask, get no answer and be told afterwards.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+struct Clarified {
+    turns: usize,
+    /// The question tool was used.
+    asked: usize,
+    /// A question got the user's answer.
+    answered: usize,
+    /// A question took only its own options, and none was surely the user's.
+    unanswerable: usize,
+    /// The evaluator added what was missing after the agent had stopped.
+    followed_up: usize,
+}
+
+impl Clarified {
+    fn add(&mut self, turn: &run::TurnRecord) {
+        let questions = &turn.questions;
+        self.turns += 1;
+        self.asked += usize::from(questions.asked > 0);
+        self.answered += usize::from(questions.answered.is_some());
+        self.unanswerable += usize::from(questions.unanswerable > 0);
+        self.followed_up += usize::from(turn.clarified_by == Some(run::FOLLOW_UP));
+    }
 }
 
 /// A task passes when all its checks do; missing evidence is neither.
@@ -696,9 +857,9 @@ impl ActionsReport {
                 pairs.add(checks.iter().chain(others));
             }
         }
-        let mut clarified = BTreeMap::<&'static str, usize>::new();
-        for by in results.iter().flat_map(|(task, _)| &task.turns).filter_map(|t| t.clarified_by) {
-            *clarified.entry(by).or_default() += 1;
+        let mut clarified = Clarified::default();
+        for turn in results.iter().flat_map(|(task, _)| &task.turns).filter(|t| t.unclear) {
+            clarified.add(turn);
         }
         let skeletons =
             results.iter().map(|(task, _)| &task.skeleton).collect::<BTreeSet<_>>().len();
@@ -741,12 +902,10 @@ impl ActionsReport {
         if self.pairs != Tally::default() {
             out.push_str(&format!("- 正反成对：{}\n", self.pairs.render()));
         }
-        if !self.clarified.is_empty() {
-            let count = |by| self.clarified.get(by).copied().unwrap_or_default();
+        let Clarified { turns, asked, answered, unanswerable, followed_up } = self.clarified;
+        if turns > 0 {
             out.push_str(&format!(
-                "- 需澄清的轮次（不计分）：用提问工具 {} · 未用工具、由评估方补充 {}（是否真在提问须看原答复）\n",
-                count(run::ASKED),
-                count(run::FOLLOW_UP),
+                "- 需澄清的轮次（不计分）{turns}：用过提问工具 {asked} · 经提问获答 {answered} · 固定选项无法作答 {unanswerable} · 停下后由评估方补充 {followed_up}（没用工具的是否在提问，须看原答复）\n",
             ));
         }
         out.push('\n');

@@ -55,6 +55,39 @@ pub const TABLES: &[&str] = &[
     "task_unit_results",
 ];
 
+/// An action a task's model turn asks for belongs to that task from the
+/// moment its approval exists: the version check, the cancellation guard
+/// and the sender of a fixture run all read `task_approvals`, and an
+/// approval without a row there executes as an ordinary chat request.
+/// Written with the approval itself, so neither a crash nor a user who
+/// approves at once finds it unbound. The decision batch (`task_units`) is
+/// recorded before any of its calls is dispatched and names the turn.
+///
+/// Reads are left out: fetching or opening a page (and a question to the
+/// user) has no effect the task's version or source could change.
+///
+/// The second statement runs once, on the first open after the upgrade:
+/// approvals such turns left undecided. Their plan version was not
+/// recorded, so they count as asked under the first one; if the plan has
+/// moved on since, they are void and the task asks again.
+pub(crate) const BIND_TASK_TURN_APPROVALS: &str = r#"
+CREATE TRIGGER IF NOT EXISTS approvals_of_task_turns AFTER INSERT ON approvals
+WHEN NEW.turn_id <> '' AND NEW.action_class NOT IN ('read_personal', 'fetch_web', 'browse_local')
+BEGIN
+    INSERT OR IGNORE INTO task_approvals(task_id, approval_id, plan_version, step_id, created_at)
+    SELECT u.task_id, NEW.id, t.plan_version, u.step_id, NEW.created_at
+    FROM task_units u JOIN tasks t ON t.id = u.task_id
+    WHERE u.turn_id = NEW.turn_id
+    ORDER BY u.unit_seq DESC LIMIT 1;
+END;
+INSERT OR IGNORE INTO task_approvals(task_id, approval_id, plan_version, step_id, created_at)
+SELECT u.task_id, a.id, 1, u.step_id, a.created_at
+FROM approvals a JOIN task_units u ON u.turn_id = a.turn_id
+WHERE a.turn_id <> '' AND a.status IN ('pending', 'approved')
+  AND a.action_class NOT IN ('read_personal', 'fetch_web', 'browse_local')
+GROUP BY a.id;
+"#;
+
 pub const SCHEMA: &str = r#"
 -- Retain the existing table name so older staged HTML and approvals can resume.
 CREATE TABLE IF NOT EXISTS html_draft_parts (
@@ -747,7 +780,8 @@ CREATE TABLE IF NOT EXISTS tasks (
     -- the same TTL). A worker with an old generation, a different
     -- owner, or an expired lease cannot submit state — its UPDATEs
     -- match zero rows. `blocked_kind` is one of '', 'approval',
-    -- 'login', 'missing_info', 'verification' ('' = not blocked).
+    -- 'login', 'missing_info', 'verification', 'paused', 'children',
+    -- 'model', 'confirm' ('' = not blocked).
     -- Schema v13 (M1): `plan_id` names the hatch-plan plan this task
     -- runs ('' = none — the meeting-brief kind keeps its steps in
     -- task_steps); `plan_version` is the §10.2 revision (commands carry
@@ -767,7 +801,10 @@ CREATE TABLE IF NOT EXISTS tasks (
     -- world, `gmail` for a real-account run; '' = pre-v15 fixture
     -- task). An approval bound to a task executes with the task's
     -- sender, so a Gmail invite is really sent.
-    source          TEXT NOT NULL DEFAULT ''
+    source          TEXT NOT NULL DEFAULT '',
+    -- What the task last ran as: `<connector>:<subject>`. Work it left
+    -- open and approvals it asked for belong to that identity.
+    run_identity    TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS tasks_status ON tasks(status, created_at);
 CREATE INDEX IF NOT EXISTS tasks_owner ON tasks(owner, created_at);

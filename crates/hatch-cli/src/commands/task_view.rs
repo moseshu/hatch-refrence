@@ -23,6 +23,8 @@ pub struct TaskSummary {
     pub kind: String,
     pub title: String,
     pub status: String,
+    /// What a blocked task waits on (`approval`, `model`, `confirm` …).
+    pub blocked_kind: String,
     pub plan_version: u64,
     pub steps_done: usize,
     pub steps_total: usize,
@@ -79,6 +81,8 @@ pub struct TaskDetail {
     pub status: String,
     /// Mail source (M2, schema v15): `fixture` / `gmail` / ''.
     pub source: String,
+    /// Execution driver (T02): `live` / `scripted` / '' (not recorded).
+    pub driver: String,
     pub plan_id: String,
     pub plan_version: u64,
     pub plan_status: String,
@@ -87,6 +91,8 @@ pub struct TaskDetail {
     pub goal: String,
     pub blocked_kind: String,
     pub error: String,
+    /// What the result lacks, and why, when part of the work failed.
+    pub gaps: Vec<String>,
     pub retries: u32,
     pub max_retries: u32,
     pub max_model_calls: u64,
@@ -137,6 +143,7 @@ pub fn summarize(db: &Db, task: &Task) -> Result<TaskSummary> {
         kind: task.kind.clone(),
         title: task.title.clone(),
         status: task.status.as_str().to_string(),
+        blocked_kind: task.blocked_kind.as_str().to_string(),
         plan_version: task.plan_version,
         steps_done: done,
         steps_total: steps.len(),
@@ -255,6 +262,10 @@ pub fn detail(db: &Db, task_id: &str) -> Result<TaskDetail> {
         title: task.title.clone(),
         status: task.status.as_str().to_string(),
         source: task.source.clone(),
+        driver: super::task_run_params::RunParams::load(db, task_id)?
+            .and_then(|p| p.driver)
+            .map(|d| d.as_str().to_string())
+            .unwrap_or_default(),
         plan_id: task.plan_id.clone(),
         plan_version: task.plan_version,
         plan_status,
@@ -262,6 +273,7 @@ pub fn detail(db: &Db, task_id: &str) -> Result<TaskDetail> {
         goal,
         blocked_kind: task.blocked_kind.as_str().to_string(),
         error: task.error.clone(),
+        gaps: super::task_gaps::of_task(db, task_id)?,
         retries: task.retries,
         max_retries: task.max_retries,
         max_model_calls: task.max_model_calls,
@@ -348,7 +360,11 @@ pub fn render_summary_line(s: &TaskSummary) -> String {
         s.id,
         s.kind,
         s.title,
-        s.status,
+        if s.blocked_kind.is_empty() {
+            s.status.clone()
+        } else {
+            format!("{}({})", s.status, s.blocked_kind)
+        },
         s.plan_version,
         s.steps_done,
         s.steps_total,
@@ -385,6 +401,12 @@ pub fn render_detail(d: &TaskDetail) -> String {
         "retries: {}/{}  error: {}\n",
         d.retries, d.max_retries, d.error
     ));
+    if !d.gaps.is_empty() {
+        out.push_str("结果不完整：\n");
+        for gap in &d.gaps {
+            out.push_str(&format!("  - {gap}\n"));
+        }
+    }
     if !d.lease_owner.is_empty() {
         out.push_str(&format!(
             "lease: {} (generation {}, expires {})\n",

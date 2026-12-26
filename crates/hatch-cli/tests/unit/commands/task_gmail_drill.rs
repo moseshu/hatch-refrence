@@ -145,6 +145,7 @@ fn brief_input() -> RunInput {
         create_event: false,
         calendar: "local".into(),
         source: "gmail",
+        gmail: None,
     }
 }
 
@@ -158,6 +159,7 @@ fn invite_input(spec: &InviteSpec, sender: &Arc<dyn MailSender>) -> RunInput {
         create_event: false,
         calendar: "local".into(),
         source: "gmail",
+        gmail: None,
     }
 }
 
@@ -173,6 +175,7 @@ fn resume_input(sender: &Arc<dyn MailSender>) -> RunInput {
         create_event: false,
         calendar: "local".into(),
         source: "gmail",
+        gmail: None,
     }
 }
 

@@ -20,6 +20,7 @@ use super::task_delegate::ensure_delegation_step;
 use super::task_routing::{
     route_goal, validate_mode, ExecutionMode, GoalFeatures,
 };
+use super::task_driver::Driver;
 use super::task_run_params::RunParams;
 use hatch_core::time::Timestamp;
 use hatch_core::{Error, Result};
@@ -27,7 +28,8 @@ use hatch_plan::acceptance::{nl_items, validate as validate_acceptance, Acceptan
 use hatch_plan::{PlanStep, PlanStore};
 use hatch_store::Db;
 use hatch_tasks::{
-    ChildSpec, CreateOutcome, DelegationStore, TaskContext, TaskContextStore, TaskStore,
+    ChildSpec, CreateOutcome, DelegationStore, TaskContext, TaskContextStore, TaskRunParams,
+    TaskStore,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -64,6 +66,9 @@ pub struct SubmitRequest {
     pub prompt: Option<String>,
     pub world: Option<String>,
     pub source: String,
+    /// Execution driver (T02); `None` = live. Not advertised to the
+    /// model: `scripted` only exists for fixture worlds.
+    pub driver: Option<String>,
     pub gmail_user: Option<String>,
     pub gmail_name: Option<String>,
     pub invite: Option<Value>,
@@ -138,6 +143,7 @@ impl SubmitRequest {
                 .and_then(Value::as_str)
                 .unwrap_or("fixture")
                 .to_string(),
+            driver: args.get("driver").and_then(Value::as_str).map(str::to_string),
             gmail_user: args.get("gmail_user").and_then(Value::as_str).map(str::to_string),
             gmail_name: args.get("gmail_name").and_then(Value::as_str).map(str::to_string),
             invite: args.get("invite").cloned(),
@@ -224,6 +230,59 @@ pub fn parse_plan_draft(steps: &Value) -> Result<Vec<PlanStep>> {
     Ok(out)
 }
 
+/// What a submission asks for beyond its run parameters, in canonical form
+/// (serde_json objects sort their keys): the parsed plan, the acceptance
+/// criteria and the subtasks. `None` = a bare goal.
+fn submitted_work(
+    req: &SubmitRequest,
+    draft: Option<&[PlanStep]>,
+    acceptance_items: &[AcceptanceItem],
+) -> Result<Option<Value>> {
+    if draft.is_none() && req.acceptance.is_empty() && req.subtasks.is_empty() {
+        return Ok(None);
+    }
+    let subtasks: Vec<Value> = req
+        .subtasks
+        .iter()
+        .map(|s| json!({"title": s.title, "kind": s.kind, "budget": s.budget}))
+        .collect();
+    Ok(Some(json!({
+        "steps": serde_json::to_value(draft)?,
+        "acceptance_items": serde_json::to_value(acceptance_items)?,
+        "acceptance": req.acceptance,
+        "subtasks": subtasks,
+    })))
+}
+
+/// A task stored before its hash covered the whole submission has the hash
+/// of its run parameters alone. The same bare goal submitted again is still
+/// that task. A plan, criteria or subtasks cannot be compared with such a
+/// row, so they stay a conflict the user resolves with another key.
+fn settle_old_submission(
+    db: &Db,
+    params: &RunParams,
+    req: &SubmitRequest,
+    has_work: bool,
+    outcome: CreateOutcome,
+) -> Result<CreateOutcome> {
+    let CreateOutcome::Conflict { existing_id } = &outcome else {
+        return Ok(outcome);
+    };
+    if has_work {
+        return Ok(outcome);
+    }
+    let stored = TaskRunParams::new(db).get(existing_id)?.map(|r| r.payload_hash);
+    let same_params = stored == Some(params.payload_hash()?)
+        || (params.driver == Some(Driver::Live) && params.stored_without_driver(db, existing_id)?);
+    let same_goal = TaskContextStore::new(db)
+        .load(existing_id)?
+        .is_some_and(|c| c.goal == req.goal && c.constraints.is_empty());
+    match TaskStore::new(db).get(existing_id)? {
+        Some(task) if same_params && same_goal => Ok(CreateOutcome::Duplicate(task)),
+        _ => Ok(outcome),
+    }
+}
+
 /// Submit a natural-language goal as a durable task: route, validate
 /// the proposed mode, persist the task + its execution parameters,
 /// and hand it to the resident worker. A direct-answer goal is
@@ -299,6 +358,9 @@ pub fn submit_goal(db: &Db, req: &SubmitRequest, now: &Timestamp) -> Result<Subm
     if let Some(w) = &req.world {
         body["world"] = json!(w);
     }
+    if let Some(d) = &req.driver {
+        body["driver"] = json!(d);
+    }
     if let Some(p) = &req.prompt {
         body["prompt"] = json!(p);
     }
@@ -318,88 +380,111 @@ pub fn submit_goal(db: &Db, req: &SubmitRequest, now: &Timestamp) -> Result<Subm
         body["invite"] = inv.clone();
     }
     let params = RunParams::from_create_body(&body)?;
+    let work = submitted_work(req, draft.as_deref(), &acceptance_items)?;
     let key = match &req.idempotency_key {
         Some(k) => k.clone(),
         None => {
-            let digest = Sha256::digest(
-                format!(
-                    "{}\n{}\n{}\n{}",
-                    req.goal,
-                    kind,
-                    proposed.as_str(),
-                    serde_json::to_string(&body).unwrap_or_default()
-                )
-                .as_bytes(),
+            let mut text = format!(
+                "{}\n{}\n{}\n{}",
+                req.goal,
+                kind,
+                proposed.as_str(),
+                serde_json::to_string(&body).unwrap_or_default()
             );
-            format!("submit:{digest:x}")
+            // Another plan for the same goal is another task. A bare goal
+            // keeps the key it always had.
+            if let Some(work) = &work {
+                text.push_str(&format!("\n{work}"));
+            }
+            format!("submit:{:x}", Sha256::digest(text.as_bytes()))
         }
     };
-    let hash = params.payload_hash()?;
+    // Everything the user submitted, so the same key never stands for two
+    // different requests.
+    let submission = json!({
+        "params": serde_json::to_value(&params)?,
+        "goal": req.goal,
+        "work": work,
+    });
+    let hash = format!("{:x}", Sha256::digest(submission.to_string().as_bytes()));
     let params_json = params.to_canonical_json()?;
-    let store = TaskStore::new(db);
-    let (task_id, duplicate) = match store.create_with_params(
-        &kind,
-        &params.title,
-        "chat",
-        "",
-        3,
-        Some(&key),
-        &hash,
-        &params_json,
-        now,
-    )? {
-        CreateOutcome::Created(t) => (t.id, false),
-        CreateOutcome::Duplicate(t) => (t.id, true),
-        CreateOutcome::Conflict { existing_id } => {
-            return Err(Error::Invalid(format!(
-                "idempotency_key 已用于其他内容的任务 {existing_id}（同一键只能提交相同内容）"
-            )));
-        }
-    };
-    store.set_source(&task_id, &params.source, now)?;
-    if params.max_model_calls > 0 {
-        let _ = store.set_budget(&task_id, params.max_model_calls, now);
-    }
-    // The goal and its acceptance live in the task context, so the
-    // plan card shows what "done" means without re-reading the chat.
-    if !req.acceptance.is_empty() || !req.goal.is_empty() {
-        let _ = TaskContextStore::new(db).save(
-            &TaskContext {
-                task_id: task_id.clone(),
-                goal: req.goal.clone(),
-                facts: Vec::new(),
-                constraints: req.acceptance.clone(),
-                evidence: Vec::new(),
-                open_items: Vec::new(),
-            },
-            now,
-        );
-    }
-    // Plan-and-Execute: the draft becomes the task's plan, submitted
-    // for plan approval (draft = false, like the invite) — the
-    // worker runs it only after the plan is approved.
-    if let Some(steps) = draft {
-        let plan = PlanStore::new(db).create(&params.title, &req.goal, "", steps, false, now)?;
-        if !acceptance_items.is_empty() {
-            PlanStore::new(db).set_acceptance(&plan.id, &acceptance_items, now)?;
-        }
-        store.set_plan_id(&task_id, &plan.id, now)?;
-    }
-    // Durable subtasks: spawn one ledger child per subtask (same
-    // sequence as `task delegate`), each inheriting the parent's
-    // execution parameters, so the resident worker runs them with no
-    // further input and the parent joins on their results.
-    for (i, sub) in req.subtasks.iter().enumerate() {
-        let step_id = format!("sub-{}", i + 1);
-        ensure_delegation_step(db, &task_id, &step_id, &sub.title, now)?;
-        let d = DelegationStore::new(db).spawn(
-            &task_id,
-            &step_id,
-            ChildSpec::new(&sub.kind, &sub.title, "chat", sub.budget),
+    // One transaction for the task, its plan and its subtasks: a crash
+    // leaves all or nothing, and the resident worker never claims a
+    // task whose plan is not attached yet.
+    db.transaction(|_| {
+        let store = TaskStore::new(db);
+        let created = store.create_with_params(
+            &kind,
+            &params.title,
+            "chat",
+            "",
+            3,
+            Some(&key),
+            &hash,
+            &params_json,
             now,
         )?;
-        let _ = crate::commands::task_run_params_child::inherit_params_for_child(db, &task_id, &d.child_task, &sub.kind, &sub.title, now);
-    }
-    Ok(SubmitOutcome { task_id, mode: proposed, duplicate })
+        let task_id = match settle_old_submission(db, &params, req, work.is_some(), created)? {
+            CreateOutcome::Created(t) => t.id,
+            // The task exists with its plan, approvals and subtasks:
+            // submitting it again must not touch them.
+            CreateOutcome::Duplicate(t) => {
+                return Ok(SubmitOutcome { task_id: t.id, mode: proposed, duplicate: true });
+            }
+            CreateOutcome::Conflict { existing_id } => {
+                return Err(Error::Invalid(format!(
+                    "idempotency_key 已用于其他内容的任务 {existing_id}（同一键只能提交相同内容）"
+                )));
+            }
+        };
+        store.set_source(&task_id, &params.source, now)?;
+        if params.max_model_calls > 0 {
+            store.set_budget(&task_id, params.max_model_calls, now)?;
+        }
+        // The goal and its acceptance live in the task context, so the
+        // plan card shows what "done" means without re-reading the chat,
+        // and the worker asks the model for it.
+        if !req.acceptance.is_empty() || !req.goal.is_empty() {
+            TaskContextStore::new(db).save(
+                &TaskContext {
+                    task_id: task_id.clone(),
+                    goal: req.goal.clone(),
+                    facts: Vec::new(),
+                    constraints: req.acceptance.clone(),
+                    evidence: Vec::new(),
+                    open_items: Vec::new(),
+                },
+                now,
+            )?;
+        }
+        // Plan-and-Execute: the draft becomes the task's plan, submitted
+        // for plan approval (draft = false, like the invite) — the
+        // worker runs it only after the plan is approved.
+        if let Some(steps) = draft {
+            let plan = PlanStore::new(db).create(&params.title, &req.goal, "", steps, false, now)?;
+            if !acceptance_items.is_empty() {
+                PlanStore::new(db).set_acceptance(&plan.id, &acceptance_items, now)?;
+            }
+            store.set_plan_id(&task_id, &plan.id, now)?;
+        }
+        // Durable subtasks: spawn one ledger child per subtask (same
+        // sequence as `task delegate`), each inheriting the parent's
+        // execution parameters, so the resident worker runs them with no
+        // further input and the parent joins on their results.
+        for (i, sub) in req.subtasks.iter().enumerate() {
+            let step_id = format!("sub-{}", i + 1);
+            ensure_delegation_step(db, &task_id, &step_id, &sub.title, now)?;
+            let d = DelegationStore::new(db).spawn(
+                &task_id,
+                &step_id,
+                ChildSpec::new(&sub.kind, &sub.title, "chat", sub.budget),
+                now,
+            )?;
+            crate::commands::task_run_params_child::inherit_params_for_child(
+                db, &task_id, &d.child_task, now,
+            )?;
+        }
+        Ok(SubmitOutcome { task_id, mode: proposed, duplicate: false })
+    })
 }
 

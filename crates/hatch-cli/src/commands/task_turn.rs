@@ -17,9 +17,12 @@ use hatch_browser::Broker;
 use hatch_core::time::{parse_rfc3339, Timestamp};
 use hatch_core::{CancelToken, Error, Result, Trust};
 use hatch_llm::{ChatMessage, Role, ToolCall};
-use hatch_policy::{Gatekeeper, PolicyConfig};
+use hatch_policy::{ApprovalQueue, Gatekeeper, PolicyConfig};
 use hatch_store::{params, Db, DbResultExt};
-use hatch_tasks::{ExecStatus, Lease, ResumePosition, UnitCallSpec, UnitContext, UnitStore};
+use hatch_tasks::{
+    ExecStatus, ExecUnit, Lease, ResumePosition, TaskApprovals, TaskStore, UnitCallSpec,
+    UnitContext, UnitStore,
+};
 use hatch_tools::{
     dispatch_call, BrowserClickExecutor, BrowserOpenExecutor, ExecutorRegistry, FetchUrlExecutor,
     IntentJudge, IntentReview, ToolContext,
@@ -43,6 +46,26 @@ pub(crate) fn react_executors(broker: Option<Arc<Broker>>) -> ExecutorRegistry {
             .with(Arc::new(BrowserClickExecutor { broker: b }));
     }
     exec
+}
+
+/// Stops a turn whose decision batch could not be recorded, and keeps
+/// why. The turn itself only sees a cancellation.
+#[derive(Default)]
+pub(crate) struct Halt {
+    pub cancel: CancelToken,
+    error: Cell<Option<Error>>,
+}
+
+impl Halt {
+    fn stop(&self, error: Error) {
+        self.error.set(Some(error));
+        self.cancel.cancel("任务的执行记录没有写入，已停止本回合");
+    }
+
+    /// The recording error, if that is what ended the turn.
+    pub(crate) fn check(&self) -> Result<()> {
+        self.error.take().map_or(Ok(()), Err)
+    }
 }
 
 pub(crate) struct TaskTurnState {
@@ -127,7 +150,10 @@ pub(crate) fn task_turn_state(db: &Db, task_id: &str, now: &Timestamp) -> Result
 /// and refuse the turn's browser session.
 /// On `Result`, record the observation. On `Answer`, remember the
 /// text (the unit is finished by the caller, which owns the turn's
-/// counts).
+/// counts). A new batch that cannot be recorded (the lease is lost, the
+/// database refuses) stops the turn through `halt` before any of its
+/// calls is dispatched: nobody could resume it, and an approval it asked
+/// for would not belong to the task.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn record_turn_event(
     units: &UnitStore,
@@ -140,6 +166,7 @@ pub(crate) fn record_turn_event(
     origin: &str,
     now: &Timestamp,
     kill_after_decision: bool,
+    halt: &Halt,
 ) {
     match ev {
         StepEvent::Decision {
@@ -210,11 +237,14 @@ pub(crate) fn record_turn_event(
                         batch_step: step as i64,
                         origin: origin.to_string(),
                     };
-                    if let Ok(unit) = units.begin_unit(task_id, lease, step_id, &specs, &ctx, now) {
-                        current_unit.set(Some(unit.unit_seq));
-                        if kill_after_decision {
-                            panic!("drill: terminate after decision");
+                    match units.begin_unit(task_id, lease, step_id, &specs, &ctx, now) {
+                        Ok(unit) => {
+                            current_unit.set(Some(unit.unit_seq));
+                            if kill_after_decision {
+                                panic!("drill: terminate after decision");
+                            }
                         }
+                        Err(e) => halt.stop(e),
                     }
                 }
             }
@@ -348,14 +378,19 @@ pub(crate) fn resume_pending_calls(
                 mode,
             }),
         };
-        let (tool, content, trust) = if hatch_agent::bridge::is_meta_call(&call.name) {
-            let (content, trust, _, tool, _) =
+        let (tool, content, trust, approvals) = if hatch_agent::bridge::is_meta_call(&call.name) {
+            let (content, trust, approvals, tool, _) =
                 hatch_agent::bridge_call::bridge_call(tools, &exec, &gate, &call, &None, &ctx);
-            (tool, content, trust)
+            (tool, content, trust, approvals)
         } else {
             let out = dispatch_call(tools, &exec, &gate, &call, &ctx);
-            (call.name, out.content, out.trust)
+            (call.name, out.content, out.trust, out.approval_id.into_iter().collect())
         };
+        // A batch recorded with its turn binds what it asks for by itself
+        // (see `hatch_store`); one from before that names no turn.
+        if context_missing {
+            bind_own_approvals(db, task_id, &origin, &approvals, unit.as_ref(), now)?;
+        }
         if trust.is_untrusted() {
             tainted = true;
         }
@@ -371,6 +406,31 @@ pub(crate) fn resume_pending_calls(
         );
     }
     Ok(pending.len())
+}
+
+/// Bind the approvals a batch without a recorded turn asked for to its
+/// task. One another conversation asked for is not the task's.
+fn bind_own_approvals(
+    db: &Db,
+    task_id: &str,
+    origin: &str,
+    approvals: &[String],
+    unit: Option<&ExecUnit>,
+    now: &Timestamp,
+) -> Result<()> {
+    let queue = ApprovalQueue::new(db);
+    for id in approvals {
+        let approval = queue.get(id)?;
+        if approval.origin != origin {
+            continue;
+        }
+        let Some(task) = TaskStore::new(db).get(task_id)? else {
+            continue;
+        };
+        let step = unit.map_or("", |u| u.step_id.as_str());
+        TaskApprovals::new(db).link(task_id, id, task.plan_version, step, now)?;
+    }
+    Ok(())
 }
 
 /// Replay a recorded unit's batch + observations into the session, so

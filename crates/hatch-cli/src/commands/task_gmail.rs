@@ -25,8 +25,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 /// One real-account run: account, scope, and (for the invite kind)
-/// the invite arguments. The CLI fills the defaults for `title` and
-/// `prompt`, so the worker always has both.
+/// the invite arguments. The CLI fills the default for `title`, so the
+/// worker always has one.
+#[derive(Clone)]
 pub struct GmailRun {
     /// The account's own address (also the `from` of any send).
     pub user_email: String,
@@ -40,13 +41,15 @@ pub struct GmailRun {
     pub max: u64,
     /// Task title (CLI default: "简报：最近邮件" / "邀请：<标题>").
     pub title: String,
-    /// Gather instruction (CLI default asks for recent decisions).
-    pub prompt: String,
+    /// Instruction given for this run. `None` keeps what the task records
+    /// (see `task_instruction`).
+    pub prompt: Option<String>,
     /// Invite arguments; `None` for the brief kind.
     pub invite: Option<GmailInviteArgs>,
 }
 
 /// The invite's arguments, all from CLI flags.
+#[derive(Clone)]
 pub struct GmailInviteArgs {
     /// Meeting title.
     pub event_title: String,
@@ -134,7 +137,7 @@ pub(crate) fn run_worker_gmail(
     };
     let input = RunInput {
         title: Some(run.title.clone()),
-        prompt: Some(run.prompt.clone()),
+        prompt: run.prompt.clone(),
         invite_spec,
         invite_sender: Some(
             Arc::new(GmailSender::new(GmailConfig::cli_path())) as Arc<dyn MailSender>
@@ -147,6 +150,7 @@ pub(crate) fn run_worker_gmail(
             .map(|i| i.calendar.clone())
             .unwrap_or_else(|| "local".into()),
         source: "gmail",
+        gmail: Some(run.clone()),
     };
     run_worker_core(db, &world, None, out_dir, opts, &mut source, input)
 }

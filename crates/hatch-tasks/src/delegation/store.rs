@@ -52,6 +52,7 @@ impl<'a> DelegationStore<'a> {
                 params![parent_task, child_id, step_id, ts],
             )
             .db()?;
+            super::recovery::reopen_step(c, &parent_task, &step_id, &ts)?;
             insert_event(
                 c,
                 &parent_task,
@@ -103,11 +104,13 @@ impl<'a> DelegationStore<'a> {
         Ok(row)
     }
 
+    /// Oldest first. The time is in whole seconds, so the order of
+    /// insertion decides within one.
     pub fn list_for_parent(&self, parent_task: &str) -> Result<Vec<Delegation>> {
         let c = self.db.conn();
         let mut st = c
             .prepare(&format!(
-                "SELECT {DELEGATION_COLS} FROM task_delegations WHERE parent_task = ?1 ORDER BY created_at"
+                "SELECT {DELEGATION_COLS} FROM task_delegations WHERE parent_task = ?1 ORDER BY created_at, rowid"
             ))
             .db()?;
         let rows = st.query_map(params![parent_task], delegation_row).db()?;
@@ -117,7 +120,7 @@ impl<'a> DelegationStore<'a> {
     /// A child reports its structured result. The delegation moves to
     /// done (or failed, when `failure_kind` is set) and the parent
     /// gets a `child_completed` / `child_failed` event; a parent
-    /// blocked waiting on children is woken to `waiting` so the next
+    /// blocked waiting on children is queued again so the next
     /// run can consume. One transaction: the report, the wake-up and
     /// the event commit together, so a kill after the handoff cannot
     /// leave the parent asleep with a result in hand.
@@ -161,11 +164,13 @@ impl<'a> DelegationStore<'a> {
             .db()?;
             insert_event(c, &parent, kind, &step, &summary, &ts)?;
             // Wake the parent: it was blocked on its children, and
-            // one just reported. `waiting` means the next run claims
-            // it; the conditional UPDATE refuses if the parent moved
-            // on (cancelled, or already woken by another child).
+            // one just reported. Queued, not `waiting`: a child's
+            // report is no failed attempt, and counting each as a
+            // retry would strand a parent of many. The conditional
+            // UPDATE refuses if the parent moved on (cancelled, or
+            // already woken by another child).
             c.execute(
-                "UPDATE tasks SET status = 'waiting', blocked_kind = '', error = '', updated_at = ?2 WHERE id = ?1 AND status = 'blocked' AND blocked_kind = 'children'",
+                "UPDATE tasks SET status = 'queued', blocked_kind = '', error = '', updated_at = ?2 WHERE id = ?1 AND status = 'blocked' AND blocked_kind = 'children'",
                 params![parent, ts],
             )
             .db()?;

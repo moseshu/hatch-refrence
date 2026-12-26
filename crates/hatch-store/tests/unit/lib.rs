@@ -63,8 +63,9 @@ fn v26_turn_id_migrates_old_approvals() {
             [],
         )
         .unwrap();
+    // A database that old has no trigger reading the column either.
     db.conn()
-        .execute("ALTER TABLE approvals DROP COLUMN turn_id", [])
+        .execute_batch("DROP TRIGGER approvals_of_task_turns; ALTER TABLE approvals DROP COLUMN turn_id")
         .unwrap();
     db.migrate().unwrap();
     let turn_id: String = db
@@ -398,4 +399,79 @@ fn shared_across_threads_and_reentrant_inside_transactions() {
     })
     .unwrap();
     assert_eq!(db.meta("x").unwrap().as_deref(), Some("1"));
+}
+
+/// An approval asked for by a task's recorded turn, by class.
+fn asked_by_turn(db: &Db, id: &str, class: &str, status: &str, turn: &str) {
+    db.conn()
+        .execute(
+            "INSERT INTO approvals(id, idempotency_key, kind, action_class, title, preview, payload, payload_hash, reasons, status, origin, created_at, expires_at, decided_at, note, turn_id)
+                 VALUES(?1, ?1, 'k', ?2, 't', 'p', '{}', 'h', '[]', ?3, 'chat:s1', '2026-11-24T00:00:00Z', '2026-11-27T00:00:00Z', NULL, '', ?4)",
+            [id, class, status, turn],
+        )
+        .unwrap();
+}
+
+fn bound(db: &Db) -> Vec<(String, String, i64, String)> {
+    let conn = db.conn();
+    let mut rows = conn
+        .prepare("SELECT approval_id, task_id, plan_version, step_id FROM task_approvals ORDER BY approval_id")
+        .unwrap();
+    let rows = rows
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .unwrap();
+    rows.map(|row| row.unwrap()).collect()
+}
+
+#[test]
+fn what_a_task_turn_asks_for_is_bound_to_the_task_at_once() {
+    let db = Db::open_in_memory().unwrap();
+    db.conn()
+        .execute_batch(
+            "INSERT INTO tasks(id, kind, title, owner, status, last_heartbeat, created_at, updated_at, plan_version)
+                 VALUES('tsk_1', 'react', 't', 'chat', 'running', '2026-11-24T00:00:00Z', '2026-11-24T00:00:00Z', '2026-11-24T00:00:00Z', 3);
+             INSERT INTO task_units(task_id, unit_seq, step_id, calls_json, status, model_calls, tool_calls, created_at, updated_at, turn_id)
+                 VALUES('tsk_1', 1, 'gather', '[]', 'pending', 0, 0, '2026-11-24T00:00:00Z', '2026-11-24T00:00:00Z', 'turn-1'),
+                       ('tsk_1', 2, 'gather', '[]', 'pending', 0, 0, '2026-11-24T00:00:00Z', '2026-11-24T00:00:00Z', 'turn-1');",
+        )
+        .unwrap();
+    asked_by_turn(&db, "apr_1", "send_message", "pending", "turn-1");
+    // A question, a page, a chat turn's mail, and one of no turn at all.
+    asked_by_turn(&db, "apr_2", "read_personal", "pending", "turn-1");
+    asked_by_turn(&db, "apr_3", "fetch_web", "pending", "turn-1");
+    asked_by_turn(&db, "apr_4", "send_message", "pending", "turn-chat");
+    asked_by_turn(&db, "apr_5", "send_message", "pending", "");
+    let row = |id: &str, version| (id.to_string(), "tsk_1".to_string(), version, "gather".to_string());
+    assert_eq!(bound(&db), [row("apr_1", 3)]);
+
+    // A database from before the rule: what is still undecided is bound
+    // to the first version, once.
+    db.conn()
+        .execute_batch("DROP TRIGGER approvals_of_task_turns; DELETE FROM task_approvals;")
+        .unwrap();
+    asked_by_turn(&db, "apr_6", "send_message", "executed", "turn-1");
+    db.migrate().unwrap();
+    assert_eq!(bound(&db), [row("apr_1", 1)]);
+    db.conn().execute("DELETE FROM task_approvals", []).unwrap();
+    db.migrate().unwrap();
+    assert!(bound(&db).is_empty());
+}
+
+#[test]
+fn a_task_from_before_identities_were_recorded_has_none() {
+    let db = Db::open_in_memory().unwrap();
+    db.conn()
+        .execute_batch(
+            "ALTER TABLE tasks DROP COLUMN run_identity;
+             INSERT INTO tasks(id, kind, title, owner, status, last_heartbeat, created_at, updated_at, source)
+                 VALUES('tsk_1', 'react', 't', 'chat', 'queued', '2026-11-24T00:00:00Z', '2026-11-24T00:00:00Z', '2026-11-24T00:00:00Z', 'gmail');",
+        )
+        .unwrap();
+    db.migrate().unwrap();
+    db.migrate().unwrap();
+    let identity: String = db
+        .conn()
+        .query_row("SELECT run_identity FROM tasks WHERE id = 'tsk_1'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(identity, "");
 }

@@ -110,6 +110,40 @@ fn api_create_idempotency() {
     shutdown.store(true, Ordering::SeqCst);
 }
 
+/// A client that retries its create must not undo what the user changed on
+/// the task since: the budget they raised, the source they gave it.
+#[test]
+fn api_create_repeated_leaves_the_task_as_it_is_now() {
+    let env = env();
+    let (addr, shutdown) = start(&env, Some("tok-123".into()), 20);
+    let auth = authed("tok-123");
+    let auth_refs: Vec<(&str, &str)> = auth.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let body = serde_json::json!({
+        "kind": "react",
+        "title": "比较两种方案",
+        "max_model_calls": 1,
+        "idempotency_key": "api-budget",
+    })
+    .to_string();
+    let submit = || {
+        let (status, _, resp) = raw(addr, "POST", "/v1/tasks", &auth_refs, &body);
+        assert_eq!(status, 202, "{resp}");
+        serde_json::from_str::<Value>(&resp).unwrap()
+    };
+    let first = submit();
+    let id = first["id"].as_str().unwrap();
+    let store = TaskStore::new(&env.ctx.app.db);
+    let stored = || store.get(id).unwrap().unwrap();
+    assert_eq!((stored().max_model_calls, stored().source.as_str()), (1, "fixture"));
+
+    store.set_budget(id, 5, &now()).unwrap();
+    store.set_source(id, "gmail", &now()).unwrap();
+    let again = submit();
+    assert_eq!((again["id"].as_str().unwrap(), &again["duplicate"]), (id, &Value::Bool(true)));
+    assert_eq!((stored().max_model_calls, stored().source.as_str()), (5, "gmail"));
+    shutdown.store(true, Ordering::SeqCst);
+}
+
 /// Validation: unknown kind, missing world, and a world dir
 /// that does not exist are all 400s.
 #[test]

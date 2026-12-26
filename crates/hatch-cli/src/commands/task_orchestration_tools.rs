@@ -31,9 +31,9 @@ impl Tool for SubmitGoalTool {
                 "acceptance_items": {"type": "array", "items": {"type": "object"}, "description": "optional: structured acceptance items frozen with the plan draft. Predicate: {kind:\"predicate\", id, left:{step, field}, op:\"equals|contains|exists|count_at_least\", right:{kind:\"field\", step, field} or {kind:\"literal\", value}, normalize?:\"rfc3339_tz|text\"}. Fields: event.title/starts_at/ends_at/location/attendees, mail.from/to/subject/body/meeting_time, file.path/content/bytes. NL: {kind:\"nl\", id, expected}."},
                 "idempotency_key": {"type": "string", "description": "optional: caller idempotency key; same key + same content returns the same task, different content conflicts. Derived from the goal when omitted."},
                 "steps": {"type": "array", "items": {"type": "object"}, "description": "optional: Plan-and-Execute plan draft, each step {id, title, tool, arguments, expected}."},
-                "subtasks": {"type": "array", "items": {"type": "object", "properties": {"title": {"type": "string"}, "kind": {"type": "string"}, "budget": {"type": "integer"}}, "required": ["title"]}, "description": "optional: parallelizable sub-questions, each {title, kind?, budget?}."},
+                "subtasks": {"type": "array", "items": {"type": "object", "properties": {"title": {"type": "string"}, "kind": {"type": "string"}, "budget": {"type": "integer"}}, "required": ["title"]}, "description": "optional: parallelizable sub-questions, each {title, kind?, budget?}. A subtask is carried out from its title, so state its whole objective there; it also sees the overall goal, prompt and acceptance."},
                 "observe": {"type": "boolean", "description": "optional: true means a single question depending on live observation (web search, opening unseen pages, troubleshooting), routed to bounded ReAct. May be omitted when the goal contains a URL."},
-                "prompt": {"type": "string", "description": "optional: execution prompt, overriding the default gather instruction."},
+                "prompt": {"type": "string", "description": "optional: instructions for carrying out the goal; the model gets them together with the goal."},
                 "world": {"type": "string", "description": "optional: fixture world directory (eval/tests); omit for the gmail source."},
                 "source": {"type": "string", "description": "optional: fixture (default) or gmail."},
                 "gmail_user": {"type": "string", "description": "required for the gmail source: account email."},
@@ -130,7 +130,8 @@ impl Tool for TaskStatusTool {
 }
 
 /// One task's progress as text: status, plan version, per-step
-/// progress, pending approvals, blocked reason, children.
+/// progress, pending approvals, blocked reason, children, and what a
+/// finished result lacks.
 pub fn format_task_status(db: &Db, task_id: &str) -> Result<String> {
     let d: TaskDetail = detail(db, task_id)?;
     let pending = d
@@ -147,6 +148,12 @@ pub fn format_task_status(db: &Db, task_id: &str) -> Result<String> {
     }
     if !d.error.is_empty() {
         s.push_str(&format!("，错误：{}", d.error));
+    }
+    if !d.gaps.is_empty() {
+        s.push_str(&format!("\n结果不完整，缺 {} 处：", d.gaps.len()));
+        for gap in &d.gaps {
+            s.push_str(&format!("\n  - {gap}"));
+        }
     }
     for step in &d.steps {
         s.push_str(&format!(

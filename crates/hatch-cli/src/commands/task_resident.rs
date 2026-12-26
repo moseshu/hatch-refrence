@@ -32,25 +32,31 @@
 //! 2s, 4s, 8s … capped at 60s — instead of hammering the ledger
 //! every sweep; a successful run clears the backoff.
 //!
-//! The worker runs the scripted model only (`WorkerOpts::router`
-//! stays `None`): wiring the daemon's configured router in is P1
-//! pilot work, and this task's verification is script-model only.
+//! T02: a task whose stored driver is `live` gets a fresh router from
+//! the server's configuration on every claim; a `scripted` task and a
+//! pre-driver row never do. What a run without a model may still do is
+//! decided in one place, `task_driver::preflight` — a held task is
+//! left alone here until what it waits for exists.
 //! All durable state lives in the ledger — the loop itself holds
 //! nothing but the backoff map, so a daemon restart is just a fresh
 //! loop over the same rows.
 
+use super::task_delegate::report_ended_children;
+use super::task_driver::{preflight, Driver, Supplies};
 use super::task_gmail::run_worker_gmail;
 use super::task_run_params::RunParams;
 use super::task_worker::{run_worker, run_worker_core, RunInput, WorkerOpts};
-use crate::app::App;
+use crate::app::{build_router, App};
 use hatch_connectors::mail::fixture::FixtureMailbox;
-use hatch_core::Result;
+use hatch_core::{Error, Result};
 use hatch_eval::{Expectations, Persona, World};
+use hatch_llm::Router;
 use hatch_policy::{ApprovalQueue, ApprovalStatus};
 use hatch_tasks::{
-    BlockedKind, DelegationStatus, DelegationStore, Task, TaskApprovals, TaskStatus, TaskStore,
+    BlockedKind, DelegationStatus, DelegationStore, ExecStatus, Task, TaskApprovals, TaskStatus, TaskStore,
     UnitStore,
 };
+use hatch_workers::RouterFactory;
 use std::collections::HashMap;
 use std::sync::mpsc;
 use std::sync::Arc;
@@ -79,8 +85,40 @@ fn approval_is_decided(status: ApprovalStatus) -> bool {
 /// read-only probe — the claim itself happens inside
 /// `run_worker_core`, atomically, so a CLI run racing the resident
 /// worker cannot both win.
-fn is_ready(app: &App, task: &Task) -> Result<bool> {
+fn is_ready(
+    app: &App,
+    task: &Task,
+    params: &RunParams,
+    routers: Option<&RouterFactory>,
+) -> Result<bool> {
+    match (task.status, task.blocked_kind) {
+        // A model showed up: continue on its own.
+        (TaskStatus::Blocked, BlockedKind::Model) => {
+            Ok(!still_held(app, task, params, routers)?)
+        }
+        // Only the user releases these: an approval decided earlier
+        // says nothing about a pause or a missing answer.
+        (
+            TaskStatus::Blocked,
+            BlockedKind::Paused
+            | BlockedKind::Confirm
+            | BlockedKind::MissingInfo
+            | BlockedKind::Login,
+        ) => Ok(false),
+        // Anything else runs as soon as there is news. If it lacks a
+        // model or a driver the run holds it with that reason, so the
+        // user sees what it waits for now.
+        _ => has_news(app, task),
+    }
+}
+
+/// Whether the ledger has work for this task: it never started, it may
+/// retry, or what it was blocked on arrived.
+fn has_news(app: &App, task: &Task) -> Result<bool> {
     let db = &app.db;
+    if task.kind == "delegate-join" {
+        report_ended_children(db, &task.id, &hatch_core::time::now())?;
+    }
     match task.status {
         TaskStatus::Queued => {
             if task.kind == "delegate-join" {
@@ -111,25 +149,49 @@ fn is_ready(app: &App, task: &Task) -> Result<bool> {
             Ok(used < task.max_model_calls)
         }
         TaskStatus::Blocked => {
-            // A decided approval linked to the task. A dangling
+            // A decided approval linked to the task — but only once no
+            // linked approval is open any more: a task waiting on its
+            // second approval is not woken by the first. A dangling
             // link (the approval row is gone) is skipped, not an
             // error — the probe must not fail the whole sweep.
+            // What a finished step asked for (a mail its model turn
+            // proposed) is the user's to decide in their own time: the
+            // task goes on without it either way.
+            let now = hatch_core::time::now();
+            let steps = UnitStore::new(db).list_steps(&task.id)?;
+            let ended = |step_id: &str, how: ExecStatus| {
+                steps.iter().any(|s| s.step_id == step_id && s.status == how)
+            };
+            let (mut decided, mut open) = (false, false);
             for link in TaskApprovals::new(db).for_task(&task.id)? {
+                if ended(&link.step_id, ExecStatus::Done) {
+                    continue;
+                }
                 let Ok(approval) = ApprovalQueue::new(db).get(&link.approval_id) else {
                     continue;
                 };
-                if approval_is_decided(approval.status) {
-                    return Ok(true);
-                }
+                let status = approval.status_at(&now);
+                decided |= approval_is_decided(status);
+                open |= matches!(status, ApprovalStatus::Pending | ApprovalStatus::NeedsReview);
+            }
+            if decided && !open {
+                return Ok(true);
             }
             // A done or failed child to consume (delegate-join).
-            if matches!(
-                task.blocked_kind,
-                BlockedKind::Children | BlockedKind::Verification
-            ) {
+            // `verification` means the join already saw the failed
+            // branch and asked for a human: only a new result is news.
+            // Nor is a failure the join already settled, by failing its
+            // step: the parent would run on every sweep, ahead of the very
+            // children it waits for.
+            let failure_is_news = task.blocked_kind == BlockedKind::Children;
+            if failure_is_news || task.blocked_kind == BlockedKind::Verification {
                 let ds = DelegationStore::new(db).list_for_parent(&task.id)?;
-                return Ok(ds.iter().any(|d| {
-                    matches!(d.status, DelegationStatus::Done | DelegationStatus::Failed)
+                return Ok(ds.iter().any(|d| match d.status {
+                    DelegationStatus::Done => true,
+                    DelegationStatus::Failed => {
+                        failure_is_news && !ended(&d.step_id, ExecStatus::Failed)
+                    }
+                    _ => false,
                 }));
             }
             Ok(false)
@@ -138,11 +200,72 @@ fn is_ready(app: &App, task: &Task) -> Result<bool> {
     }
 }
 
+/// The routers for tasks: the server's configured models with the
+/// interactive limits, built fresh per run. `None` = no model.
+fn task_routers(app: &App) -> Option<RouterFactory> {
+    if app.config.resolved_models().is_empty() {
+        return None;
+    }
+    let (config, home, limits) = (app.config.clone(), app.home.clone(), app.default_limits());
+    Some(Arc::new(move || {
+        build_router(&config, &home, limits.clone()).map_err(|e| Error::Config(format!("{e:#}")))
+    }))
+}
+
+/// Whether a task held for a model would only be held again (T02).
+fn still_held(
+    app: &App,
+    task: &Task,
+    params: &RunParams,
+    routers: Option<&RouterFactory>,
+) -> Result<bool> {
+    let router = params.driver == Some(Driver::Live) && routers.is_some_and(|build| build().is_ok());
+    let have = Supplies {
+        router,
+        router_error: None,
+        fixture_world: params.source != "gmail" && params.world.is_some(),
+        real_mail: params.source == "gmail",
+    };
+    Ok(preflight(&app.db, task, Some(params), have)?.is_some())
+}
+
 /// Run one ready task, from its persisted parameters. Returns the
 /// report's task id on a run (the task may have finished, blocked,
 /// or waited — all are progress, not errors); `Err` only when the
 /// run itself could not start (a missing world, a lost claim race).
-fn run_ready_task(app: &Arc<App>, task: &Task, params: &RunParams) -> Result<String> {
+fn run_ready_task(
+    app: &Arc<App>,
+    task: &Task,
+    params: &RunParams,
+    routers: Option<&RouterFactory>,
+) -> Result<String> {
+    let (router, router_error) = match routers {
+        Some(build) if params.driver == Some(Driver::Live) => match build() {
+            Ok(r) => (Some(Arc::new(r)), None),
+            Err(e) => {
+                eprintln!("常驻 worker 为 task {} 构造模型路由失败：{e:#}", task.id);
+                (None, Some(e.to_string()))
+            }
+        },
+        _ => (None, None),
+    };
+    let result = run_with_router(app, task, params, router.clone(), router_error);
+    // Usage is recorded for a failed run too: the calls were made.
+    if let Some(r) = &router {
+        if let Err(e) = app.record_usage(r, &hatch_core::time::now()) {
+            eprintln!("常驻 worker 记录 task {} 的模型用量失败：{e:#}", task.id);
+        }
+    }
+    result
+}
+
+fn run_with_router(
+    app: &Arc<App>,
+    task: &Task,
+    params: &RunParams,
+    router: Option<Arc<Router>>,
+    router_error: Option<String>,
+) -> Result<String> {
     let out_dir = params.out_dir_for(&app.home, &task.id);
     let _ = std::fs::create_dir_all(&out_dir);
     let opts = WorkerOpts {
@@ -151,7 +274,8 @@ fn run_ready_task(app: &Arc<App>, task: &Task, params: &RunParams) -> Result<Str
         lease_ttl_secs: params.lease_ttl_secs,
         now_override: None,
         kill: Default::default(),
-        router: None,
+        router,
+        router_error,
         app: Some(Arc::clone(app)),
         max_model_calls: if params.max_model_calls > 0 {
             Some(params.max_model_calls)
@@ -219,11 +343,19 @@ pub struct ResidentWorker {
     app: Arc<App>,
     sweep: Duration,
     backoff: HashMap<String, (u32, Instant)>,
+    routers: Option<RouterFactory>,
 }
 
 impl ResidentWorker {
     pub fn new(app: &Arc<App>) -> Self {
+        Self::with_routers(app, task_routers(app))
+    }
+
+    /// With an explicit router factory: tests inject a stand-in model
+    /// here instead of the production path carrying a script.
+    pub fn with_routers(app: &Arc<App>, routers: Option<RouterFactory>) -> Self {
         ResidentWorker {
+            routers,
             app: Arc::clone(app),
             sweep: Duration::from_secs(app.config.tasks.resident_sweep_secs.max(1)),
             backoff: HashMap::new(),
@@ -261,7 +393,7 @@ impl ResidentWorker {
                     continue;
                 }
             };
-            let ready = match is_ready(&self.app, task) {
+            let ready = match is_ready(&self.app, task, &params, self.routers.as_ref()) {
                 Ok(r) => r,
                 Err(e) => {
                     eprintln!("常驻 worker 检查 task {} 失败：{e:#}", task.id);
@@ -271,7 +403,7 @@ impl ResidentWorker {
             if !ready {
                 continue;
             }
-            match run_ready_task(&self.app, task, &params) {
+            match run_ready_task(&self.app, task, &params, self.routers.as_ref()) {
                 Ok(_) => {
                     self.backoff.remove(&task.id);
                 }
@@ -280,7 +412,12 @@ impl ResidentWorker {
                     // missing world is a configuration error. Both
                     // back off instead of hammering the ledger.
                     let failures = self.backoff.get(&task.id).map(|(n, _)| *n).unwrap_or(0) + 1;
-                    let secs = 2u64.saturating_pow(failures.min(6)).min(60);
+                    // A provider outage lasts longer than a lost race:
+                    // space its few retries out over minutes.
+                    let secs = match e {
+                        Error::Model(_) => (30 * 2u64.pow(failures.min(4))).min(300),
+                        _ => 2u64.pow(failures.min(6)).min(60),
+                    };
                     eprintln!(
                         "常驻 worker 运行 task {} 失败（第 {failures} 次，{secs}s 后重试）：{e:#}",
                         task.id

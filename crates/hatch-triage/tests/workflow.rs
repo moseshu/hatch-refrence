@@ -5,7 +5,7 @@ use hatch_connectors::mail::fixture::{FileOutbox, FixtureMail, FixtureMailbox};
 use hatch_connectors::CalendarRepo;
 use hatch_core::time::parse_rfc3339;
 use hatch_llm::scripted::FnModel;
-use hatch_llm::{ChatResponse, Router, Workload};
+use hatch_llm::{ChatResponse, LlmError, Router, Workload};
 use hatch_policy::{ApprovalQueue, ApprovalStatus, AttentionPolicy, Gatekeeper, PolicyConfig};
 use hatch_store::Db;
 use hatch_tools::{CreateEventExecutor, ExecutorRegistry, SendEmailExecutor};
@@ -160,4 +160,84 @@ fn budget_stop_resumes_next_run() {
         "the mail left over from the budget stop is picked up"
     );
     assert!(!r.budget_stopped);
+}
+
+/// A cancelled run stops at once: the mails it did not reach are left for
+/// the next run, not put down as impossible to classify.
+#[test]
+fn a_cancelled_run_leaves_the_rest_for_the_next_one() {
+    let db = Db::open_in_memory().unwrap();
+    let exec = ExecutorRegistry::new();
+    let gate = Gatekeeper::new(PolicyConfig::default());
+    let mails = vec![
+        mail(1, "news@a.example", "周刊1", "x"),
+        mail(2, "news@a.example", "周刊2", "y"),
+        mail(3, "news@a.example", "周刊3", "z"),
+    ];
+    let now = parse_rfc3339("2026-11-03T02:00:00Z").unwrap();
+    let stopped = Router::single(model());
+    let left = std::sync::Mutex::new(1);
+    let hold = stopped.charge_calls(
+        None,
+        Arc::new(move || {
+            let mut left = left.lock().unwrap();
+            if *left == 0 {
+                return Err(LlmError::cancelled("stop"));
+            }
+            *left -= 1;
+            Ok(())
+        }),
+    );
+    let wf = TriageWorkflow {
+        db: &db,
+        router: &stopped,
+        gate: &gate,
+        executors: &exec,
+        attention: AttentionPolicy::default(),
+        config: TriageConfig::default(),
+    };
+    let result = wf.run(&mut FixtureMailbox::new("me", mails.clone()), &now);
+    assert!(matches!(result, Err(hatch_core::Error::Cancelled(_))));
+    let judged: i64 = db
+        .conn()
+        .query_row("SELECT COUNT(*) FROM workflow_steps WHERE step = 'classify'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(judged, 1);
+    drop(hold);
+
+    let fresh = Router::single(model());
+    let wf = TriageWorkflow { router: &fresh, ..wf };
+    let r = wf.run(&mut FixtureMailbox::new("me", mails), &now).unwrap();
+    assert_eq!(r.processed, 2);
+    assert!(r.not_done.is_empty(), "{:?}", r.not_done);
+}
+
+/// Every mail the model failed on is reported with the reason, once per
+/// reason however many mails there are.
+#[test]
+fn a_run_whose_model_failed_says_what_is_missing() {
+    let db = Db::open_in_memory().unwrap();
+    let exec = ExecutorRegistry::new();
+    let gate = Gatekeeper::new(PolicyConfig::default());
+    let now = parse_rfc3339("2026-11-03T02:00:00Z").unwrap();
+    let mails = vec![mail(1, "news@a.example", "周刊1", "x"), mail(2, "news@a.example", "周刊2", "y")];
+    let run = |router: &Router| {
+        TriageWorkflow {
+            db: &db,
+            router,
+            gate: &gate,
+            executors: &exec,
+            attention: AttentionPolicy::default(),
+            config: TriageConfig::default(),
+        }
+        .run(&mut FixtureMailbox::new("me", mails.clone()), &now)
+        .unwrap()
+    };
+    let refusing = FnModel::new("refusing", |_| Err(LlmError::permanent("HTTP 401: invalid key")));
+    let gaps = run(&Router::single(Arc::new(refusing))).gaps();
+    assert_eq!(gaps.len(), 1, "{gaps:?}");
+    assert!(gaps[0].starts_with("2 封邮件分类失败") && gaps[0].contains("HTTP 401"), "{gaps:?}");
+
+    // The next run gets to them, and nothing is missing any more.
+    assert!(run(&Router::single(model())).gaps().is_empty());
 }
