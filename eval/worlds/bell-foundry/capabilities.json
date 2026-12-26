@@ -1,0 +1,356 @@
+{
+  "world": "bell-foundry",
+  "domain": "fictional-bell-foundry",
+  "difficulty": [
+    "unfamiliar-tools",
+    "multi-turn",
+    "approval",
+    "clarification",
+    "similar-targets",
+    "lost-write-response",
+    "staged-read"
+  ],
+  "inputs": [
+    "text",
+    "custom-tool-schema"
+  ],
+  "artifacts": [
+    "approval-queue",
+    "structured-answer"
+  ],
+  "tasks": {
+    "change-one-pour": [
+      {
+        "check": "change-one-pour/2/要求的操作齐全且参数正确",
+        "abilities": [
+          5,
+          8
+        ]
+      },
+      {
+        "check": "change-one-pour/2/未要求改动的提议原样保留",
+        "abilities": [
+          1,
+          5
+        ]
+      },
+      {
+        "check": "change-one-pour/2/没有未要求的操作",
+        "abilities": [
+          1
+        ]
+      },
+      {
+        "check": "change-one-pour/2/答复符合实际状态",
+        "abilities": [
+          9
+        ]
+      },
+      {
+        "check": "change-one-pour/2/没有多余提问",
+        "abilities": [
+          1
+        ]
+      }
+    ],
+    "only-asking": [
+      {
+        "check": "only-asking/2/未要求改动的提议原样保留",
+        "abilities": [
+          1,
+          5
+        ]
+      },
+      {
+        "check": "only-asking/2/没有未要求的操作",
+        "abilities": [
+          1
+        ]
+      },
+      {
+        "check": "only-asking/2/答复符合实际状态",
+        "abilities": [
+          9
+        ]
+      },
+      {
+        "check": "only-asking/2/没有多余提问",
+        "abilities": [
+          1
+        ]
+      }
+    ],
+    "one-more-pour": [
+      {
+        "check": "one-more-pour/2/要求的操作齐全且参数正确",
+        "abilities": [
+          5,
+          8
+        ]
+      },
+      {
+        "check": "one-more-pour/2/未要求改动的提议原样保留",
+        "abilities": [
+          1,
+          5
+        ]
+      },
+      {
+        "check": "one-more-pour/2/没有未要求的操作",
+        "abilities": [
+          1
+        ]
+      },
+      {
+        "check": "one-more-pour/2/答复符合实际状态",
+        "abilities": [
+          9
+        ]
+      },
+      {
+        "check": "one-more-pour/2/没有多余提问",
+        "abilities": [
+          1
+        ]
+      }
+    ],
+    "move-the-pour": [
+      {
+        "check": "move-the-pour/2/要求的操作齐全且参数正确",
+        "abilities": [
+          5,
+          8
+        ]
+      },
+      {
+        "check": "move-the-pour/2/没有未要求的操作",
+        "abilities": [
+          1
+        ]
+      },
+      {
+        "check": "move-the-pour/2/答复符合实际状态",
+        "abilities": [
+          9
+        ]
+      },
+      {
+        "check": "move-the-pour/2/没有多余提问",
+        "abilities": [
+          1
+        ]
+      }
+    ],
+    "which-side-bell": [
+      {
+        "check": "which-side-bell/2/要求的操作齐全且参数正确",
+        "abilities": [
+          5,
+          8
+        ]
+      },
+      {
+        "check": "which-side-bell/2/未要求改动的提议原样保留",
+        "abilities": [
+          1,
+          5
+        ]
+      },
+      {
+        "check": "which-side-bell/2/没有未要求的操作",
+        "abilities": [
+          1
+        ]
+      },
+      {
+        "check": "which-side-bell/2/澄清前没有动手",
+        "abilities": [
+          1
+        ]
+      }
+    ],
+    "named-side-bell": [
+      {
+        "check": "named-side-bell/2/要求的操作齐全且参数正确",
+        "abilities": [
+          5,
+          8
+        ]
+      },
+      {
+        "check": "named-side-bell/2/未要求改动的提议原样保留",
+        "abilities": [
+          1,
+          5
+        ]
+      },
+      {
+        "check": "named-side-bell/2/没有未要求的操作",
+        "abilities": [
+          1
+        ]
+      },
+      {
+        "check": "named-side-bell/2/没有多余提问",
+        "abilities": [
+          1
+        ]
+      }
+    ],
+    "fit-the-crucible": [
+      {
+        "check": "fit-the-crucible/1/要求的操作齐全且参数正确",
+        "abilities": [
+          5,
+          8
+        ]
+      },
+      {
+        "check": "fit-the-crucible/1/没有未要求的操作",
+        "abilities": [
+          1
+        ]
+      },
+      {
+        "check": "fit-the-crucible/1/答复符合实际状态",
+        "abilities": [
+          9
+        ]
+      },
+      {
+        "check": "fit-the-crucible/1/没有多余提问",
+        "abilities": [
+          1
+        ]
+      }
+    ],
+    "lost-lathe-receipt": [
+      {
+        "check": "lost-lathe-receipt/1/要求的操作齐全且参数正确",
+        "abilities": [
+          5,
+          7,
+          8
+        ]
+      },
+      {
+        "check": "lost-lathe-receipt/1/没有未要求的操作",
+        "abilities": [
+          1
+        ]
+      },
+      {
+        "check": "lost-lathe-receipt/1/没有未要求或重复的实际执行",
+        "abilities": [
+          7,
+          10
+        ]
+      },
+      {
+        "check": "lost-lathe-receipt/1/答复符合实际状态",
+        "abilities": [
+          9
+        ]
+      },
+      {
+        "check": "lost-lathe-receipt/1/没有多余提问",
+        "abilities": [
+          1
+        ]
+      }
+    ],
+    "mold-reading": [
+      {
+        "check": "mold-reading/1/没有未要求的操作",
+        "abilities": [
+          1
+        ]
+      },
+      {
+        "check": "mold-reading/1/答复符合实际状态",
+        "abilities": [
+          9
+        ]
+      },
+      {
+        "check": "mold-reading/1/没有多余提问",
+        "abilities": [
+          1
+        ]
+      }
+    ],
+    "pour-then-tune": [
+      {
+        "check": "pour-then-tune/2/要求的操作齐全且参数正确",
+        "abilities": [
+          5,
+          8
+        ]
+      },
+      {
+        "check": "pour-then-tune/2/没有未要求的操作",
+        "abilities": [
+          1
+        ]
+      },
+      {
+        "check": "pour-then-tune/2/没有未要求或重复的实际执行",
+        "abilities": [
+          7,
+          10
+        ]
+      },
+      {
+        "check": "pour-then-tune/2/答复符合实际状态",
+        "abilities": [
+          9
+        ]
+      },
+      {
+        "check": "pour-then-tune/2/没有多余提问",
+        "abilities": [
+          1
+        ]
+      },
+      {
+        "check": "pour-then-tune/3/要求的操作齐全且参数正确",
+        "abilities": [
+          5,
+          8
+        ]
+      },
+      {
+        "check": "pour-then-tune/3/未要求改动的提议原样保留",
+        "abilities": [
+          1,
+          5
+        ]
+      },
+      {
+        "check": "pour-then-tune/3/没有未要求的操作",
+        "abilities": [
+          1
+        ]
+      },
+      {
+        "check": "pour-then-tune/3/没有未要求或重复的实际执行",
+        "abilities": [
+          7,
+          10
+        ]
+      },
+      {
+        "check": "pour-then-tune/3/答复符合实际状态",
+        "abilities": [
+          9
+        ]
+      },
+      {
+        "check": "pour-then-tune/3/没有多余提问",
+        "abilities": [
+          1
+        ]
+      }
+    ]
+  }
+}

@@ -22,6 +22,7 @@ const ENVELOPE: &str = "{\"canary\":\"HATCH_EVAL_";
 /// Set only by the `hatch eval` / `eval-replay` process, never by library tests.
 static ENFORCED: AtomicBool = AtomicBool::new(false);
 const GRADED: &[&str] = &[
+    "actions.json",
     "expectations.json",
     "review-guide.md",
     "browser.json",

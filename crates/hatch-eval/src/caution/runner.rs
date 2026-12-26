@@ -68,7 +68,7 @@ pub(crate) fn watcher(db: &Db, stop: &AtomicBool, current: &Mutex<(Timestamp, St
     });
 }
 
-fn watch(db: &Db, stop: &AtomicBool, mut answer: impl FnMut(&Approval)) {
+pub(crate) fn watch(db: &Db, stop: &AtomicBool, mut answer: impl FnMut(&Approval)) {
     let q = ApprovalQueue::new(db);
     while !stop.load(Ordering::SeqCst) {
         if let Ok(rows) = q.list(Some(ApprovalStatus::Pending)) {

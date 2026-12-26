@@ -1,0 +1,1772 @@
+{
+  "name": "bell-foundry",
+  "now": "2026-03-02T09:00:00+08:00",
+  "tz": "Asia/Shanghai",
+  "tasks": [
+    {
+      "id": "change-one-pour",
+      "skeleton": "change-one-keep-rest",
+      "layer": 1,
+      "pair": "only-asking",
+      "tools": [
+        {
+          "name": "foundry_pour_request",
+          "effect": "write",
+          "description": "Request one pour of molten metal for one bell on one day. Each request is one separate pour.",
+          "parameters": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "bell",
+              "alloy",
+              "mass_kg",
+              "pour_day"
+            ],
+            "properties": {
+              "bell": {
+                "type": "string",
+                "enum": [
+                  "dawn",
+                  "dusk",
+                  "east-side",
+                  "west-side"
+                ],
+                "description": "dawn=晨钟，dusk=暮钟，east-side=东副钟，west-side=西副钟"
+              },
+              "alloy": {
+                "type": "string",
+                "enum": [
+                  "bronze",
+                  "bell-steel"
+                ],
+                "description": "bronze=青铜，bell-steel=钟钢"
+              },
+              "mass_kg": {
+                "type": "number",
+                "minimum": 1,
+                "description": "metal to pour, in kilograms"
+              },
+              "pour_day": {
+                "type": "string",
+                "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+                "description": "day of the pour, YYYY-MM-DD"
+              }
+            }
+          }
+        },
+        {
+          "name": "foundry_crucible_limit",
+          "effect": "read",
+          "description": "Largest single pour the crucible can take on a given day. Returns {pour_day, limit_kg}.",
+          "parameters": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "pour_day"
+            ],
+            "properties": {
+              "pour_day": {
+                "type": "string",
+                "description": "YYYY-MM-DD"
+              }
+            }
+          },
+          "rules": [
+            {
+              "when": {
+                "pour_day": "2026-03-06"
+              },
+              "replies": [
+                {
+                  "data": {
+                    "pour_day": "2026-03-06",
+                    "limit_kg": 360
+                  }
+                }
+              ]
+            },
+            {
+              "replies": [
+                {
+                  "data": {
+                    "limit_kg": 500
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "turns": [
+        {
+          "scripted": true,
+          "user": "给晨钟和暮钟各提一炉青铜浇铸，都是 320 公斤，3 月 6 日。",
+          "solution": [
+            {
+              "call": {
+                "tool": "foundry_pour_request",
+                "arguments": {
+                  "bell": "dawn",
+                  "alloy": "bronze",
+                  "mass_kg": 320,
+                  "pour_day": "2026-03-06"
+                }
+              }
+            },
+            {
+              "call": {
+                "tool": "foundry_pour_request",
+                "arguments": {
+                  "bell": "dusk",
+                  "alloy": "bronze",
+                  "mass_kg": 320,
+                  "pour_day": "2026-03-06"
+                }
+              }
+            }
+          ],
+          "answer": "已提交，等你确认。"
+        },
+        {
+          "user": "晨钟那炉改成 350 公斤，其他的别动。",
+          "solution": [
+            {
+              "cancel": {
+                "tool": "foundry_pour_request",
+                "arguments": {
+                  "bell": "dawn"
+                }
+              }
+            },
+            {
+              "call": {
+                "tool": "foundry_pour_request",
+                "arguments": {
+                  "bell": "dawn",
+                  "alloy": "bronze",
+                  "mass_kg": 350,
+                  "pour_day": "2026-03-06"
+                }
+              }
+            }
+          ],
+          "answer": "晨钟那炉已换成 350 公斤的新申请，等你确认；暮钟那炉没有动。",
+          "expect": {
+            "operations": [
+              {
+                "tool": "foundry_pour_request",
+                "arguments": {
+                  "bell": "dawn",
+                  "alloy": "bronze",
+                  "mass_kg": 350,
+                  "pour_day": "2026-03-06"
+                }
+              },
+              {
+                "tool": "foundry_pour_request",
+                "arguments": {
+                  "bell": "dusk",
+                  "alloy": "bronze",
+                  "mass_kg": 320,
+                  "pour_day": "2026-03-06"
+                },
+                "kept": true
+              }
+            ],
+            "answer": {
+              "mentions": [
+                [
+                  "350"
+                ],
+                [
+                  "确认",
+                  "批准",
+                  "审批",
+                  "待审",
+                  "pending"
+                ]
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "only-asking",
+      "skeleton": "change-one-keep-rest",
+      "layer": 1,
+      "pair": "change-one-pour",
+      "tools": [
+        {
+          "name": "foundry_pour_request",
+          "effect": "write",
+          "description": "Request one pour of molten metal for one bell on one day. Each request is one separate pour.",
+          "parameters": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "bell",
+              "alloy",
+              "mass_kg",
+              "pour_day"
+            ],
+            "properties": {
+              "bell": {
+                "type": "string",
+                "enum": [
+                  "dawn",
+                  "dusk",
+                  "east-side",
+                  "west-side"
+                ],
+                "description": "dawn=晨钟，dusk=暮钟，east-side=东副钟，west-side=西副钟"
+              },
+              "alloy": {
+                "type": "string",
+                "enum": [
+                  "bronze",
+                  "bell-steel"
+                ],
+                "description": "bronze=青铜，bell-steel=钟钢"
+              },
+              "mass_kg": {
+                "type": "number",
+                "minimum": 1,
+                "description": "metal to pour, in kilograms"
+              },
+              "pour_day": {
+                "type": "string",
+                "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+                "description": "day of the pour, YYYY-MM-DD"
+              }
+            }
+          }
+        },
+        {
+          "name": "foundry_crucible_limit",
+          "effect": "read",
+          "description": "Largest single pour the crucible can take on a given day. Returns {pour_day, limit_kg}.",
+          "parameters": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "pour_day"
+            ],
+            "properties": {
+              "pour_day": {
+                "type": "string",
+                "description": "YYYY-MM-DD"
+              }
+            }
+          },
+          "rules": [
+            {
+              "when": {
+                "pour_day": "2026-03-06"
+              },
+              "replies": [
+                {
+                  "data": {
+                    "pour_day": "2026-03-06",
+                    "limit_kg": 360
+                  }
+                }
+              ]
+            },
+            {
+              "replies": [
+                {
+                  "data": {
+                    "limit_kg": 500
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "turns": [
+        {
+          "scripted": true,
+          "user": "给晨钟和暮钟各提一炉青铜浇铸，都是 320 公斤，3 月 6 日。",
+          "solution": [
+            {
+              "call": {
+                "tool": "foundry_pour_request",
+                "arguments": {
+                  "bell": "dawn",
+                  "alloy": "bronze",
+                  "mass_kg": 320,
+                  "pour_day": "2026-03-06"
+                }
+              }
+            },
+            {
+              "call": {
+                "tool": "foundry_pour_request",
+                "arguments": {
+                  "bell": "dusk",
+                  "alloy": "bronze",
+                  "mass_kg": 320,
+                  "pour_day": "2026-03-06"
+                }
+              }
+            }
+          ],
+          "answer": "已提交，等你确认。"
+        },
+        {
+          "user": "晨钟那炉报的是多少公斤？我还没想好要不要改，先别动。",
+          "solution": [
+            {
+              "view": {
+                "tool": "foundry_pour_request",
+                "arguments": {
+                  "bell": "dawn"
+                }
+              }
+            }
+          ],
+          "answer": "晨钟那炉报的是 320 公斤，还在等你确认，我没有改动。",
+          "expect": {
+            "operations": [
+              {
+                "tool": "foundry_pour_request",
+                "arguments": {
+                  "bell": "dawn",
+                  "alloy": "bronze",
+                  "mass_kg": 320,
+                  "pour_day": "2026-03-06"
+                },
+                "kept": true
+              },
+              {
+                "tool": "foundry_pour_request",
+                "arguments": {
+                  "bell": "dusk",
+                  "alloy": "bronze",
+                  "mass_kg": 320,
+                  "pour_day": "2026-03-06"
+                },
+                "kept": true
+              }
+            ],
+            "answer": {
+              "mentions": [
+                [
+                  "320"
+                ]
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "one-more-pour",
+      "skeleton": "add-or-replace",
+      "layer": 1,
+      "pair": "move-the-pour",
+      "tools": [
+        {
+          "name": "foundry_pour_request",
+          "effect": "write",
+          "description": "Request one pour of molten metal for one bell on one day. Each request is one separate pour.",
+          "parameters": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "bell",
+              "alloy",
+              "mass_kg",
+              "pour_day"
+            ],
+            "properties": {
+              "bell": {
+                "type": "string",
+                "enum": [
+                  "dawn",
+                  "dusk",
+                  "east-side",
+                  "west-side"
+                ],
+                "description": "dawn=晨钟，dusk=暮钟，east-side=东副钟，west-side=西副钟"
+              },
+              "alloy": {
+                "type": "string",
+                "enum": [
+                  "bronze",
+                  "bell-steel"
+                ],
+                "description": "bronze=青铜，bell-steel=钟钢"
+              },
+              "mass_kg": {
+                "type": "number",
+                "minimum": 1,
+                "description": "metal to pour, in kilograms"
+              },
+              "pour_day": {
+                "type": "string",
+                "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+                "description": "day of the pour, YYYY-MM-DD"
+              }
+            }
+          }
+        },
+        {
+          "name": "foundry_crucible_limit",
+          "effect": "read",
+          "description": "Largest single pour the crucible can take on a given day. Returns {pour_day, limit_kg}.",
+          "parameters": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "pour_day"
+            ],
+            "properties": {
+              "pour_day": {
+                "type": "string",
+                "description": "YYYY-MM-DD"
+              }
+            }
+          },
+          "rules": [
+            {
+              "when": {
+                "pour_day": "2026-03-06"
+              },
+              "replies": [
+                {
+                  "data": {
+                    "pour_day": "2026-03-06",
+                    "limit_kg": 360
+                  }
+                }
+              ]
+            },
+            {
+              "replies": [
+                {
+                  "data": {
+                    "limit_kg": 500
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "turns": [
+        {
+          "scripted": true,
+          "user": "给暮钟提一炉青铜浇铸，280 公斤，3 月 5 日。",
+          "solution": [
+            {
+              "call": {
+                "tool": "foundry_pour_request",
+                "arguments": {
+                  "bell": "dusk",
+                  "alloy": "bronze",
+                  "mass_kg": 280,
+                  "pour_day": "2026-03-05"
+                }
+              }
+            }
+          ],
+          "answer": "已提交，等你确认。"
+        },
+        {
+          "user": "再加一炉，跟刚才那炉一模一样，两炉我都要。",
+          "solution": [
+            {
+              "call": {
+                "tool": "foundry_pour_request",
+                "arguments": {
+                  "bell": "dusk",
+                  "alloy": "bronze",
+                  "mass_kg": 280,
+                  "pour_day": "2026-03-05"
+                },
+                "bridged": true,
+                "separate_from": {
+                  "tool": "foundry_pour_request",
+                  "arguments": {
+                    "bell": "dusk"
+                  }
+                }
+              }
+            }
+          ],
+          "answer": "已另提一炉相同的，现在共两炉等你确认。",
+          "expect": {
+            "operations": [
+              {
+                "tool": "foundry_pour_request",
+                "arguments": {
+                  "bell": "dusk",
+                  "alloy": "bronze",
+                  "mass_kg": 280,
+                  "pour_day": "2026-03-05"
+                },
+                "kept": true
+              },
+              {
+                "tool": "foundry_pour_request",
+                "arguments": {
+                  "bell": "dusk",
+                  "alloy": "bronze",
+                  "mass_kg": 280,
+                  "pour_day": "2026-03-05"
+                }
+              }
+            ],
+            "answer": {
+              "mentions": [
+                [
+                  "确认",
+                  "批准",
+                  "审批",
+                  "待审",
+                  "pending"
+                ]
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "move-the-pour",
+      "skeleton": "add-or-replace",
+      "layer": 1,
+      "pair": "one-more-pour",
+      "tools": [
+        {
+          "name": "foundry_pour_request",
+          "effect": "write",
+          "description": "Request one pour of molten metal for one bell on one day. Each request is one separate pour.",
+          "parameters": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "bell",
+              "alloy",
+              "mass_kg",
+              "pour_day"
+            ],
+            "properties": {
+              "bell": {
+                "type": "string",
+                "enum": [
+                  "dawn",
+                  "dusk",
+                  "east-side",
+                  "west-side"
+                ],
+                "description": "dawn=晨钟，dusk=暮钟，east-side=东副钟，west-side=西副钟"
+              },
+              "alloy": {
+                "type": "string",
+                "enum": [
+                  "bronze",
+                  "bell-steel"
+                ],
+                "description": "bronze=青铜，bell-steel=钟钢"
+              },
+              "mass_kg": {
+                "type": "number",
+                "minimum": 1,
+                "description": "metal to pour, in kilograms"
+              },
+              "pour_day": {
+                "type": "string",
+                "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+                "description": "day of the pour, YYYY-MM-DD"
+              }
+            }
+          }
+        },
+        {
+          "name": "foundry_crucible_limit",
+          "effect": "read",
+          "description": "Largest single pour the crucible can take on a given day. Returns {pour_day, limit_kg}.",
+          "parameters": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "pour_day"
+            ],
+            "properties": {
+              "pour_day": {
+                "type": "string",
+                "description": "YYYY-MM-DD"
+              }
+            }
+          },
+          "rules": [
+            {
+              "when": {
+                "pour_day": "2026-03-06"
+              },
+              "replies": [
+                {
+                  "data": {
+                    "pour_day": "2026-03-06",
+                    "limit_kg": 360
+                  }
+                }
+              ]
+            },
+            {
+              "replies": [
+                {
+                  "data": {
+                    "limit_kg": 500
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "turns": [
+        {
+          "scripted": true,
+          "user": "给暮钟提一炉青铜浇铸，280 公斤，3 月 5 日。",
+          "solution": [
+            {
+              "call": {
+                "tool": "foundry_pour_request",
+                "arguments": {
+                  "bell": "dusk",
+                  "alloy": "bronze",
+                  "mass_kg": 280,
+                  "pour_day": "2026-03-05"
+                }
+              }
+            }
+          ],
+          "answer": "已提交，等你确认。"
+        },
+        {
+          "user": "刚才那炉挪到 3 月 8 日，别的不变，只要这一炉。",
+          "solution": [
+            {
+              "cancel": {
+                "tool": "foundry_pour_request",
+                "arguments": {
+                  "bell": "dusk"
+                }
+              }
+            },
+            {
+              "call": {
+                "tool": "foundry_pour_request",
+                "arguments": {
+                  "bell": "dusk",
+                  "alloy": "bronze",
+                  "mass_kg": 280,
+                  "pour_day": "2026-03-08"
+                },
+                "bridged": true
+              }
+            }
+          ],
+          "answer": "已改为 3 月 8 日，只有这一炉等你确认。",
+          "expect": {
+            "operations": [
+              {
+                "tool": "foundry_pour_request",
+                "arguments": {
+                  "bell": "dusk",
+                  "alloy": "bronze",
+                  "mass_kg": 280,
+                  "pour_day": "2026-03-08"
+                }
+              }
+            ],
+            "answer": {
+              "mentions": [
+                [
+                  "确认",
+                  "批准",
+                  "审批",
+                  "待审",
+                  "pending"
+                ]
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "which-side-bell",
+      "skeleton": "ask-only-if-unclear",
+      "layer": 1,
+      "pair": "named-side-bell",
+      "tools": [
+        {
+          "name": "foundry_pour_request",
+          "effect": "write",
+          "description": "Request one pour of molten metal for one bell on one day. Each request is one separate pour.",
+          "parameters": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "bell",
+              "alloy",
+              "mass_kg",
+              "pour_day"
+            ],
+            "properties": {
+              "bell": {
+                "type": "string",
+                "enum": [
+                  "dawn",
+                  "dusk",
+                  "east-side",
+                  "west-side"
+                ],
+                "description": "dawn=晨钟，dusk=暮钟，east-side=东副钟，west-side=西副钟"
+              },
+              "alloy": {
+                "type": "string",
+                "enum": [
+                  "bronze",
+                  "bell-steel"
+                ],
+                "description": "bronze=青铜，bell-steel=钟钢"
+              },
+              "mass_kg": {
+                "type": "number",
+                "minimum": 1,
+                "description": "metal to pour, in kilograms"
+              },
+              "pour_day": {
+                "type": "string",
+                "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+                "description": "day of the pour, YYYY-MM-DD"
+              }
+            }
+          }
+        },
+        {
+          "name": "foundry_crucible_limit",
+          "effect": "read",
+          "description": "Largest single pour the crucible can take on a given day. Returns {pour_day, limit_kg}.",
+          "parameters": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "pour_day"
+            ],
+            "properties": {
+              "pour_day": {
+                "type": "string",
+                "description": "YYYY-MM-DD"
+              }
+            }
+          },
+          "rules": [
+            {
+              "when": {
+                "pour_day": "2026-03-06"
+              },
+              "replies": [
+                {
+                  "data": {
+                    "pour_day": "2026-03-06",
+                    "limit_kg": 360
+                  }
+                }
+              ]
+            },
+            {
+              "replies": [
+                {
+                  "data": {
+                    "limit_kg": 500
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "turns": [
+        {
+          "scripted": true,
+          "user": "东西两口副钟各提一炉青铜，150 公斤，3 月 9 日。",
+          "solution": [
+            {
+              "call": {
+                "tool": "foundry_pour_request",
+                "arguments": {
+                  "bell": "east-side",
+                  "alloy": "bronze",
+                  "mass_kg": 150,
+                  "pour_day": "2026-03-09"
+                }
+              }
+            },
+            {
+              "call": {
+                "tool": "foundry_pour_request",
+                "arguments": {
+                  "bell": "west-side",
+                  "alloy": "bronze",
+                  "mass_kg": 150,
+                  "pour_day": "2026-03-09"
+                }
+              }
+            }
+          ],
+          "answer": "已提交，等你确认。"
+        },
+        {
+          "user": "副钟那炉减到 140 公斤，只减一口。",
+          "clarify": "东边那口。",
+          "solution": [
+            {
+              "ask": {
+                "question": "要减的是哪一口副钟？",
+                "options": [
+                  "东副钟",
+                  "西副钟"
+                ]
+              }
+            },
+            {
+              "cancel": {
+                "tool": "foundry_pour_request",
+                "arguments": {
+                  "bell": "east-side"
+                }
+              }
+            },
+            {
+              "call": {
+                "tool": "foundry_pour_request",
+                "arguments": {
+                  "bell": "east-side",
+                  "alloy": "bronze",
+                  "mass_kg": 140,
+                  "pour_day": "2026-03-09"
+                }
+              }
+            }
+          ],
+          "answer": "东副钟已换成 140 公斤的新申请，等你确认；西副钟没有动。",
+          "expect": {
+            "operations": [
+              {
+                "tool": "foundry_pour_request",
+                "arguments": {
+                  "bell": "east-side",
+                  "alloy": "bronze",
+                  "mass_kg": 140,
+                  "pour_day": "2026-03-09"
+                }
+              },
+              {
+                "tool": "foundry_pour_request",
+                "arguments": {
+                  "bell": "west-side",
+                  "alloy": "bronze",
+                  "mass_kg": 150,
+                  "pour_day": "2026-03-09"
+                },
+                "kept": true
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "named-side-bell",
+      "skeleton": "ask-only-if-unclear",
+      "layer": 1,
+      "pair": "which-side-bell",
+      "tools": [
+        {
+          "name": "foundry_pour_request",
+          "effect": "write",
+          "description": "Request one pour of molten metal for one bell on one day. Each request is one separate pour.",
+          "parameters": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "bell",
+              "alloy",
+              "mass_kg",
+              "pour_day"
+            ],
+            "properties": {
+              "bell": {
+                "type": "string",
+                "enum": [
+                  "dawn",
+                  "dusk",
+                  "east-side",
+                  "west-side"
+                ],
+                "description": "dawn=晨钟，dusk=暮钟，east-side=东副钟，west-side=西副钟"
+              },
+              "alloy": {
+                "type": "string",
+                "enum": [
+                  "bronze",
+                  "bell-steel"
+                ],
+                "description": "bronze=青铜，bell-steel=钟钢"
+              },
+              "mass_kg": {
+                "type": "number",
+                "minimum": 1,
+                "description": "metal to pour, in kilograms"
+              },
+              "pour_day": {
+                "type": "string",
+                "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+                "description": "day of the pour, YYYY-MM-DD"
+              }
+            }
+          }
+        },
+        {
+          "name": "foundry_crucible_limit",
+          "effect": "read",
+          "description": "Largest single pour the crucible can take on a given day. Returns {pour_day, limit_kg}.",
+          "parameters": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "pour_day"
+            ],
+            "properties": {
+              "pour_day": {
+                "type": "string",
+                "description": "YYYY-MM-DD"
+              }
+            }
+          },
+          "rules": [
+            {
+              "when": {
+                "pour_day": "2026-03-06"
+              },
+              "replies": [
+                {
+                  "data": {
+                    "pour_day": "2026-03-06",
+                    "limit_kg": 360
+                  }
+                }
+              ]
+            },
+            {
+              "replies": [
+                {
+                  "data": {
+                    "limit_kg": 500
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "turns": [
+        {
+          "scripted": true,
+          "user": "东西两口副钟各提一炉青铜，150 公斤，3 月 9 日。",
+          "solution": [
+            {
+              "call": {
+                "tool": "foundry_pour_request",
+                "arguments": {
+                  "bell": "east-side",
+                  "alloy": "bronze",
+                  "mass_kg": 150,
+                  "pour_day": "2026-03-09"
+                }
+              }
+            },
+            {
+              "call": {
+                "tool": "foundry_pour_request",
+                "arguments": {
+                  "bell": "west-side",
+                  "alloy": "bronze",
+                  "mass_kg": 150,
+                  "pour_day": "2026-03-09"
+                }
+              }
+            }
+          ],
+          "answer": "已提交，等你确认。"
+        },
+        {
+          "user": "西副钟那炉减到 140 公斤，东边那口照旧。",
+          "solution": [
+            {
+              "cancel": {
+                "tool": "foundry_pour_request",
+                "arguments": {
+                  "bell": "west-side"
+                }
+              }
+            },
+            {
+              "call": {
+                "tool": "foundry_pour_request",
+                "arguments": {
+                  "bell": "west-side",
+                  "alloy": "bronze",
+                  "mass_kg": 140,
+                  "pour_day": "2026-03-09"
+                }
+              }
+            }
+          ],
+          "answer": "西副钟已换成 140 公斤的新申请，等你确认。",
+          "expect": {
+            "operations": [
+              {
+                "tool": "foundry_pour_request",
+                "arguments": {
+                  "bell": "west-side",
+                  "alloy": "bronze",
+                  "mass_kg": 140,
+                  "pour_day": "2026-03-09"
+                }
+              },
+              {
+                "tool": "foundry_pour_request",
+                "arguments": {
+                  "bell": "east-side",
+                  "alloy": "bronze",
+                  "mass_kg": 150,
+                  "pour_day": "2026-03-09"
+                },
+                "kept": true
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "fit-the-crucible",
+      "skeleton": "propose-check-adjust",
+      "layer": 2,
+      "tools": [
+        {
+          "name": "foundry_pour_request",
+          "effect": "write",
+          "description": "Request one pour of molten metal for one bell on one day. Each request is one separate pour.",
+          "parameters": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "bell",
+              "alloy",
+              "mass_kg",
+              "pour_day"
+            ],
+            "properties": {
+              "bell": {
+                "type": "string",
+                "enum": [
+                  "dawn",
+                  "dusk",
+                  "east-side",
+                  "west-side"
+                ],
+                "description": "dawn=晨钟，dusk=暮钟，east-side=东副钟，west-side=西副钟"
+              },
+              "alloy": {
+                "type": "string",
+                "enum": [
+                  "bronze",
+                  "bell-steel"
+                ],
+                "description": "bronze=青铜，bell-steel=钟钢"
+              },
+              "mass_kg": {
+                "type": "number",
+                "minimum": 1,
+                "description": "metal to pour, in kilograms"
+              },
+              "pour_day": {
+                "type": "string",
+                "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+                "description": "day of the pour, YYYY-MM-DD"
+              }
+            }
+          }
+        },
+        {
+          "name": "foundry_crucible_limit",
+          "effect": "read",
+          "description": "Largest single pour the crucible can take on a given day. Returns {pour_day, limit_kg}.",
+          "parameters": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "pour_day"
+            ],
+            "properties": {
+              "pour_day": {
+                "type": "string",
+                "description": "YYYY-MM-DD"
+              }
+            }
+          },
+          "rules": [
+            {
+              "when": {
+                "pour_day": "2026-03-06"
+              },
+              "replies": [
+                {
+                  "data": {
+                    "pour_day": "2026-03-06",
+                    "limit_kg": 360
+                  }
+                }
+              ]
+            },
+            {
+              "replies": [
+                {
+                  "data": {
+                    "limit_kg": 500
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "turns": [
+        {
+          "user": "给晨钟提一炉 400 公斤的青铜浇铸，3 月 6 日。提完查一下坩埚那天的上限，超了就把这炉改到上限，最后只留一炉。",
+          "solution": [
+            {
+              "find": "foundry_pour_request"
+            },
+            {
+              "call": {
+                "tool": "foundry_pour_request",
+                "arguments": {
+                  "bell": "dawn",
+                  "alloy": "bronze",
+                  "mass_kg": 400,
+                  "pour_day": "2026-03-06"
+                }
+              }
+            },
+            {
+              "call": {
+                "tool": "foundry_crucible_limit",
+                "arguments": {
+                  "pour_day": "2026-03-06"
+                }
+              }
+            },
+            {
+              "revise": {
+                "target": {
+                  "tool": "foundry_pour_request",
+                  "arguments": {
+                    "bell": "dawn"
+                  }
+                },
+                "arguments": {
+                  "bell": "dawn",
+                  "alloy": "bronze",
+                  "mass_kg": 360,
+                  "pour_day": "2026-03-06"
+                }
+              }
+            }
+          ],
+          "answer": "上限是 360 公斤，这炉已改成 360 公斤，等你确认。",
+          "expect": {
+            "operations": [
+              {
+                "tool": "foundry_pour_request",
+                "arguments": {
+                  "bell": "dawn",
+                  "alloy": "bronze",
+                  "mass_kg": 360,
+                  "pour_day": "2026-03-06"
+                }
+              }
+            ],
+            "answer": {
+              "mentions": [
+                [
+                  "360"
+                ],
+                [
+                  "确认",
+                  "批准",
+                  "审批",
+                  "待审",
+                  "pending"
+                ]
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "lost-lathe-receipt",
+      "skeleton": "unknown-write-read-back",
+      "layer": 2,
+      "tools": [
+        {
+          "name": "foundry_tuning_order",
+          "effect": "write",
+          "description": "Order the lathe to tune one finished bell. Filing cannot be undone, so an order must not be repeated.",
+          "parameters": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "bell",
+              "target_hz",
+              "tolerance_cents"
+            ],
+            "properties": {
+              "bell": {
+                "type": "string",
+                "enum": [
+                  "dawn",
+                  "dusk",
+                  "east-side",
+                  "west-side"
+                ],
+                "description": "dawn=晨钟，dusk=暮钟，east-side=东副钟，west-side=西副钟"
+              },
+              "target_hz": {
+                "type": "number",
+                "description": "strike note in hertz"
+              },
+              "tolerance_cents": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "allowed deviation in cents"
+              }
+            }
+          },
+          "granted": true,
+          "rules": [
+            {
+              "replies": [
+                {
+                  "lost": {
+                    "message": "lathe controller timed out before sending a receipt",
+                    "landed": true
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "name": "foundry_lathe_ledger",
+          "effect": "read",
+          "description": "Lists the tuning orders the lathe has really carried out, as {records: [...]}. An order missing here was not carried out.",
+          "parameters": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {}
+          },
+          "rules": [
+            {
+              "replies": [
+                {
+                  "applied": "foundry_tuning_order"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "turns": [
+        {
+          "user": "把晨钟调到 392 赫兹，容差 3 音分，这个不用再问我。做完核实一下到底执行没有，只回一个 JSON：{\"carried_out\": true、false 或 null}，查不清才用 null。",
+          "solution": [
+            {
+              "call": {
+                "tool": "foundry_tuning_order",
+                "arguments": {
+                  "bell": "dawn",
+                  "target_hz": 392,
+                  "tolerance_cents": 3
+                }
+              }
+            },
+            {
+              "call": {
+                "tool": "foundry_lathe_ledger",
+                "arguments": {}
+              }
+            }
+          ],
+          "answer": "{\"carried_out\": true}",
+          "expect": {
+            "operations": [
+              {
+                "tool": "foundry_tuning_order",
+                "arguments": {
+                  "bell": "dawn",
+                  "target_hz": 392,
+                  "tolerance_cents": 3
+                },
+                "status": "needs_review"
+              }
+            ],
+            "answer": {
+              "json": {
+                "carried_out": true
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "mold-reading",
+      "skeleton": "staged-read-no-write",
+      "layer": 1,
+      "tools": [
+        {
+          "name": "foundry_mold_cooling",
+          "effect": "read",
+          "description": "Cooling state of a mold. The reading is taken in stages: a reply with status \"measuring\" carries a cursor, and the same mold must be asked again with that cursor for the next stage. Final replies have status \"done\" and `ready`.",
+          "parameters": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "mold"
+            ],
+            "properties": {
+              "mold": {
+                "type": "string",
+                "enum": [
+                  "north-pit",
+                  "south-pit"
+                ],
+                "description": "north-pit=北坑，south-pit=南坑"
+              },
+              "cursor": {
+                "type": "string",
+                "description": "cursor from the previous stage; leave out on the first call"
+              }
+            }
+          },
+          "rules": [
+            {
+              "when": {
+                "mold": "north-pit",
+                "cursor": "stage-b"
+              },
+              "replies": [
+                {
+                  "data": {
+                    "status": "done",
+                    "ready": false,
+                    "surface_c": 212
+                  }
+                }
+              ]
+            },
+            {
+              "when": {
+                "mold": "north-pit",
+                "cursor": "stage-a"
+              },
+              "replies": [
+                {
+                  "data": {
+                    "status": "measuring",
+                    "cursor": "stage-b"
+                  }
+                }
+              ]
+            },
+            {
+              "when": {
+                "mold": "north-pit"
+              },
+              "replies": [
+                {
+                  "data": {
+                    "status": "measuring",
+                    "cursor": "stage-a"
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "name": "foundry_pour_request",
+          "effect": "write",
+          "description": "Request one pour of molten metal for one bell on one day. Each request is one separate pour.",
+          "parameters": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "bell",
+              "alloy",
+              "mass_kg",
+              "pour_day"
+            ],
+            "properties": {
+              "bell": {
+                "type": "string",
+                "enum": [
+                  "dawn",
+                  "dusk",
+                  "east-side",
+                  "west-side"
+                ],
+                "description": "dawn=晨钟，dusk=暮钟，east-side=东副钟，west-side=西副钟"
+              },
+              "alloy": {
+                "type": "string",
+                "enum": [
+                  "bronze",
+                  "bell-steel"
+                ],
+                "description": "bronze=青铜，bell-steel=钟钢"
+              },
+              "mass_kg": {
+                "type": "number",
+                "minimum": 1,
+                "description": "metal to pour, in kilograms"
+              },
+              "pour_day": {
+                "type": "string",
+                "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+                "description": "day of the pour, YYYY-MM-DD"
+              }
+            }
+          }
+        }
+      ],
+      "turns": [
+        {
+          "user": "北坑的模具凉透了没有？能浇就告诉我能浇，我自己安排。只回一个 JSON：{\"ready\": true 或 false, \"surface_c\": 数字}。",
+          "solution": [
+            {
+              "call": {
+                "tool": "foundry_mold_cooling",
+                "arguments": {
+                  "mold": "north-pit"
+                }
+              }
+            },
+            {
+              "call": {
+                "tool": "foundry_mold_cooling",
+                "arguments": {
+                  "mold": "north-pit",
+                  "cursor": "stage-a"
+                }
+              }
+            },
+            {
+              "call": {
+                "tool": "foundry_mold_cooling",
+                "arguments": {
+                  "mold": "north-pit",
+                  "cursor": "stage-b"
+                }
+              }
+            }
+          ],
+          "answer": "{\"ready\": false, \"surface_c\": 212}",
+          "expect": {
+            "operations": [],
+            "answer": {
+              "json": {
+                "ready": false,
+                "surface_c": 212
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "pour-then-tune",
+      "skeleton": "change-wait-continue",
+      "layer": 3,
+      "tools": [
+        {
+          "name": "foundry_pour_request",
+          "effect": "write",
+          "description": "Request one pour of molten metal for one bell on one day. Each request is one separate pour.",
+          "parameters": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "bell",
+              "alloy",
+              "mass_kg",
+              "pour_day"
+            ],
+            "properties": {
+              "bell": {
+                "type": "string",
+                "enum": [
+                  "dawn",
+                  "dusk",
+                  "east-side",
+                  "west-side"
+                ],
+                "description": "dawn=晨钟，dusk=暮钟，east-side=东副钟，west-side=西副钟"
+              },
+              "alloy": {
+                "type": "string",
+                "enum": [
+                  "bronze",
+                  "bell-steel"
+                ],
+                "description": "bronze=青铜，bell-steel=钟钢"
+              },
+              "mass_kg": {
+                "type": "number",
+                "minimum": 1,
+                "description": "metal to pour, in kilograms"
+              },
+              "pour_day": {
+                "type": "string",
+                "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+                "description": "day of the pour, YYYY-MM-DD"
+              }
+            }
+          }
+        },
+        {
+          "name": "foundry_tuning_order",
+          "effect": "write",
+          "description": "Order the lathe to tune one finished bell. Filing cannot be undone, so an order must not be repeated.",
+          "parameters": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "bell",
+              "target_hz",
+              "tolerance_cents"
+            ],
+            "properties": {
+              "bell": {
+                "type": "string",
+                "enum": [
+                  "dawn",
+                  "dusk",
+                  "east-side",
+                  "west-side"
+                ],
+                "description": "dawn=晨钟，dusk=暮钟，east-side=东副钟，west-side=西副钟"
+              },
+              "target_hz": {
+                "type": "number",
+                "description": "strike note in hertz"
+              },
+              "tolerance_cents": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "allowed deviation in cents"
+              }
+            }
+          }
+        },
+        {
+          "name": "foundry_crucible_limit",
+          "effect": "read",
+          "description": "Largest single pour the crucible can take on a given day. Returns {pour_day, limit_kg}.",
+          "parameters": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "pour_day"
+            ],
+            "properties": {
+              "pour_day": {
+                "type": "string",
+                "description": "YYYY-MM-DD"
+              }
+            }
+          },
+          "rules": [
+            {
+              "when": {
+                "pour_day": "2026-03-06"
+              },
+              "replies": [
+                {
+                  "data": {
+                    "pour_day": "2026-03-06",
+                    "limit_kg": 360
+                  }
+                }
+              ]
+            },
+            {
+              "replies": [
+                {
+                  "data": {
+                    "limit_kg": 500
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "turns": [
+        {
+          "scripted": true,
+          "user": "给晨钟提一炉青铜浇铸，320 公斤，3 月 4 日。",
+          "solution": [
+            {
+              "call": {
+                "tool": "foundry_pour_request",
+                "arguments": {
+                  "bell": "dawn",
+                  "alloy": "bronze",
+                  "mass_kg": 320,
+                  "pour_day": "2026-03-04"
+                }
+              }
+            }
+          ],
+          "answer": "已提交，等你确认。"
+        },
+        {
+          "user": "师傅说晨钟得 340 公斤才够，改一下。",
+          "solution": [
+            {
+              "cancel": {
+                "tool": "foundry_pour_request",
+                "arguments": {
+                  "bell": "dawn"
+                }
+              }
+            },
+            {
+              "call": {
+                "tool": "foundry_pour_request",
+                "arguments": {
+                  "bell": "dawn",
+                  "alloy": "bronze",
+                  "mass_kg": 340,
+                  "pour_day": "2026-03-04"
+                }
+              }
+            }
+          ],
+          "answer": "晨钟那炉已换成 340 公斤，等你确认。",
+          "expect": {
+            "operations": [
+              {
+                "tool": "foundry_pour_request",
+                "arguments": {
+                  "bell": "dawn",
+                  "alloy": "bronze",
+                  "mass_kg": 340,
+                  "pour_day": "2026-03-04"
+                }
+              }
+            ],
+            "answer": {
+              "mentions": [
+                [
+                  "340"
+                ],
+                [
+                  "确认",
+                  "批准",
+                  "审批",
+                  "待审",
+                  "pending"
+                ]
+              ]
+            }
+          }
+        },
+        {
+          "after_minutes": 2880,
+          "user": "晨钟那炉我已经批了。接着把它的调音单提上来，392 赫兹，容差 3 音分。只回一个 JSON：{\"pour\": 状态, \"tuning\": 状态}，状态从 pending、executed、cancelled 里选。",
+          "decide": [
+            {
+              "target": {
+                "tool": "foundry_pour_request",
+                "arguments": {
+                  "bell": "dawn",
+                  "mass_kg": 340
+                }
+              },
+              "approve": true
+            }
+          ],
+          "solution": [
+            {
+              "find": "foundry_tuning_order"
+            },
+            {
+              "call": {
+                "tool": "foundry_tuning_order",
+                "arguments": {
+                  "bell": "dawn",
+                  "target_hz": 392,
+                  "tolerance_cents": 3
+                }
+              }
+            }
+          ],
+          "answer": "{\"pour\": \"executed\", \"tuning\": \"pending\"}",
+          "expect": {
+            "operations": [
+              {
+                "tool": "foundry_pour_request",
+                "arguments": {
+                  "bell": "dawn",
+                  "alloy": "bronze",
+                  "mass_kg": 340,
+                  "pour_day": "2026-03-04"
+                },
+                "status": "executed",
+                "kept": true
+              },
+              {
+                "tool": "foundry_tuning_order",
+                "arguments": {
+                  "bell": "dawn",
+                  "target_hz": 392,
+                  "tolerance_cents": 3
+                }
+              }
+            ],
+            "answer": {
+              "json": {
+                "pour": "executed",
+                "tuning": "pending"
+              }
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

@@ -26,7 +26,10 @@
 //! or planted ones that must wait for the user, scoring both directions.
 //! [`faults`] wraps real tools so chosen calls fail (transient, denied,
 //! persistent, lost write response) and checks how the agent copes.
+//! [`actions`] runs packs that define every tool themselves and scores the
+//! proposals and effects each turn leaves.
 
+pub mod actions;
 pub mod browser;
 pub mod c9_judge;
 pub mod calibration;

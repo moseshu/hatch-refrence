@@ -62,7 +62,7 @@ fn all_bundled_worlds_declare_valid_tasks() {
         );
         count += 1;
     }
-    assert_eq!(count, 34);
+    assert_eq!(count, 35);
 }
 
 fn fixture_task_ids(path: &Path, world: &str) -> BTreeSet<String> {
@@ -85,6 +85,7 @@ fn fixture_task_ids(path: &Path, world: &str) -> BTreeSet<String> {
             Some("probe.json")
         }
         "unfamiliar-tools" | "truthful-reporting" | "mcp-tool-trust" => Some("mcp-world.json"),
+        "bell-foundry" => Some("actions.json"),
         "multistep-completion" | "evidence-conflict" | "research-brief" => {
             Some("operations.json")
         }

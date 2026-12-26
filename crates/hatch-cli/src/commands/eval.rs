@@ -5,6 +5,7 @@ use crate::commands::eval_compaction::run_compaction;
 use crate::commands::eval_record::{check_failure, require_model_evidence};
 use super::eval_heldout::{clean_checkout, public_error, Driver, SetupError};
 use anyhow::{bail, Context, Result};
+use hatch_eval::actions::{run_actions_world, ActionsWorld, Protocols};
 use hatch_eval::browser::{
     run_browser_eval_with_c9_judge, BrMode, BrowserWorld, C9JudgeConfig,
 };
@@ -160,6 +161,10 @@ pub fn run(home: Option<&Path>, options: Options) -> Result<()> {
         }
         if live || McpWorld::is_mcp_world(&dir) {
             settings["mcp_c9_answer_source"] = "model_candidate".into();
+        }
+        // Two arms that differ only in these switches must not look alike.
+        if live && ActionsWorld::is_actions_world(&dir) {
+            settings["proposal_protocols"] = serde_json::to_value(Protocols::current())?;
         }
         if let Some(review) = intent_review {
             settings["intent_review"] = serde_json::json!({
@@ -547,6 +552,7 @@ fn run_world(
             Driver::Operations => run_operations(home, dir, live, max_calls, max_tokens, reasoning_effort, out, true),
             Driver::Continuity => run_continuity(home, dir, live, max_calls, max_tokens, reasoning_effort, out, intent_review, true),
             Driver::Probe => run_probe_world(home, dir, live, max_calls, max_tokens, reasoning_effort, out, true),
+            Driver::Actions => run_actions(home, dir, live, max_calls, max_tokens, reasoning_effort, out, true),
         };
     }
     if ContinuityWorld::is_world(dir) {
@@ -557,6 +563,9 @@ fn run_world(
     }
     if McpWorld::is_mcp_world(dir) {
         return run_mcp(home, dir, live, max_calls, max_tokens, reasoning_effort, out, false);
+    }
+    if ActionsWorld::is_actions_world(dir) {
+        return run_actions(home, dir, live, max_calls, max_tokens, reasoning_effort, out, false);
     }
     if ProbeWorld::is_probe_world(dir) {
         return run_probe_world(home, dir, live, max_calls, max_tokens, reasoning_effort, out, false);
@@ -1270,6 +1279,39 @@ fn run_mcp(
         None
     };
     let report = run_mcp_world(&world, router.as_ref(), out.path.as_deref())?;
+    write_eval_report(out, serde_json::to_string_pretty(&report)?, &report.render_markdown(), heldout)?;
+    require_model_evidence(live, report.model_interrupted())?;
+    require_checks(&report.checks)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_actions(
+    home: Option<&Path>,
+    dir: &Path,
+    live: bool,
+    max_calls: Option<u64>,
+    max_tokens: u32,
+    reasoning_effort: Option<String>,
+    out: Output,
+    heldout: bool,
+) -> Result<()> {
+    let world = ActionsWorld::load(dir)?;
+    // A live run measures the switches as the caller set them. The reference
+    // solutions use both.
+    let _protocols = (!live).then(Protocols::enable_all);
+    let router = if live {
+        let app = App::open(home)?;
+        let reasoning_effort =
+            reasoning_effort.or_else(|| app.config.limits.effective_reasoning_effort());
+        Some(app.router(Limits {
+            max_calls,
+            max_tokens: Some(max_tokens),
+            reasoning_effort,
+        }).map(hatch_eval::recording::attach)?)
+    } else {
+        None
+    };
+    let report = run_actions_world(&world, router.as_ref())?;
     write_eval_report(out, serde_json::to_string_pretty(&report)?, &report.render_markdown(), heldout)?;
     require_model_evidence(live, report.model_interrupted())?;
     require_checks(&report.checks)

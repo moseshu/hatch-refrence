@@ -2,6 +2,7 @@
 
 use super::eval_record::{linked_run, resolve_location};
 use anyhow::{bail, ensure, Result};
+use hatch_eval::actions::{ActionsWorld, Protocols};
 use hatch_eval::browser::BrowserWorld;
 use hatch_eval::caution::CautionWorld;
 use hatch_eval::continuity::ContinuityWorld;
@@ -23,6 +24,7 @@ pub(super) enum Driver {
     Operations,
     Continuity,
     Probe,
+    Actions,
 }
 
 #[derive(Debug)]
@@ -122,13 +124,14 @@ pub(super) fn preflight(
         ),
         (ContinuityWorld::is_world(&pack), Driver::Continuity),
         (ProbeWorld::is_probe_world(&pack), Driver::Probe),
+        (ActionsWorld::is_actions_world(&pack), Driver::Actions),
     ]
     .into_iter()
     .filter_map(|(is_match, driver)| is_match.then_some(driver))
     .collect();
     let driver = match matched.as_slice() {
         [driver] => *driver,
-        [] => bail!("当前支持留出记忆、浏览器、MCP、意图与分寸、办公与证据、连续性及计算与视觉世界"),
+        [] => bail!("当前支持留出记忆、浏览器、MCP、意图与分寸、办公与证据、连续性、计算与视觉及工具与提议世界"),
         _ => bail!("留出集目录须只包含一种受支持的世界定义"),
     };
     let problems = match driver {
@@ -171,6 +174,14 @@ pub(super) fn preflight(
             let world = ProbeWorld::load(&pack)
                 .map_err(|_| anyhow::anyhow!("留出计算与视觉世界格式或检查无效"))?;
             world.heldout_problems(repo_worlds)
+        }
+        Driver::Actions => {
+            let world = ActionsWorld::load(&pack)
+                .map_err(|_| anyhow::anyhow!("留出工具与提议世界格式或检查无效"))?;
+            // For the reference solutions only: the measured run that
+            // follows gets the switches its caller set.
+            let _protocols = Protocols::enable_all();
+            world.heldout_problems(&pack, repo_worlds)
         }
     };
     ensure!(
