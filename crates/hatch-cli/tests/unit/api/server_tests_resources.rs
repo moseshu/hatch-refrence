@@ -144,7 +144,7 @@ fn jobs_crud_roundtrip() {
         &auth,
         r#"{"name":"j1","kind":"memory_flush","schedule":"0 9 * * *"}"#,
     );
-    assert_eq!(status, 400, "duplicate name is rejected");
+    assert_eq!(status, 409, "duplicate name is rejected");
     let (status, _, _) = raw(addr, "GET", &format!("/v1/jobs/{id}"), &auth, "");
     assert_eq!(status, 200);
     let (status, _, body) = raw(addr, "GET", &format!("/v1/jobs/{id}/runs"), &auth, "");

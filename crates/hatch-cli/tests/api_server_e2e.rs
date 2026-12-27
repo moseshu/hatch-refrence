@@ -165,6 +165,18 @@ fn api_server_binary_end_to_end() {
     let (status, body) = raw(port, "GET", "/v1/status", &auth, "");
     assert_eq!(status, 200, "{body}");
     assert!(body.contains("\"model_configured\":false"), "{body}");
+    // The probe turns ready once the worker and the scheduler run.
+    let (status, _) = raw(port, "GET", "/v1/ready", &[], "");
+    assert_eq!(status, 401, "readiness is not public");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let (status, body) = raw(port, "GET", "/v1/ready", &auth, "");
+        if status == 200 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "never ready: {status} {body}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
     // A real write through the binary: create a session, list it back.
     let (status, body) = raw(port, "POST", "/v1/sessions", &auth, r#"{"title":"e2e"}"#);
     assert_eq!(status, 201, "{body}");

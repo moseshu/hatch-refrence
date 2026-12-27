@@ -189,6 +189,7 @@ pub mod task_steps;
 pub(crate) mod task_turn;
 pub(crate) mod task_version;
 pub mod task_view;
+pub(crate) mod task_waiting;
 pub mod task_worker;
 #[cfg(test)]
 #[path = "../../tests/unit/commands/task_drill.rs"]

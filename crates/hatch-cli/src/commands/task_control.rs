@@ -156,7 +156,7 @@ fn refuse_unsettled(db: &Db, task: &Task) -> Result<()> {
                 Some(a) => format!("请先核实，再运行 `hatch approvals settle {} {a}`", u.subject),
                 None => "它不能直接对账，请先恢复原始证据，或取消任务".to_string(),
             };
-            return Err(Error::Invalid(format!(
+            return Err(Error::Conflict(format!(
                 "task {} 的动作 {} 尚未了结，不能恢复（{}）：{how}",
                 task.id, u.subject, u.state
             )));
@@ -191,7 +191,7 @@ pub fn resume_task_with_driver(
         if held.blocked_kind == BlockedKind::MissingInfo {
             refuse_unsettled(db, &held)?;
             if let Some(why) = needs_replan(db, &held, now)? {
-                return Err(Error::Invalid(format!("task {task_id} 不能恢复：{why}")));
+                return Err(Error::Conflict(format!("task {task_id} 不能恢复：{why}")));
             }
         }
         // Refuses a task that is not blocked: its `blocked_kind` may
@@ -199,7 +199,7 @@ pub fn resume_task_with_driver(
         let task = store.resume(task_id, note, now)?;
         if let Some(d) = driver {
             if !matches!(held.blocked_kind, BlockedKind::Confirm | BlockedKind::Model) {
-                return Err(Error::Invalid(format!(
+                return Err(Error::Conflict(format!(
                     "task {task_id} 不在等待确认或等待模型，不能改执行驱动"
                 )));
             }
@@ -254,7 +254,7 @@ pub fn resume_task_with_budget(
             .ok_or_else(|| Error::NotFound(format!("task {task_id} 不存在")))?;
         let used = UnitStore::new(db).total_model_calls(task_id)?;
         if task.max_model_calls == 0 || used < task.max_model_calls {
-            return Err(Error::Invalid(format!(
+            return Err(Error::Conflict(format!(
                 "task {task_id} 没有用完模型调用预算，不需要提高"
             )));
         }

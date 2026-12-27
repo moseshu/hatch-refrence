@@ -284,7 +284,7 @@ fn api_pause_resume_command_roundtrip() {
         &auth_refs,
         r#"{"expected_version": 1, "summary": "过期的指令"}"#,
     );
-    assert_eq!(status, 400);
+    assert_eq!(status, 409);
     let (status, _, resp) = raw(addr, "GET", &format!("/v1/tasks/{id}"), &auth_refs, "");
     assert_eq!(status, 200);
     let v: Value = serde_json::from_str(&resp).unwrap();

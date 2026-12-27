@@ -221,6 +221,7 @@ pub fn run(home: Option<&Path>, cmd: DaemonCmd) -> Result<()> {
                     tick,
                     max_ticks: once.then_some(1),
                     use_signals: true,
+                    running: Arc::clone(&app.scheduler_running),
                 },
                 clock: &SystemClock,
             };

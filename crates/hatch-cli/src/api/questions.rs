@@ -49,11 +49,11 @@ pub fn answer(ctx: &ApiCtx, req: &HttpRequest, id: &str) -> Result<(u16, Value),
     let choice = match body.get("choice") {
         Some(Value::Number(n)) => Some(Choice::Index(
             n.as_u64()
-                .ok_or_else(|| ApiError::bad_request("choice 必须是非负整数下标或选项文字"))?
+                .ok_or_else(|| ApiError::bad_field("choice", "choice 必须是非负整数下标或选项文字"))?
                 as usize,
         )),
         Some(Value::String(s)) => Some(Choice::Label(s.clone())),
-        Some(_) => return Err(ApiError::bad_request("choice 必须是非负整数下标或选项文字")),
+        Some(_) => return Err(ApiError::bad_field("choice", "choice 必须是非负整数下标或选项文字")),
         None => None,
     };
     let text = body.get("text").and_then(Value::as_str).map(str::to_string);

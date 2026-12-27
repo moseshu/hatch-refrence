@@ -6,12 +6,144 @@
 
 use super::{
     agents, approvals, artifacts, chat, inference, jobs, json_body, memory, questions, resources,
-    sessions, task_write, tasks, ApiCtx, ApiError,
+    sessions, system, task_write, tasks, ApiCtx, ApiError,
 };
 use hatch_mcp::http_proto::HttpRequest;
 use hatch_policy::{ApprovalQueue, ApprovalStatus};
 use hatch_scheduler::JobStore;
 use serde_json::{json, Value};
+
+/// What a request must present.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Access {
+    /// Nothing: a liveness probe, or a link that is its own credential.
+    Public,
+    /// Any valid credential.
+    Read,
+    /// A credential with the `write` scope.
+    Write,
+}
+
+/// Every endpoint and the access it needs: the one list the server
+/// authorizes by, 405 detection reads and CI compares with the published
+/// contract (`scripts/check_api_contract.py`). [`dispatch_json`] has one
+/// arm per row.
+pub const ROUTES: &[(&str, &str, Access)] = &[
+    ("GET", "/v1/health", Access::Public),
+    ("GET", "/v1/ready", Access::Read),
+    ("GET", "/v1/capabilities", Access::Read),
+    ("GET", "/v1/status", Access::Read),
+    ("GET", "/v1/tasks", Access::Read),
+    ("GET", "/v1/tasks/{id}", Access::Read),
+    ("GET", "/v1/tasks/{id}/events", Access::Read),
+    ("POST", "/v1/tasks", Access::Write),
+    ("POST", "/v1/tasks/{id}/cancel", Access::Write),
+    ("POST", "/v1/tasks/{id}/pause", Access::Write),
+    ("POST", "/v1/tasks/{id}/resume", Access::Write),
+    ("POST", "/v1/tasks/{id}/command", Access::Write),
+    ("POST", "/v1/sessions", Access::Write),
+    ("GET", "/v1/sessions", Access::Read),
+    ("GET", "/v1/sessions/{id}", Access::Read),
+    ("DELETE", "/v1/sessions/{id}", Access::Write),
+    ("POST", "/v1/sessions/{id}/messages", Access::Write),
+    ("POST", "/v1/sessions/{id}/cancel", Access::Write),
+    ("GET", "/v1/agents", Access::Read),
+    ("GET", "/v1/agents/{id}", Access::Read),
+    ("POST", "/v1/agents/{id}/cancel", Access::Write),
+    ("POST", "/v1/agents/{id}/pause", Access::Write),
+    ("POST", "/v1/agents/{id}/resume", Access::Write),
+    ("POST", "/v1/sessions/{id}/fork", Access::Write),
+    ("POST", "/v1/sessions/{id}/rewind", Access::Write),
+    ("GET", "/v1/memory/search", Access::Read),
+    ("POST", "/v1/memory/claims", Access::Write),
+    ("GET", "/v1/memory/claims/{id}", Access::Read),
+    ("GET", "/v1/memory/people", Access::Read),
+    ("GET", "/v1/memory/people/{email}", Access::Read),
+    ("GET", "/v1/approvals", Access::Read),
+    ("GET", "/v1/approvals/{id}", Access::Read),
+    ("POST", "/v1/approvals/{id}/approve", Access::Write),
+    ("POST", "/v1/approvals/{id}/deny", Access::Write),
+    ("GET", "/v1/questions", Access::Read),
+    ("POST", "/v1/questions/{id}/answer", Access::Write),
+    ("GET", "/v1/jobs", Access::Read),
+    ("POST", "/v1/jobs", Access::Write),
+    ("GET", "/v1/jobs/{id}", Access::Read),
+    ("PATCH", "/v1/jobs/{id}", Access::Write),
+    ("DELETE", "/v1/jobs/{id}", Access::Write),
+    ("POST", "/v1/jobs/{id}/run", Access::Write),
+    ("GET", "/v1/jobs/{id}/runs", Access::Read),
+    ("POST", "/v1/artifacts", Access::Write),
+    ("GET", "/v1/artifacts/quota", Access::Read),
+    ("GET", "/v1/artifacts/{id}", Access::Read),
+    ("DELETE", "/v1/artifacts/{id}", Access::Write),
+    ("GET", "/v1/artifacts/{id}/shares", Access::Read),
+    ("POST", "/v1/artifacts/{id}/share", Access::Write),
+    ("POST", "/v1/artifacts/{id}/revoke", Access::Write),
+    ("GET", "/v1/shared/{token}", Access::Public),
+    ("GET", "/v1/inference/usage", Access::Read),
+    ("GET", "/v1/skills", Access::Read),
+    ("GET", "/v1/connectors", Access::Read),
+    ("GET", "/v1/connectors/{name}", Access::Read),
+    ("GET", "/v1/goals", Access::Read),
+    ("POST", "/v1/goals", Access::Write),
+    ("GET", "/v1/goals/{id}", Access::Read),
+    ("GET", "/v1/feed", Access::Read),
+    ("GET", "/v1/ideas", Access::Read),
+];
+
+/// Whether `segments` have the shape of `pattern`; `{…}` stands for any
+/// one segment.
+fn matches_shape<S: AsRef<str>>(pattern: &str, segments: &[S]) -> bool {
+    let mut parts = pattern.split('/').skip(1);
+    segments.iter().all(|s| parts.next().is_some_and(|p| p.starts_with('{') || p == s.as_ref()))
+        && parts.next().is_none()
+}
+
+/// The access a request needs. Public is decided on the path exactly as
+/// sent, for any method: another spelling of a public path is not public.
+/// A request no row describes is refused later, but it authenticates like
+/// any other first.
+pub fn required_access(method: &str, path: &str) -> Access {
+    let raw: Vec<&str> = path.split('/').skip(1).collect();
+    if ROUTES.iter().any(|(_, p, a)| *a == Access::Public && matches_shape(p, &raw)) {
+        return Access::Public;
+    }
+    let segments = path_segments(path).unwrap_or_default();
+    ROUTES
+        .iter()
+        .find(|(m, p, a)| *a != Access::Public && *m == method && matches_shape(p, &segments))
+        .map_or(if method == "GET" { Access::Read } else { Access::Write }, |(_, _, a)| *a)
+}
+
+/// The path split into percent-decoded segments. Splitting comes first,
+/// so an encoded slash can never add a segment; it is refused instead,
+/// like the other names that mean something to a file system, because
+/// some ids name a directory. `+` is an ordinary character in a path.
+pub(crate) fn path_segments(path: &str) -> Result<Vec<String>, ApiError> {
+    path.split('/').filter(|s| !s.is_empty()).map(decode_segment).collect()
+}
+
+fn decode_segment(raw: &str) -> Result<String, ApiError> {
+    let refused = || ApiError::bad_request("路径参数的编码无效，或含有不允许的字符");
+    let mut bytes = Vec::with_capacity(raw.len());
+    let mut rest = raw.bytes();
+    while let Some(b) = rest.next() {
+        if b != b'%' {
+            bytes.push(b);
+            continue;
+        }
+        let mut digit = || rest.next().and_then(|d| char::from(d).to_digit(16));
+        let (Some(high), Some(low)) = (digit(), digit()) else {
+            return Err(refused());
+        };
+        bytes.push((high * 16 + low) as u8);
+    }
+    let text = String::from_utf8(bytes).map_err(|_| refused())?;
+    if text == "." || text == ".." || text.contains(['/', '\\']) || text.contains(char::is_control) {
+        return Err(refused());
+    }
+    Ok(text)
+}
 
 /// The session id when this request is an SSE chat turn:
 /// `POST /v1/sessions/{id}/messages` with
@@ -25,7 +157,9 @@ pub fn chat_stream_session(req: &HttpRequest) -> Option<String> {
     if !accept.contains("text/event-stream") {
         return None;
     }
-    let segments: Vec<&str> = req.path.split('/').filter(|s| !s.is_empty()).collect();
+    // An undecodable path is left to the JSON dispatcher, which refuses it.
+    let segments = path_segments(&req.path).ok()?;
+    let segments: Vec<&str> = segments.iter().map(String::as_str).collect();
     match segments.as_slice() {
         ["v1", "sessions", id, "messages"] => Some(id.to_string()),
         _ => None,
@@ -45,7 +179,8 @@ pub fn tasks_stream(req: &HttpRequest) -> Option<(String, i64)> {
     if !accept.contains("text/event-stream") {
         return None;
     }
-    let segments: Vec<&str> = req.path.split('/').filter(|s| !s.is_empty()).collect();
+    let segments = path_segments(&req.path).ok()?;
+    let segments: Vec<&str> = segments.iter().map(String::as_str).collect();
     match segments.as_slice() {
         ["v1", "tasks", id, "events"] => {
             let after = req
@@ -59,12 +194,21 @@ pub fn tasks_stream(req: &HttpRequest) -> Option<(String, i64)> {
     }
 }
 
-/// Route one JSON request. Returns the HTTP status and body.
-pub fn dispatch_json(ctx: &ApiCtx, req: &HttpRequest) -> Result<(u16, Value), ApiError> {
-    let segments: Vec<&str> = req.path.split('/').filter(|s| !s.is_empty()).collect();
+/// Route one JSON request. Returns the HTTP status and body. The caller
+/// has authorized it; `may_write` is what its credential allows, for the
+/// endpoint that reports it.
+pub fn dispatch_json(
+    ctx: &ApiCtx,
+    req: &HttpRequest,
+    may_write: bool,
+) -> Result<(u16, Value), ApiError> {
+    let segments = path_segments(&req.path)?;
+    let segments: Vec<&str> = segments.iter().map(String::as_str).collect();
     let m = req.method.as_str();
     match (m, segments.as_slice()) {
         ("GET", ["v1", "health"]) => Ok((200, json!({"status": "ok"}))),
+        ("GET", ["v1", "ready"]) => system::ready(ctx),
+        ("GET", ["v1", "capabilities"]) => system::capabilities(ctx, may_write),
         ("GET", ["v1", "status"]) => status(ctx),
         ("GET", ["v1", "tasks"]) => tasks::list(ctx, req),
         ("GET", ["v1", "tasks", id]) => tasks::get(ctx, id),
@@ -128,7 +272,7 @@ pub fn dispatch_json(ctx: &ApiCtx, req: &HttpRequest) -> Result<(u16, Value), Ap
         ("GET", ["v1", "feed"]) => resources::feed_list(ctx, req),
         ("GET", ["v1", "ideas"]) => resources::ideas_list(ctx, req),
         _ => {
-            if known_path(&segments) {
+            if ROUTES.iter().any(|(_, p, _)| matches_shape(p, &segments)) {
                 Err(ApiError::new(
                     405,
                     "method_not_allowed",
@@ -139,63 +283,6 @@ pub fn dispatch_json(ctx: &ApiCtx, req: &HttpRequest) -> Result<(u16, Value), Ap
             }
         }
     }
-}
-
-/// Path shapes the API knows (ignoring method), for 405 detection.
-fn known_path(segments: &[&str]) -> bool {
-    matches!(
-        segments,
-        ["v1", "health"]
-            | ["v1", "status"]
-            | ["v1", "sessions"]
-            | ["v1", "sessions", _, "messages"]
-            | ["v1", "sessions", _, "cancel"]
-            | ["v1", "tasks"]
-            | ["v1", "tasks", _]
-            | ["v1", "tasks", _, "cancel"]
-            | ["v1", "tasks", _, "pause"]
-            | ["v1", "tasks", _, "resume"]
-            | ["v1", "tasks", _, "command"]
-            | ["v1", "tasks", _, "events"]
-            | ["v1", "agents"]
-            | ["v1", "agents", _]
-            | ["v1", "agents", _, "cancel"]
-            | ["v1", "agents", _, "pause"]
-            | ["v1", "agents", _, "resume"]
-            | ["v1", "sessions", _, "fork"]
-            | ["v1", "sessions", _, "rewind"]
-            | ["v1", "sessions", _]
-            | ["v1", "memory", "search"]
-            | ["v1", "memory", "claims"]
-            | ["v1", "memory", "claims", _]
-            | ["v1", "memory", "people"]
-            | ["v1", "memory", "people", _]
-            | ["v1", "approvals"]
-            | ["v1", "approvals", _]
-            | ["v1", "approvals", _, "approve"]
-            | ["v1", "approvals", _, "deny"]
-            | ["v1", "questions"]
-            | ["v1", "questions", _, "answer"]
-            | ["v1", "jobs"]
-            | ["v1", "jobs", _]
-            | ["v1", "jobs", _, "run"]
-            | ["v1", "jobs", _, "runs"]
-            | ["v1", "artifacts"]
-            | ["v1", "artifacts", "quota"]
-            | ["v1", "artifacts", _]
-            | ["v1", "artifacts", _, "shares"]
-            | ["v1", "artifacts", _, "share"]
-            | ["v1", "artifacts", _, "revoke"]
-            | ["v1", "shared", _]
-            | ["v1", "inference", "usage"]
-            | ["v1", "skills"]
-            | ["v1", "connectors"]
-            | ["v1", "connectors", _]
-            | ["v1", "goals"]
-            | ["v1", "goals", _]
-            | ["v1", "feed"]
-            | ["v1", "ideas"]
-    )
 }
 
 /// `GET /v1/status`: daemon state, model wiring, queue depths.

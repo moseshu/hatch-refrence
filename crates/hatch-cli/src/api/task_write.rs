@@ -141,15 +141,15 @@ pub fn command(ctx: &ApiCtx, req: &HttpRequest, id: &str) -> Result<(u16, Value)
     let expected_version = body
         .get("expected_version")
         .and_then(|v| v.as_u64())
-        .ok_or_else(|| ApiError::bad_request("缺少字段 expected_version（数字）"))?;
+        .ok_or_else(|| ApiError::bad_field("expected_version", "缺少字段 expected_version（数字）"))?;
     let summary = req_str(&body, "summary")?;
     if summary.trim().is_empty() {
-        return Err(ApiError::bad_request("summary 不能为空"));
+        return Err(ApiError::bad_field("summary", "summary 不能为空"));
     }
     let edit = match body.get("edit") {
         Some(v) if !v.is_null() => Some(
             CommandEdit::from_json(v)
-                .map_err(|e| ApiError::bad_request(e.to_string()))?,
+                .map_err(|e| ApiError::bad_field("edit", e.to_string()))?,
         ),
         _ => None,
     };

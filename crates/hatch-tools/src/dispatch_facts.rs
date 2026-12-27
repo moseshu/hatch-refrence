@@ -78,10 +78,11 @@ pub enum FailureStage {
 }
 
 /// Error kinds a call is refused with before any tool runs: argument
-/// validation, a policy refusal, a rejected secret, a quota, missing
+/// validation, a state that does not allow it, a policy refusal, a rejected secret, a quota, missing
 /// configuration, or an explicit "not attempted".
-const DECLINED_KINDS: [&str; 6] = [
+const DECLINED_KINDS: [&str; 7] = [
     "invalid",
+    "conflict",
     "denied",
     "secret_rejected",
     "quota_exceeded",

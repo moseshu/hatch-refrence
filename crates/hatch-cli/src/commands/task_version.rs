@@ -32,39 +32,41 @@ pub(crate) fn check_expected_version(
             .get(&task.plan_id)?
             .ok_or_else(|| Error::NotFound(format!("计划 {} 找不到了", task.plan_id)))?;
         if plan.version != expected_version {
-            return reject_command(
+            let reason = format!(
+                "计划 {} 的版本已是 v{}，不是期望的 v{}（版本已推进，指令过期）",
+                plan.id, plan.version, expected_version
+            );
+            record_rejected(
                 db,
                 &task.id,
                 expected_version,
                 task.plan_version,
                 summary,
                 user_id,
-                &format!(
-                    "计划 {} 的版本已是 v{}，不是期望的 v{}（版本已推进，指令过期）",
-                    plan.id, plan.version, expected_version
-                ),
+                &reason,
                 now,
-            )
-            .map(|_| ());
+            )?;
+            return Err(Error::Conflict(reason));
         }
     }
     // The common stale case, checked before the bump so the rejection
     // carries a clean message (the bump's error would re-wrap it).
     if task.plan_version != expected_version {
-        return reject_command(
+        let reason = format!(
+            "task {} 的计划版本已是 v{}，不是期望的 v{}（版本已推进，指令过期）",
+            task.id, task.plan_version, expected_version
+        );
+        record_rejected(
             db,
             &task.id,
             expected_version,
             task.plan_version,
             summary,
             user_id,
-            &format!(
-                "task {} 的计划版本已是 v{}，不是期望的 v{}（版本已推进，指令过期）",
-                task.id, task.plan_version, expected_version
-            ),
+            &reason,
             now,
-        )
-        .map(|_| ());
+        )?;
+        return Err(Error::Conflict(reason));
     }
     Ok(())
 }
@@ -142,12 +144,10 @@ fn bump_task_row(
             // The version was checked above, so this is a concurrent
             // bump between the check and the update (or the task
             // turned terminal): record it as rejected with the
-            // underlying reason, without doubling the error prefix.
+            // underlying reason, and raise the error as it is.
             let raw = e.to_string();
-            let reason = raw.strip_prefix("invalid input: ").unwrap_or(&raw);
-            // The record is the point: `reject_command` writes the
-            // rejection and returns the same error; re-raise it here.
-            let _ = reject_command(
+            let reason = raw.strip_prefix("conflict: ").unwrap_or(&raw);
+            let _ = record_rejected(
                 db,
                 task_id,
                 expected_version,
@@ -157,7 +157,7 @@ fn bump_task_row(
                 reason,
                 now,
             );
-            return Err(Error::Invalid(reason.to_string()));
+            return Err(e);
         }
     };
     Ok(bumped)
@@ -202,9 +202,10 @@ pub(crate) fn finalize_command(
     Ok(invalidated)
 }
 
-/// Record a rejected command and surface why it was rejected.
+/// Record a rejected command and why. The caller raises the error: it
+/// knows whether the command was stale or not understood.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn reject_command(
+pub(crate) fn record_rejected(
     db: &Db,
     task_id: &str,
     expected_version: u64,
@@ -213,7 +214,7 @@ pub(crate) fn reject_command(
     user_id: &str,
     reason: &str,
     now: &Timestamp,
-) -> Result<String> {
+) -> Result<()> {
     TaskCommands::new(db).record(
         task_id,
         expected_version,
@@ -230,7 +231,7 @@ pub(crate) fn reject_command(
         &format!("指令已拒绝（过期）：{reason}；指令内容：{summary}"),
         now,
     )?;
-    Err(Error::Invalid(reason.to_string()))
+    Ok(())
 }
 
 /// Invalidate every approval of this task bound to a version older

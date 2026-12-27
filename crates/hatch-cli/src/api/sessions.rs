@@ -74,7 +74,7 @@ pub fn fork(ctx: &ApiCtx, id: &str) -> Result<(u16, Value), ApiError> {
 pub fn rewind(ctx: &ApiCtx, req: &HttpRequest, id: &str) -> Result<(u16, Value), ApiError> {
     let body = json_body(req)?;
     let to =
-        opt_i64(&body, "to_seq").ok_or_else(|| ApiError::bad_request("缺少字段 to_seq（整数）"))?;
+        opt_i64(&body, "to_seq").ok_or_else(|| ApiError::bad_field("to_seq", "缺少字段 to_seq（整数）"))?;
     let report = SessionStore::new(&ctx.app.db).rewind(id, to)?;
     Ok((
         200,

@@ -4,10 +4,9 @@
 //! of `tasks.rs` (line-count discipline); the JSON endpoints stay
 //! there.
 
-use super::http::SseWriter;
+use super::http::{write_error, SseWriter};
 use super::tasks::require_task;
 use super::ApiCtx;
-use hatch_mcp::http_proto::write_json;
 use hatch_tasks::EventLog;
 use serde_json::json;
 use std::net::TcpStream;
@@ -20,19 +19,19 @@ use std::time::{Duration, Instant};
 /// Each frame carries its sequence as the SSE `id`, so a
 /// reconnecting client resumes exactly where it left off: no loss,
 /// no duplication.
-pub fn handle_events_stream(ctx: &ApiCtx, stream: &mut TcpStream, id: &str, after: i64) -> u16 {
+pub fn handle_events_stream(
+    ctx: &ApiCtx,
+    stream: &mut TcpStream,
+    id: &str,
+    after: i64,
+    request_id: &str,
+) -> u16 {
     // The task must exist before the stream starts; a missing task
     // is a plain 404, not an SSE error frame.
     if let Err(e) = require_task(&ctx.app.db, id) {
-        let reason = if e.status == 404 {
-            "Not Found"
-        } else {
-            "Internal Server Error"
-        };
-        let _ = write_json(stream, e.status, reason, &[], &e.to_json().to_string());
-        return e.status;
+        return write_error(stream, &e, request_id);
     }
-    let writer = match SseWriter::start(stream) {
+    let writer = match SseWriter::start(stream, request_id) {
         Ok(w) => w,
         Err(_) => return 200,
     };

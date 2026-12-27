@@ -77,7 +77,7 @@ fn a_failure_is_no_proof_that_nothing_changed() {
     let write = Some(ActionClass::WriteFile);
     // Inside the tool, no error kind shows nothing changed, refusal kinds
     // included: the error may come after part of the work landed.
-    for kind in ["connector", "transient", "io", "unknown_outcome", "error", "invalid", "denied", "quota_exceeded"] {
+    for kind in ["connector", "transient", "io", "unknown_outcome", "error", "invalid", "conflict", "denied", "quota_exceeded"] {
         let f = DispatchFacts::failed(write, Some(kind.into()), FailureStage::InRun);
         assert_eq!(f.effect, EffectStatus::Unknown, "{kind}");
         assert!(f.may_have_written() && f.effect.uncertain(), "{kind}");
@@ -90,7 +90,7 @@ fn a_failure_is_no_proof_that_nothing_changed() {
     assert_eq!(f.effect, EffectStatus::PartiallyApplied);
     assert!(f.effect.uncertain());
     // Before the tool is entered, a refusal kind shows nothing ran.
-    for kind in ["invalid", "denied", "not_attempted", "secret_rejected"] {
+    for kind in ["invalid", "conflict", "denied", "not_attempted", "secret_rejected"] {
         let f = DispatchFacts::failed(write, Some(kind.into()), FailureStage::BeforeRun);
         assert_eq!(f.effect, EffectStatus::NoEffect, "{kind}");
     }

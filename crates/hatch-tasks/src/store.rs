@@ -338,7 +338,7 @@ impl<'a> TaskStore<'a> {
             task.status,
             TaskStatus::Queued | TaskStatus::Waiting | TaskStatus::Blocked
         ) {
-            return Err(Error::Invalid(format!(
+            return Err(Error::Conflict(format!(
                 "task {} 处于 {}，不能设置预算（仅排队/等待/阻塞时可设）",
                 id,
                 task.status.as_str(),
@@ -402,7 +402,7 @@ impl<'a> TaskStore<'a> {
     pub fn bump_plan_version(&self, id: &str, expected: u64, now: &Timestamp) -> Result<Task> {
         let task = self.load(id)?;
         if task.status.is_terminal() {
-            return Err(Error::Invalid(format!(
+            return Err(Error::Conflict(format!(
                 "task {} 处于 {}，不能变更计划",
                 id,
                 task.status.as_str(),
@@ -417,7 +417,7 @@ impl<'a> TaskStore<'a> {
             )
             .db()?;
         if changed == 0 {
-            return Err(Error::Invalid(format!(
+            return Err(Error::Conflict(format!(
                 "task {} 的计划版本已是 v{}，不是期望的 v{}（版本已推进，指令过期）",
                 id,
                 task.plan_version,
@@ -512,7 +512,7 @@ impl<'a> TaskStore<'a> {
     /// method names its own source state here.
     fn must_be(&self, task: &Task, allowed: &[TaskStatus], action: &str) -> Result<()> {
         if !allowed.contains(&task.status) {
-            return Err(Error::Invalid(format!(
+            return Err(Error::Conflict(format!(
                 "task {} 处于 {}，不能{action}",
                 task.id,
                 task.status.as_str(),
@@ -637,7 +637,7 @@ impl<'a> TaskStore<'a> {
         };
         if changed == 0 {
             let task = self.load(id)?;
-            return Err(Error::Invalid(format!(
+            return Err(Error::Conflict(format!(
                 "task {} 处于 {}，租约已失效或已被他人接管，不能转为 {}",
                 task.id,
                 task.status.as_str(),
@@ -814,7 +814,7 @@ impl<'a> TaskStore<'a> {
                 | BlockedKind::MissingInfo
         );
         if task.status != TaskStatus::Blocked || !resumable {
-            return Err(Error::Invalid(format!(
+            return Err(Error::Conflict(format!(
                 "task {} 处于 {}（{}），不能恢复（只有用户暂停、等待模型、等待连接、等待确认或等待人工处理的任务可以恢复）",
                 task.id,
                 task.status.as_str(),

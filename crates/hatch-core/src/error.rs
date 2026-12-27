@@ -5,6 +5,11 @@
 pub enum Error {
     #[error("invalid input: {0}")]
     Invalid(String),
+    /// The request is well formed, but the current state of what it names
+    /// does not allow it: a stale version, a task that already ended, a
+    /// name already taken. Reading the state again may show how to go on.
+    #[error("conflict: {0}")]
+    Conflict(String),
     #[error("not found: {0}")]
     NotFound(String),
     #[error("policy denied: {0}")]
@@ -77,6 +82,7 @@ impl Error {
     pub fn kind(&self) -> &'static str {
         match self {
             Error::Invalid(_) => "invalid",
+            Error::Conflict(_) => "conflict",
             Error::NotFound(_) => "not_found",
             Error::Denied(_) => "denied",
             Error::SecretRejected(_) => "secret_rejected",

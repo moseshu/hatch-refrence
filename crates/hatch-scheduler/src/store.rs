@@ -92,7 +92,7 @@ impl<'a> JobStore<'a> {
             return Err(Error::Invalid("job needs a name and a kind".into()));
         }
         if self.find(&j.name)?.is_some() {
-            return Err(Error::Invalid(format!("a job named {:?} already exists", j.name)));
+            return Err(Error::Conflict(format!("a job named {:?} already exists", j.name)));
         }
         if j.max_failures == 0 || j.timeout_secs == 0 {
             return Err(Error::Invalid("max_failures and timeout_secs must be positive".into()));

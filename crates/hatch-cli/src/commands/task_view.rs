@@ -6,6 +6,7 @@
 //! is keyed by task id — a duplicate row is a bug, not a display
 //! choice.
 
+use super::task_waiting::wait_reason;
 use hatch_core::{Error, Result};
 use hatch_plan::PlanStore;
 use hatch_policy::{ApprovalQueue, ApprovalStatus};
@@ -25,6 +26,8 @@ pub struct TaskSummary {
     pub status: String,
     /// What a blocked task waits on (`approval`, `model`, `confirm` …).
     pub blocked_kind: String,
+    /// Why a waiting task waits, see [`waiting_reason`].
+    pub waiting_reason: String,
     pub plan_version: u64,
     pub steps_done: usize,
     pub steps_total: usize,
@@ -90,6 +93,8 @@ pub struct TaskDetail {
     pub verification: Vec<hatch_plan::verification::VerificationReport>,
     pub goal: String,
     pub blocked_kind: String,
+    /// Why a waiting task waits, see [`waiting_reason`].
+    pub waiting_reason: String,
     pub error: String,
     /// What the result lacks, and why, when part of the work failed.
     pub gaps: Vec<String>,
@@ -150,6 +155,7 @@ pub fn summarize(db: &Db, task: &Task) -> Result<TaskSummary> {
         title: task.title.clone(),
         status: task.status.as_str().to_string(),
         blocked_kind: task.blocked_kind.as_str().to_string(),
+        waiting_reason: waiting_reason(db, task)?.to_string(),
         plan_version: task.plan_version,
         steps_done: done,
         steps_total: steps.len(),
@@ -172,6 +178,15 @@ pub fn list_summaries(
         out.push(summarize(db, &task)?);
     }
     Ok(out)
+}
+
+/// Why a waiting task waits (see [`wait_reason`]); empty for a task that
+/// is not waiting.
+fn waiting_reason(db: &Db, task: &Task) -> Result<&'static str> {
+    Ok(match task.status {
+        TaskStatus::Waiting => wait_reason(db, task)?.as_str(),
+        _ => "",
+    })
 }
 
 /// How many of the task's bound approvals are still pending.
@@ -279,6 +294,7 @@ pub fn detail(db: &Db, task_id: &str) -> Result<TaskDetail> {
         verification: hatch_plan::verification::VerificationStore::new(db).reports(&task.plan_id)?,
         goal,
         blocked_kind: task.blocked_kind.as_str().to_string(),
+        waiting_reason: waiting_reason(db, &task)?.to_string(),
         error: task.error.clone(),
         gaps: super::task_gaps::of_task(db, task_id)?,
         retries: task.retries,

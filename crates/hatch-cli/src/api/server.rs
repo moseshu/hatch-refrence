@@ -13,7 +13,8 @@
 
 use super::chat;
 use super::client_auth;
-use super::routes;
+use super::http::{reason, write_error, REQUEST_ID};
+use super::routes::{self, Access};
 use super::task_events;
 use super::{ApiCtx, ApiError};
 use hatch_core::{Error, Result};
@@ -138,9 +139,10 @@ impl ApiServer {
             Err(_) => return,
         };
         let mut stream = stream;
+        let request_id = hatch_core::ids::random_id("req");
         let (method, path, status, client) =
-            self.dispatch(&mut reader, &mut stream, peer_ip, shutdown);
-        eprintln!("[api] {method} {path} {status} {client}");
+            self.dispatch(&mut reader, &mut stream, peer_ip, shutdown, &request_id);
+        eprintln!("[api] {method} {path} {status} {client} {request_id}");
     }
 
     /// Route one request. Returns method, path, status and the
@@ -152,14 +154,15 @@ impl ApiServer {
         stream: &mut TcpStream,
         peer_ip: IpAddr,
         shutdown: &AtomicBool,
+        request_id: &str,
     ) -> (&'static str, String, u16, String) {
         let _ = shutdown; // accepted by the accept loop; turns end on their own
+        let nobody = || "-".to_string();
         let req = match parse_request(reader) {
             Ok(r) => r,
             Err(_) => {
-                let e = ApiError::bad_request("malformed request");
-                let _ = write_json(stream, 400, "Bad Request", &[], &e.to_json().to_string());
-                return ("?", String::new(), 400, "-".to_string());
+                let status = write_error(stream, &ApiError::bad_request("malformed request"), request_id);
+                return ("?", String::new(), status, nobody());
             }
         };
         let method = match req.method.as_str() {
@@ -174,29 +177,23 @@ impl ApiServer {
         // unified error body. (No static frontend: the frontend
         // lives in a separate repo and talks to this API.)
         if !path.starts_with("/v1/") {
-            let e = ApiError::not_found("接口");
-            let _ = write_json(stream, 404, "Not Found", &[], &e.to_json().to_string());
-            return (method, path, 404, "-".to_string());
+            let status = write_error(stream, &ApiError::not_found("接口"), request_id);
+            return (method, path, status, nobody());
         }
         if !self.allow(peer_ip) {
             let e = ApiError::new(429, "rate_limited", "请求过于频繁，请稍后再试。");
-            let _ = write_json(
-                stream,
-                429,
-                "Too Many Requests",
-                &[("Retry-After", "1")],
-                &e.to_json().to_string(),
-            );
-            return (method, path, 429, "-".to_string());
+            return (method, path, write_error(stream, &e, request_id), nobody());
         }
-        // `/v1/health` is the unauthenticated liveness probe, and
-        // `/v1/shared/<token>` is the share link: the token in the
-        // path is the credential, so it skips bearer auth too (the
-        // handler still answers 404 for unknown/revoked tokens).
-        // Everything else authenticates per request: per-client
-        // registry token first, then the legacy shared token, then
-        // anonymous loopback access when neither is configured.
-        let auth = if path != "/v1/health" && !path.starts_with("/v1/shared/") {
+        // Unless the route table says the path is public, every request
+        // authenticates: per-client registry token first, then the legacy
+        // shared token, then anonymous loopback access when neither is
+        // configured. (`/v1/shared/<token>` is public because the token in
+        // the path is the credential; its handler answers 404 for unknown
+        // or revoked ones.)
+        let access = routes::required_access(method, &path);
+        let auth = if access == Access::Public {
+            None
+        } else {
             match client_auth::authenticate(
                 self.config.token.as_deref(),
                 self.config.registry_path.as_deref(),
@@ -209,78 +206,43 @@ impl ApiServer {
                     } else {
                         ApiError::new(401, "unauthorized", "缺少或无效的 bearer token。")
                     };
-                    let _ = write_json(
-                        stream,
-                        status,
-                        if status == 500 {
-                            "Internal Server Error"
-                        } else {
-                            "Unauthorized"
-                        },
-                        &[("WWW-Authenticate", "Bearer")],
-                        &e.to_json().to_string(),
-                    );
-                    return (method, path, status, "-".to_string());
+                    return (method, path, write_error(stream, &e, request_id), nobody());
                 }
             }
-        } else {
-            None
         };
         // Client name for the log line ("-" when unauthenticated).
-        let client = auth
-            .as_ref()
-            .map(|a| a.client.clone())
-            .unwrap_or_else(|| "-".to_string());
-        // Scope: a read-only client token may only call GET endpoints.
+        let client = auth.as_ref().map_or_else(nobody, |a| a.client.clone());
+        let may_write = auth.as_ref().is_some_and(|a| a.allow_write);
         // The check runs before the SSE stream and the JSON dispatcher,
         // so a denied request never executes anything and never queues
         // an approval.
-        if let Some(auth) = &auth {
-            if !auth.allow_write && client_auth::requires_write(method) {
-                let e = ApiError::new(
-                    403,
-                    "insufficient_scope",
-                    "该 token 只有 read scope，不能调用写类端点。",
-                );
-                let _ = write_json(stream, 403, "Forbidden", &[], &e.to_json().to_string());
-                return (method, path, 403, client);
-            }
+        if access == Access::Write && !may_write {
+            let e = ApiError::new(
+                403,
+                "insufficient_scope",
+                "该 token 只有 read scope，不能调用写类端点。",
+            );
+            return (method, path, write_error(stream, &e, request_id), client);
         }
         // SSE chat owns the stream for the whole turn.
         if let Some(session) = routes::chat_stream_session(&req) {
-            let status = chat::handle_message_stream(&self.ctx, stream, &req, &session);
+            let status = chat::handle_message_stream(&self.ctx, stream, &req, &session, request_id);
             return (method, path, status, client);
         }
         // SSE task events own the stream until the client disconnects.
         if let Some((id, after)) = routes::tasks_stream(&req) {
-            let status = task_events::handle_events_stream(&self.ctx, stream, &id, after);
+            let status = task_events::handle_events_stream(&self.ctx, stream, &id, after, request_id);
             return (method, path, status, client);
         }
-        match routes::dispatch_json(&self.ctx, &req) {
+        let status = match routes::dispatch_json(&self.ctx, &req, may_write) {
             Ok((status, body)) => {
-                let reason = match status {
-                    200 => "OK",
-                    201 => "Created",
-                    _ => "OK",
-                };
-                let _ = write_json(stream, status, reason, &[], &body.to_string());
-                (method, path, status, client)
+                let id = [(REQUEST_ID, request_id)];
+                let _ = write_json(stream, status, reason(status), &id, &body.to_string());
+                status
             }
-            Err(e) => {
-                let reason = match e.status {
-                    400 => "Bad Request",
-                    404 => "Not Found",
-                    405 => "Method Not Allowed",
-                    409 => "Conflict",
-                    499 => "Client Closed Request",
-                    501 => "Not Implemented",
-                    503 => "Service Unavailable",
-                    _ => "Internal Server Error",
-                };
-                let _ = write_json(stream, e.status, reason, &[], &e.to_json().to_string());
-                (method, path, e.status, client)
-            }
-        }
+            Err(e) => write_error(stream, &e, request_id),
+        };
+        (method, path, status, client)
     }
 }
 

@@ -146,7 +146,7 @@ impl<'a> PlanStore<'a> {
                 .get(id)?
                 .ok_or_else(|| Error::NotFound(format!("plan {id} 不存在")))?;
             if plan.status.is_terminal() {
-                return Err(Error::Invalid(format!(
+                return Err(Error::Conflict(format!(
                     "plan {} 处于 {}，不能变更版本",
                     id,
                     plan.status.as_str()
@@ -161,7 +161,7 @@ impl<'a> PlanStore<'a> {
                 )
                 .db()?;
             if bumped == 0 {
-                return Err(Error::Invalid(format!(
+                return Err(Error::Conflict(format!(
                     "plan {} 的版本已是 v{}，不是期望的 v{}（版本已推进，指令过期）",
                     id, plan.version, expected
                 )));
@@ -301,20 +301,20 @@ impl<'a> PlanStore<'a> {
             .get(id)?
             .ok_or_else(|| Error::NotFound(format!("plan {id} 不存在")))?;
         if let Some(v) = expected.filter(|v| *v != plan.version) {
-            return Err(Error::Invalid(format!(
+            return Err(Error::Conflict(format!(
                 "plan {} 的版本已是 v{}，不是期望的 v{}（版本已推进，指令过期）",
                 id, plan.version, v
             )));
         }
         if matches!(plan.status, PlanStatus::Executing | PlanStatus::Completed) {
-            return Err(Error::Invalid(format!(
+            return Err(Error::Conflict(format!(
                 "plan {} 处于 {}，不能编辑（先取消）",
                 id,
                 plan.status.as_str()
             )));
         }
         if plan.status.is_terminal() {
-            return Err(Error::Invalid(format!(
+            return Err(Error::Conflict(format!(
                 "plan {} 已是终态 {}，不能编辑",
                 id,
                 plan.status.as_str()
@@ -332,7 +332,7 @@ impl<'a> PlanStore<'a> {
                 .effective_step(&plan_scope(id), plan.version as i64, step_id)?
                 .is_some_and(|c| c.status == ClaimStatus::Done);
         if took_effect {
-            return Err(Error::Invalid(format!(
+            return Err(Error::Conflict(format!(
                 "步骤 {step_id} 已执行完成，不能编辑；如需按新内容重做，请重规划该步骤"
             )));
         }

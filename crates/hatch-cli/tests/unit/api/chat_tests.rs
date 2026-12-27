@@ -87,7 +87,7 @@ use std::sync::Arc;
             stream.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
             let mut reader = BufReader::new(stream.try_clone().unwrap());
             let req = parse_request(&mut reader).unwrap();
-            handle_message_stream(&ctx2, &mut stream, &req, &session2)
+            handle_message_stream(&ctx2, &mut stream, &req, &session2, "req_test")
         });
         let mut client = std::net::TcpStream::connect(addr).unwrap();
         client

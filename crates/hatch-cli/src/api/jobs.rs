@@ -31,7 +31,7 @@ pub fn create(ctx: &ApiCtx, req: &HttpRequest) -> Result<(u16, Value), ApiError>
     let engine = sched::engine(&ctx.app)?;
     let kinds = engine.kinds();
     if !kinds.iter().any(|k| k == &kind) {
-        return Err(ApiError::bad_request(format!(
+        return Err(ApiError::bad_field("kind", format!(
             "未知的任务类型 {kind}（可选：{}）",
             kinds.join(", ")
         )));
@@ -49,17 +49,17 @@ pub fn create(ctx: &ApiCtx, req: &HttpRequest) -> Result<(u16, Value), ApiError>
         job.enabled = e;
     }
     if let Some(d) = opt_str(&body, "delivery") {
-        job.delivery = Delivery::parse(&d).map_err(|e| ApiError::bad_request(e.to_string()))?;
+        job.delivery = Delivery::parse(&d).map_err(|e| ApiError::bad_field("delivery", e.to_string()))?;
     }
     if let Some(d) = opt_str(&body, "done_condition") {
         job.done_condition = d;
     }
     if let Some(c) = opt_str(&body, "catch_up") {
-        job.catch_up = CatchUp::parse(&c).map_err(|e| ApiError::bad_request(e.to_string()))?;
+        job.catch_up = CatchUp::parse(&c).map_err(|e| ApiError::bad_field("catch_up", e.to_string()))?;
     }
     if let Some(m) = opt_u64(&body, "max_failures") {
         job.max_failures =
-            u32::try_from(m).map_err(|_| ApiError::bad_request("max_failures 太大"))?;
+            u32::try_from(m).map_err(|_| ApiError::bad_field("max_failures", "max_failures 太大"))?;
     }
     if let Some(t) = opt_u64(&body, "timeout_secs") {
         job.timeout_secs = t;

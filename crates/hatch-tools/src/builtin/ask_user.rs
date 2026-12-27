@@ -152,6 +152,10 @@ pub enum Choice {
     Label(String),
 }
 
+fn answered_already(id: &str, status: ApprovalStatus) -> Error {
+    Error::Conflict(format!("question {id} is already {}", status.as_str()))
+}
+
 /// Record the user's answer to a pending `ask_user` question. Shared
 /// by the HTTP and CLI answer entry points. Returns the answer JSON
 /// (`{choice, label, text}`) that the waiting tool call will read.
@@ -171,10 +175,7 @@ pub fn answer_question(
         )));
     }
     if a.status != ApprovalStatus::Pending {
-        return Err(Error::Invalid(format!(
-            "question {id} is already {}",
-            a.status.as_str()
-        )));
+        return Err(answered_already(id, a.status));
     }
     let payload: AskUserPayload = serde_json::from_value(a.payload.clone())
         .map_err(|e| Error::Invalid(format!("bad ask_user payload: {e}")))?;
@@ -210,9 +211,16 @@ pub fn answer_question(
         ));
     }
     let answer = json!({"choice": idx, "label": label, "text": text});
-    let status = q.decide(id, true, &answer.to_string(), now)?;
+    let status = match q.decide(id, true, &answer.to_string(), now) {
+        Ok(status) => status,
+        // Someone else answered between the check above and here.
+        Err(e) => match q.get(id)?.status {
+            ApprovalStatus::Pending => return Err(e),
+            decided => return Err(answered_already(id, decided)),
+        },
+    };
     if status != ApprovalStatus::Approved {
-        return Err(Error::Invalid(format!(
+        return Err(Error::Conflict(format!(
             "question {id} is {} (expired questions cannot be answered)",
             status.as_str()
         )));

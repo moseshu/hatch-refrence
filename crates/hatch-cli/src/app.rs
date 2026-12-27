@@ -46,6 +46,17 @@ pub const HELPER_SUBCOMMAND: &str = "__sandbox-helper";
 pub struct TaskWaker {
     flag: std::sync::Mutex<bool>,
     cond: std::sync::Condvar,
+    attended: std::sync::atomic::AtomicBool,
+}
+
+/// Held by the resident worker's thread for as long as it runs; dropped
+/// however the thread ends, a panic included.
+pub struct Attendance(Arc<TaskWaker>);
+
+impl Drop for Attendance {
+    fn drop(&mut self) {
+        self.0.attended.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 impl TaskWaker {
@@ -53,7 +64,19 @@ impl TaskWaker {
         Arc::new(TaskWaker {
             flag: std::sync::Mutex::new(false),
             cond: std::sync::Condvar::new(),
+            attended: std::sync::atomic::AtomicBool::new(false),
         })
+    }
+
+    /// Say that a worker listens, until the returned guard is dropped.
+    pub fn attend(self: &Arc<Self>) -> Attendance {
+        self.attended.store(true, std::sync::atomic::Ordering::SeqCst);
+        Attendance(Arc::clone(self))
+    }
+
+    /// Whether this process runs a resident worker right now.
+    pub fn is_attended(&self) -> bool {
+        self.attended.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Signal the worker: a task became runnable.
@@ -93,6 +116,8 @@ pub struct App {
     /// loop). Always present; waking with no worker listening is a
     /// no-op.
     pub task_waker: Arc<TaskWaker>,
+    /// Whether this process runs the scheduler loop right now.
+    pub scheduler_running: Arc<std::sync::atomic::AtomicBool>,
     /// One broker per process, shared by the browser tools and executors.
     browser: OnceLock<Option<Arc<Broker>>>,
     /// MCP servers, connected lazily on first use (chat only).
@@ -423,6 +448,7 @@ impl App {
             connector_executor: Arc::new(ConnectorCallExecutor::new(&home)),
             subagent_registry: Arc::new(ChildRegistry::new(db)),
             task_waker: TaskWaker::new(),
+            scheduler_running: Arc::default(),
         })
     }
 
@@ -464,16 +490,26 @@ impl App {
     }
 
     pub fn policy(&self) -> Result<Gatekeeper> {
+        let (cfg, notes) = self.policy_config()?;
+        for note in notes {
+            eprintln!("{note}");
+        }
+        Ok(Gatekeeper::new(cfg))
+    }
+
+    /// The configured policy, and one note per setting lowered to its cap.
+    pub fn policy_config(&self) -> Result<(PolicyConfig, Vec<String>)> {
+        let mut notes = Vec::new();
         let mut cfg = PolicyConfig::default();
         for (k, v) in &self.config.policy {
             let class = ActionClass::parse(k)?;
             let want = Autonomy::parse(v)?;
             let got = cfg.set(class, want);
             if got != want {
-                eprintln!("提示：{k} 的自主度上限为 {got:?}，已从 {want:?} 下调");
+                notes.push(format!("提示：{k} 的自主度上限为 {got:?}，已从 {want:?} 下调"));
             }
         }
-        Ok(Gatekeeper::new(cfg))
+        Ok((cfg, notes))
     }
 
     pub fn attention(&self) -> AttentionPolicy {

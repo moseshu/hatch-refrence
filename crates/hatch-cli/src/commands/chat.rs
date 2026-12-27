@@ -7,7 +7,8 @@ use hatch_agent::{
     Agent, AgentConfig, Delegation, Progress, ProgressKind, RunOptions, SessionStore, StopReason,
 };
 use hatch_llm::StreamEvent;
-use hatch_policy::Gatekeeper;
+use hatch_policy::{Gatekeeper, PolicyConfig};
+use hatch_tools::builtin::GeneralTools;
 use hatch_tools::{ExecutorRegistry, Registry, Workspace};
 use hatch_workers::{handoff_lines, WorkerOutputs};
 use std::io::{BufRead, Write};
@@ -110,30 +111,57 @@ pub(crate) struct TurnSetup {
     pub skill_tools: Option<Vec<String>>,
 }
 
+/// What a turn takes from the configuration, besides its model. Everything
+/// in a turn's setup that can fail is here.
+pub(crate) struct TurnConfig {
+    policy: PolicyConfig,
+    policy_notes: Vec<String>,
+    executors: ExecutorRegistry,
+    general: GeneralTools,
+}
+
+/// Read and check it. Starts, connects and prints nothing, so
+/// `GET /v1/capabilities` asks it whether a turn could begin.
+pub(crate) fn turn_config(app: &App, workspace: Option<&Path>) -> Result<TurnConfig> {
+    let (policy, policy_notes) = app.policy_config()?;
+    Ok(TurnConfig {
+        policy,
+        policy_notes,
+        executors: app.executors()?,
+        general: app.general_tools(workspace)?,
+    })
+}
+
 /// The router is built by the caller (the CLI from config, the product
 /// API from its injectable factory) so tests can run turns against a
 /// scripted model.
 pub(crate) fn setup_turn(app: &App, workspace: Option<&Path>) -> Result<TurnSetup> {
-    let gate = app.policy()?;
-    let executors = app.executors()?;
+    Ok(setup_from(app, turn_config(app, workspace)?))
+}
+
+/// The rest of the setup, which cannot fail.
+pub(crate) fn setup_from(app: &App, config: TurnConfig) -> TurnSetup {
+    for note in &config.policy_notes {
+        eprintln!("{note}");
+    }
     // One registry construction, shared with the `hatch plan` commands
     // (see commands::tools): the planner validates against exactly the
     // registry the executor runs with.
-    let set = super::tools::tool_registry(app, workspace)?;
+    let set = super::tools::registry_over(app, config.general);
     let deleg = delegation(app, set.workspace.as_ref());
     let skill_bodies: Vec<String> = set
         .active_skills
         .iter()
         .map(|s| format!("技能 {}：\n{}", s.name, s.body))
         .collect();
-    Ok(TurnSetup {
-        gate,
-        executors,
+    TurnSetup {
+        gate: Gatekeeper::new(config.policy),
+        executors: config.executors,
         tools: set.tools,
         delegation: deleg,
         skill_bodies,
         skill_tools: set.skill_tools,
-    })
+    }
 }
 
 /// Unread background-worker output (daily brief, memory report) for the

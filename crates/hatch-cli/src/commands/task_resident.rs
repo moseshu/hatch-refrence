@@ -44,6 +44,7 @@
 use super::task_delegate::report_ended_children;
 use super::task_driver::{preflight, Driver, Supplies};
 use super::task_run_params::RunParams;
+use super::task_waiting::{wait_reason, WaitReason};
 use super::task_worker::{run_worker, run_worker_core, WorkerOpts, WorkerReport};
 use crate::app::{build_router, App};
 use hatch_connectors::mail::fixture::FixtureMailbox;
@@ -138,16 +139,7 @@ fn has_news(app: &App, task: &Task) -> Result<bool> {
                 Ok(true)
             }
         }
-        TaskStatus::Waiting => {
-            if task.retries >= task.max_retries {
-                return Ok(false);
-            }
-            if task.max_model_calls == 0 {
-                return Ok(true);
-            }
-            let used = UnitStore::new(db).total_model_calls(&task.id)?;
-            Ok(used < task.max_model_calls)
-        }
+        TaskStatus::Waiting => Ok(wait_reason(db, task)? == WaitReason::Retry),
         TaskStatus::Blocked => {
             // A decided approval linked to the task — but only once no
             // linked approval is open any more: a task waiting on its
@@ -475,7 +467,10 @@ fn stop_requested(stop_rx: &mpsc::Receiver<()>) -> bool {
 pub fn spawn_resident_worker(app: &Arc<App>) -> (mpsc::Sender<()>, std::thread::JoinHandle<()>) {
     let (stop_tx, stop_rx) = mpsc::channel::<()>();
     let app = Arc::clone(app);
+    // Taken here, so the worker counts as running once this returns.
+    let attendance = app.task_waker.attend();
     let handle = std::thread::spawn(move || {
+        let _attendance = attendance;
         let mut worker = ResidentWorker::new(&app);
         worker.run_loop(&stop_rx);
     });

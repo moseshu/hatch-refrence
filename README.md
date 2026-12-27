@@ -204,7 +204,7 @@ hatch-calendar-mcp import-db ~/.hatch/hatch.db       # 从旧版复制本机日�
 
 | 分组 | 端点 | 说明 |
 |---|---|---|
-| 健康/状态 | `GET /health`、`GET /status` | 存活探针与运行状态 |
+| 健康/状态 | `GET /health`、`GET /ready`、`GET /capabilities`、`GET /status` | 存活探针、就绪检查、各项能力能否使用、运行状态。除 `/health` 外都要鉴权 |
 | 会话与对话 | `POST/GET /sessions`、`GET/DELETE /sessions/{id}`、`POST /sessions/{id}/messages`、`POST /sessions/{id}/cancel`、`POST /sessions/{id}/fork`、`POST /sessions/{id}/rewind` | 发消息支持 JSON 与 SSE 流式两种形状（`Accept: text/event-stream`）；同会话同时只跑一轮，冲突返回 409 |
 | 任务 | `GET/POST /tasks`、`GET /tasks/{id}`、`GET /tasks/{id}/events`、`POST /tasks/{id}/cancel\|pause\|resume\|command` | 事件流支持 SSE + `Last-Event-ID` 断点续传。`kind` 可省略，默认是按 `title` / `prompt` 执行的通用任务，不需要任何账号。`blocked_kind` 为 `connection` 的任务在等待某一步需要的工具，有了就自动继续。新任务默认用服务器配置的模型（`driver: "live"`），离线夹具须显式传 `"scripted"`；`blocked_kind` 为 `confirm` 的旧任务恢复时须带 `driver`，为 `missing_info` 的任务由人工处理后恢复；用完模型调用预算的任务恢复时带更大的 `max_model_calls`。预算只计真实模型调用（`model_calls`），离线脚本的调用另记在 `simulated_calls` |
 | 审批 | `GET /approvals`、`GET /approvals/{id}`、`POST /approvals/{id}/approve\|deny` | 批准执行的就是 `GET` 看到的确切内容（payload 哈希校验） |

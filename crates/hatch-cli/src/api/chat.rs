@@ -15,16 +15,16 @@
 //! token is removed when the turn ends either way. One turn at a time
 //! per session — a second message while one runs gets 409.
 
-use super::http::SseWriter;
+use super::http::{write_error, SseWriter};
 use super::{json_body, req_str, ApiCtx, ApiError};
-use crate::commands::chat::{background, setup_turn, TurnSetup};
+use crate::commands::chat::{self, background, setup_from, TurnConfig, TurnSetup};
 use crate::commands::chat_drain::drain_compaction;
 use hatch_agent::{Agent, AgentConfig, ProgressKind, RunOptions, SessionStore, StopReason};
 use hatch_agent::TurnReport;
 use hatch_core::image::{validate_image, MAX_IMAGES};
 use hatch_core::CancelToken;
 use hatch_llm::{Router, StreamEvent};
-use hatch_mcp::http_proto::{write_json, HttpRequest};
+use hatch_mcp::http_proto::HttpRequest;
 use serde_json::{json, Value};
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -77,9 +77,9 @@ fn req_images(body: &Value) -> Result<Vec<(String, String)>, ApiError> {
     };
     let arr = arr
         .as_array()
-        .ok_or_else(|| ApiError::bad_request("images 须为数组"))?;
+        .ok_or_else(|| ApiError::bad_field("images", "images 须为数组"))?;
     if arr.len() > MAX_IMAGES {
-        return Err(ApiError::bad_request(format!(
+        return Err(ApiError::bad_field("images", format!(
             "一次最多 {MAX_IMAGES} 张图片，收到 {} 张",
             arr.len()
         )));
@@ -89,20 +89,33 @@ fn req_images(body: &Value) -> Result<Vec<(String, String)>, ApiError> {
         let data = item
             .get("data")
             .and_then(Value::as_str)
-            .ok_or_else(|| ApiError::bad_request(format!("images[{i}] 缺少 data")))?;
+            .ok_or_else(|| ApiError::bad_field(format!("images[{i}].data"), format!("images[{i}] 缺少 data")))?;
         let media_type = item
             .get("media_type")
             .and_then(Value::as_str)
-            .ok_or_else(|| ApiError::bad_request(format!("images[{i}] 缺少 media_type")))?;
+            .ok_or_else(|| ApiError::bad_field(format!("images[{i}].media_type"), format!("images[{i}] 缺少 media_type")))?;
         validate_image(data, media_type)
-            .map_err(|e| ApiError::bad_request(format!("images[{i}]: {e}")))?;
+            .map_err(|e| ApiError::bad_field(format!("images[{i}]"), format!("images[{i}]: {e}")))?;
         out.push((data.to_string(), media_type.to_string()));
     }
     Ok(out)
 }
 
+/// What a turn needs from the configuration, or why no turn can begin.
+/// The reason names no path; the log has the details.
+pub(super) fn turn_config(ctx: &ApiCtx) -> Result<TurnConfig, ApiError> {
+    chat::turn_config(&ctx.app, None).map_err(|e| {
+        eprintln!("[api] 对话的配置无法使用：{e:#}");
+        let why = match ctx.app.workspace(None) {
+            Err(_) => "工作区目录无效",
+            Ok(_) => "对话工具的配置无效",
+        };
+        ApiError::misconfigured(why)
+    })
+}
+
 /// Shared pre-flight for both turn shapes: the session must exist, no
-/// turn may be running for it, and a router must be buildable. Returns
+/// turn may be running for it, and the configuration must work. Returns
 /// the router, the turn setup, background handoff lines and a fresh
 /// cancel token (already registered in `ctx.running`).
 fn prepare_turn(
@@ -116,7 +129,7 @@ fn prepare_turn(
         return Err(ApiError::conflict("该会话已有进行中的回合"));
     }
     let router = (ctx.router_factory)()?;
-    let setup = setup_turn(&ctx.app, None)?;
+    let setup = setup_from(&ctx.app, turn_config(ctx)?);
     let bg = background(&ctx.app)?;
     drain_compaction(&ctx.app, session);
     let cancel = CancelToken::new();
@@ -243,42 +256,25 @@ pub fn handle_message_stream(
     stream: &mut TcpStream,
     req: &HttpRequest,
     session: &str,
+    request_id: &str,
 ) -> u16 {
     let body = match json_body(req) {
         Ok(b) => b,
-        Err(e) => {
-            let _ = write_json(stream, e.status, "Bad Request", &[], &e.to_json().to_string());
-            return e.status;
-        }
+        Err(e) => return write_error(stream, &e, request_id),
     };
     let text = match req_str(&body, "text") {
         Ok(t) => t,
-        Err(e) => {
-            let _ = write_json(stream, e.status, "Bad Request", &[], &e.to_json().to_string());
-            return e.status;
-        }
+        Err(e) => return write_error(stream, &e, request_id),
     };
     let images = match req_images(&body) {
         Ok(i) => i,
-        Err(e) => {
-            let _ = write_json(stream, e.status, "Bad Request", &[], &e.to_json().to_string());
-            return e.status;
-        }
+        Err(e) => return write_error(stream, &e, request_id),
     };
     let (router, setup, bg, cancel) = match prepare_turn(ctx, session) {
         Ok(t) => t,
-        Err(e) => {
-            let reason = match e.status {
-                404 => "Not Found",
-                409 => "Conflict",
-                503 => "Service Unavailable",
-                _ => "Internal Server Error",
-            };
-            let _ = write_json(stream, e.status, reason, &[], &e.to_json().to_string());
-            return e.status;
-        }
+        Err(e) => return write_error(stream, &e, request_id),
     };
-    let writer = match SseWriter::start(stream) {
+    let writer = match SseWriter::start(stream, request_id) {
         Ok(w) => w,
         Err(_) => {
             finish_turn(ctx, session);
@@ -361,10 +357,9 @@ pub fn handle_message_stream(
             200
         }
         Err(e) => {
-            let _ = writer.event(
-                "error",
-                &json!({"error": {"code": "turn_failed", "message": e.to_string()}}).to_string(),
-            );
+            // The status line already said 200; only the frame can fail.
+            let e = ApiError::new(200, "turn_failed", e.to_string());
+            let _ = writer.event("error", &e.to_json(request_id).to_string());
             200
         }
     }

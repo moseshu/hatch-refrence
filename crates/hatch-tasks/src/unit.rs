@@ -13,7 +13,7 @@
 //! 'running' AND owner AND generation) runs in the same transaction
 //! as the write, so a stale owner matches zero rows and writes nothing.
 
-use crate::task::Lease;
+use crate::task::{Lease, Task};
 use hatch_core::time::{to_rfc3339, Timestamp};
 use hatch_core::{Error, Result};
 use hatch_store::{params, Db, DbResultExt, OptionalExtension};
@@ -214,6 +214,13 @@ impl<'a> UnitStore<'a> {
     /// What the offline script answered is not among them.
     pub fn total_model_calls(&self, task_id: &str) -> Result<u64> {
         self.total(task_id, "model_calls")
+    }
+
+    /// Whether the task has used up its model-call budget: it goes on only
+    /// once the user raises it. Never for a task without one (0).
+    pub fn budget_spent(&self, task: &Task) -> Result<bool> {
+        Ok(task.max_model_calls > 0
+            && self.total_model_calls(&task.id)? >= task.max_model_calls)
     }
 
     /// Total calls the offline script answered for a task. No model was

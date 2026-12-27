@@ -48,7 +48,7 @@ pub fn edit_step(
         .get(task_id)?
         .ok_or_else(|| Error::NotFound(format!("task {task_id} 不存在")))?;
     if task.status.is_terminal() {
-        return Err(Error::Invalid(format!(
+        return Err(Error::Conflict(format!(
             "task {} 已是终态 {}，不能编辑步骤",
             task.id,
             task.status.as_str()
@@ -74,7 +74,7 @@ pub fn edit_step(
         _ => false,
     };
     if !editable {
-        return Err(Error::Invalid(format!(
+        return Err(Error::Conflict(format!(
             "步骤 {} 已是 {}，不能编辑（只能改未执行或待审批的步骤）",
             mirror.step_id,
             mirror.status.as_str()
@@ -100,7 +100,7 @@ pub fn edit_step(
             pstep.status,
             StepStatus::Pending | StepStatus::AwaitingApproval
         ) {
-            return Err(Error::Invalid(format!(
+            return Err(Error::Conflict(format!(
                 "计划步骤 {} 已是 {}，不能编辑（只能改未执行或待审批的步骤）",
                 pstep.id,
                 pstep.status.as_str()

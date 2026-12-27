@@ -215,7 +215,7 @@ A complete product API already exists: `hatch daemon run --api` serves HTTP/1.1 
 
 | Group | Endpoints | Notes |
 |---|---|---|
-| Health/status | `GET /health`, `GET /status` | Liveness probe and runtime status |
+| Health/status | `GET /health`, `GET /ready`, `GET /capabilities`, `GET /status` | Liveness probe, readiness check, what the server can do and the token may use, running state. All but `/health` need a token |
 | Sessions & chat | `POST/GET /sessions`, `GET/DELETE /sessions/{id}`, `POST /sessions/{id}/messages`, `POST /sessions/{id}/cancel`, `POST /sessions/{id}/fork`, `POST /sessions/{id}/rewind` | Messages support JSON and SSE shapes (`Accept: text/event-stream`); one turn at a time per session, conflicts get 409 |
 | Tasks | `GET/POST /tasks`, `GET /tasks/{id}`, `GET /tasks/{id}/events`, `POST /tasks/{id}/cancel\|pause\|resume\|command` | Event stream supports SSE + `Last-Event-ID` resume. `kind` is optional: by default a task works on its `title` / `prompt` and needs no account. `blocked_kind: connection` means it waits for a tool one of its steps needs |
 | Approvals | `GET /approvals`, `GET /approvals/{id}`, `POST /approvals/{id}/approve\|deny` | What executes is exactly what `GET` showed (payload hash check) |

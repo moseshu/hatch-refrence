@@ -655,7 +655,7 @@ impl<'a> StepClaims<'a> {
                 };
                 if changed.contains(&h.step_id) && h.status != ClaimStatus::Blocked {
                     if h.status != ClaimStatus::Done {
-                        return Err(Error::Invalid(format!(
+                        return Err(Error::Conflict(format!(
                             "step {} is {}: its effect must be settled before the step is changed (reconcile `{}` first); nothing was changed",
                             h.step_id,
                             match h.status {

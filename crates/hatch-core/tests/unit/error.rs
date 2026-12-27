@@ -3,6 +3,7 @@ use super::*;
 #[test]
 fn kinds_are_stable() {
     assert_eq!(Error::Denied("x".into()).kind(), "denied");
+    assert_eq!(Error::Conflict("x".into()).kind(), "conflict");
     assert_eq!(Error::NotFound("x".into()).to_string(), "not found: x");
 }
 
@@ -10,6 +11,7 @@ fn kinds_are_stable() {
 fn non_io_variants_are_permanent() {
     for e in [
         Error::Invalid("x".into()),
+        Error::Conflict("x".into()),
         Error::NotFound("x".into()),
         Error::Denied("x".into()),
         Error::SecretRejected("x".into()),

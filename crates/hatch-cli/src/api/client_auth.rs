@@ -12,15 +12,9 @@
 //! (file `daemon-clients.json`, token prefix `hatch_daemon_`) —
 //! separate from `mcp-clients.json`, so the two client sets never mix.
 //!
-//! ## Scope: read vs write, by method
+//! ## Scope: read vs write
 //!
-//! The API has no read-only POST: every `GET` is a read, every other
-//! method mutates something, so the rule is one line:
-//!
-//! | Method | Scope needed | Examples |
-//! |---|---|---|
-//! | `GET` | `read` | sessions/memory/approvals/jobs/artifacts/skills/goals/feed/ideas lists & details, `/v1/status`, inference usage |
-//! | `POST` / `PATCH` / `DELETE` | `write` | create session, send message (JSON or SSE), cancel, fork, rewind, add claim, approve/deny, create/patch/delete/run job, create/delete/share/revoke artifact, create goal |
+//! What each endpoint needs is one column of [`super::routes::ROUTES`].
 //!
 //! A read token calling a write endpoint gets 403 `insufficient_scope`
 //! and nothing executes — the request never reaches the handler or the
@@ -84,13 +78,6 @@ impl ApiAuth {
             allow_write: true,
         }
     }
-}
-
-/// Whether an endpoint needs the `write` scope. The line is the HTTP
-/// method: `GET` only reads, anything else mutates state (see the
-/// module docs for the endpoint table).
-pub fn requires_write(method: &str) -> bool {
-    method != "GET"
 }
 
 /// Authenticate one request. `Err(status)` is the HTTP status to

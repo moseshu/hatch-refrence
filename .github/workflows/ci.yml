@@ -75,6 +75,8 @@ jobs:
           python3 -B scripts/test_review_research_brief.py
           python3 -B scripts/test_judge_research_brief.py
           python3 -B scripts/test_task_acceptance.py
+          python3 -B scripts/check_api_contract.py
+          python3 -B scripts/test_check_api_contract.py
           cargo run --quiet -p hatch-cli -- eval --world eval/worlds/research-brief --repeat 2
           cargo run --quiet -p hatch-cli -- eval --world eval/worlds/long-horizon --repeat 2
           cargo run --quiet -p hatch-cli -- eval --world eval/worlds/proactive-reminders --repeat 2

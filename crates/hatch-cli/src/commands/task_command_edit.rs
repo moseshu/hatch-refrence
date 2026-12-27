@@ -23,7 +23,7 @@
 
 use super::task_control::apply_command;
 use super::task_edit::edit_step;
-use super::task_version::reject_command;
+use super::task_version::{check_expected_version, record_rejected};
 use super::task_view::approval_status;
 use hatch_core::time::Timestamp;
 use hatch_core::{Error, Result};
@@ -136,21 +136,23 @@ pub fn apply_command_edit(
     let resolved = match resolve_command_edit(db, task_id, summary, edit) {
         Ok(r) => r,
         Err(e) => {
-            let current = TaskStore::new(db)
+            let task = TaskStore::new(db)
                 .get(task_id)?
-                .map(|t| t.plan_version)
-                .unwrap_or(expected_version);
-            return reject_command(
+                .ok_or_else(|| Error::NotFound(format!("task {task_id} 不存在")))?;
+            // A step may be gone because the plan moved on: then the
+            // command is stale, whatever else is wrong with it.
+            check_expected_version(db, &task, expected_version, summary, user_id, now)?;
+            record_rejected(
                 db,
                 task_id,
                 expected_version,
-                current,
+                task.plan_version,
                 summary,
                 user_id,
                 &e.to_string(),
                 now,
-            )
-            .map(|_| unreachable!());
+            )?;
+            return Err(e);
         }
     };
     match resolved {

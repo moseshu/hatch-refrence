@@ -5,12 +5,50 @@
 //! turn thread without interleaving frames. The stream has no
 //! `Content-Length`; the client reads until the connection closes.
 
+use super::ApiError;
+use hatch_mcp::http_proto::write_json;
 use std::io::Write;
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+
+/// The header that names a request, in every reply and in the log line.
+pub const REQUEST_ID: &str = "X-Request-Id";
+
+/// The reason phrase for each status the API answers with.
+pub fn reason(status: u16) -> &'static str {
+    match status {
+        201 => "Created",
+        202 => "Accepted",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        409 => "Conflict",
+        429 => "Too Many Requests",
+        499 => "Client Closed Request",
+        500 => "Internal Server Error",
+        503 => "Service Unavailable",
+        _ => "OK",
+    }
+}
+
+/// Answer with an error body; returns the status for the log line. A
+/// failed write is swallowed (the client is gone).
+pub fn write_error(stream: &mut TcpStream, e: &ApiError, request_id: &str) -> u16 {
+    let mut headers = vec![(REQUEST_ID, request_id)];
+    match e.status {
+        401 => headers.push(("WWW-Authenticate", "Bearer")),
+        429 => headers.push(("Retry-After", "1")),
+        _ => {}
+    }
+    let body = e.to_json(request_id).to_string();
+    let _ = write_json(stream, e.status, reason(e.status), &headers, &body);
+    e.status
+}
 
 /// `: ping` heartbeat interval for SSE streams.
 const HEARTBEAT_SECS: u64 = 15;
@@ -26,10 +64,11 @@ pub struct SseWriter {
 impl SseWriter {
     /// Write the SSE response headers on `stream` and take ownership of
     /// a clone for event writes.
-    pub fn start(stream: &mut TcpStream) -> std::io::Result<Self> {
-        stream.write_all(
-            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n",
-        )?;
+    pub fn start(stream: &mut TcpStream, request_id: &str) -> std::io::Result<Self> {
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n{REQUEST_ID}: {request_id}\r\nConnection: close\r\n\r\n"
+        );
+        stream.write_all(head.as_bytes())?;
         stream.flush()?;
         let clone = stream.try_clone()?;
         Ok(SseWriter {

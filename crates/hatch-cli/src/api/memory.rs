@@ -13,7 +13,7 @@ pub fn search(ctx: &ApiCtx, req: &HttpRequest) -> Result<(u16, Value), ApiError>
     let q = req
         .query_param("q")
         .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| ApiError::bad_request("缺少查询参数 q"))?;
+        .ok_or_else(|| ApiError::bad_field("q", "缺少查询参数 q"))?;
     let k = req
         .query_param("k")
         .and_then(|v| v.parse().ok())
@@ -47,20 +47,20 @@ pub fn add(ctx: &ApiCtx, req: &HttpRequest) -> Result<(u16, Value), ApiError> {
     let mut claim = NewClaim::stated(&subject, &text, "user:api").with_tags(&tag_refs);
     if let Some(c) = body.get("confidence").and_then(|v| v.as_f64()) {
         if !(0.0..=1.0).contains(&c) {
-            return Err(ApiError::bad_request("confidence 必须在 0..=1 之间"));
+            return Err(ApiError::bad_field("confidence", "confidence 必须在 0..=1 之间"));
         }
         claim = claim.with_trust(hatch_core::Trust::User, c);
     }
     if let Some(s) = body.get("salience").and_then(|v| v.as_f64()) {
         if !(0.0..=1.0).contains(&s) {
-            return Err(ApiError::bad_request("salience 必须在 0..=1 之间"));
+            return Err(ApiError::bad_field("salience", "salience 必须在 0..=1 之间"));
         }
         claim = claim.with_salience(s);
     }
     if let Some(v) = opt_str(&body, "valid_until") {
         claim.valid_until =
             Some(parse_rfc3339(&v).map_err(|e| {
-                ApiError::bad_request(format!("valid_until 不是 RFC 3339 时间：{e}"))
+                ApiError::bad_field("valid_until", format!("valid_until 不是 RFC 3339 时间：{e}"))
             })?);
     }
     if opt_bool(&body, "inferred").unwrap_or(false) {

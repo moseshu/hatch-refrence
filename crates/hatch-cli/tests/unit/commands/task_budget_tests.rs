@@ -59,6 +59,7 @@ fn a_tool_loop_stops_at_the_last_call_and_goes_on_with_a_larger_budget() {
         assert_eq!(calls.load(Ordering::SeqCst), budget, "{}", sweep_detail(&app, &id));
         assert_eq!(recorded(), budget);
         assert_eq!(task(&app, &id).status, TaskStatus::Waiting);
+        assert_eq!(detail(&app.db, &id).unwrap().waiting_reason, "budget");
         assert!(!sweep(), "预算用完后不得自动继续");
     }
     let events = EventLog::new(&app.db).events_since(&id, 0, 1000).unwrap();

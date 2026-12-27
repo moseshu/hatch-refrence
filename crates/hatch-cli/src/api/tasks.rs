@@ -77,7 +77,7 @@ fn parse_status(s: &str) -> Result<TaskStatus, ApiError> {
         "done" => Ok(TaskStatus::Done),
         "failed" => Ok(TaskStatus::Failed),
         "cancelled" => Ok(TaskStatus::Cancelled),
-        _ => Err(ApiError::bad_request(format!(
+        _ => Err(ApiError::bad_field("status", format!(
             "未知任务状态 {s}（queued/running/waiting/blocked/done/failed/cancelled）"
         ))),
     }

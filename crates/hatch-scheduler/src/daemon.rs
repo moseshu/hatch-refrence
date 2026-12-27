@@ -40,11 +40,30 @@ pub struct DaemonConfig {
     pub max_ticks: Option<u64>,
     /// Treat SIGTERM / SIGINT as stop requests (installs the handlers).
     pub use_signals: bool,
+    /// True while the loop of this very daemon runs. The `daemon_state` in
+    /// the database outlives a crash; this does not.
+    pub running: Arc<AtomicBool>,
+}
+
+/// Clears the flag however the loop ends, a panic included.
+struct Running(Arc<AtomicBool>);
+
+impl Running {
+    fn start(flag: &Arc<AtomicBool>) -> Running {
+        flag.store(true, Ordering::SeqCst);
+        Running(Arc::clone(flag))
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
 }
 
 impl Default for DaemonConfig {
     fn default() -> Self {
-        DaemonConfig { tick: Duration::from_secs(60), max_ticks: None, use_signals: false }
+        DaemonConfig { tick: Duration::from_secs(60), max_ticks: None, use_signals: false, running: Arc::default() }
     }
 }
 
@@ -107,7 +126,9 @@ impl Daemon<'_> {
         set(self.db, "daemon_started_at", &to_rfc3339(&now));
         self.db.audit("daemon", "started", &format!("pid {} tick {:?}; {reaped} interrupted run(s) marked failed", std::process::id(), self.config.tick))?;
         let mut exit = DaemonExit::default();
+        let running = Running::start(&self.config.running);
         let result = self.lp(&root, &mut exit);
+        drop(running);
         finished.store(true, Ordering::SeqCst);
         let _ = watcher.join();
         exit.reason = match (&result, root.reason()) {
