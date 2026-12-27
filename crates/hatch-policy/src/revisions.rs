@@ -341,7 +341,7 @@ impl<'a> ApprovalQueue<'a> {
             // Asked only of a caller who owns the revised approval, and
             // answered without naming the attempt: it may be another
             // conversation's.
-            if self.unsettled_attempt(&proposal.kind, &req.action_key)?.is_some() {
+            if self.unsettled_attempt(&proposal.kind, &req.action_key, None)?.is_some() {
                 return Ok(Revised::Refused(RevisionRefusal::Unsettled));
             }
             if self.by_key(&proposal.idempotency_key)?.is_some() {

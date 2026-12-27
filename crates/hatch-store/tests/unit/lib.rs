@@ -10,10 +10,11 @@ fn migrate_is_idempotent() {
     );
     assert_eq!(db.meta("build").unwrap().as_deref(), Some(hatch_core::BUILD_TAG));
     assert_eq!(db.meta("job_firings_recovered_v1").unwrap().as_deref(), Some("1"));
+    assert_eq!(db.meta("approval_corrections_recorded_v2").unwrap().as_deref(), Some("1"));
     for t in Db::tables() {
         assert_eq!(
             db.count(t).unwrap(),
-            if *t == "meta" { 3 } else { 0 },
+            if *t == "meta" { 4 } else { 0 },
             "{t}"
         );
     }
@@ -575,4 +576,180 @@ fn triage_runs_from_before_accounts_take_theirs_from_the_receipt() {
             .unwrap()
     };
     assert_eq!([account("named"), account("cut"), account("odd")], ["alex@corp.example", "", ""]);
+}
+
+/// v36: which operation a correction belongs to used to be told only by its
+/// key. Old corrections are recorded once, all under the first attempt; a
+/// key that merely looks revised, or whose first attempt is gone, is not.
+#[test]
+fn v36_records_the_operation_of_old_corrections() {
+    let db = Db::open_in_memory().unwrap();
+    for (id, key) in [
+        ("apr_1", "k"),
+        ("apr_2", "k#retry-fix_a"),
+        ("apr_3", "k#retry-fix_b#rev-2"),
+        ("apr_4", "k#rev-2"),
+        ("apr_5", "gone#retry-fix_c"),
+    ] {
+        db.conn()
+            .execute(
+                "INSERT INTO approvals(id, idempotency_key, kind, action_class, title, preview, payload, payload_hash, reasons, status, origin, created_at, expires_at)
+                     VALUES(?1, ?2, 'connector_call', 'third_party_call', '', '', '{}', '', '[]', 'needs_review', 'chat:s1', '2026-12-01T00:00:00Z', '2026-12-02T00:00:00Z')",
+                params![id, key],
+            )
+            .unwrap();
+    }
+    db.conn().execute("DROP TABLE approval_corrections", []).unwrap();
+    let recorded = || -> Vec<(String, String, String)> {
+        let conn = db.conn();
+        let mut st = conn
+            .prepare("SELECT approval_id, corrects_id, root_id FROM approval_corrections ORDER BY approval_id")
+            .unwrap();
+        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
+        rows.collect::<rusqlite::Result<_>>().unwrap()
+    };
+    let expected = ["apr_2", "apr_3"].map(|id| (id.to_string(), "apr_1".to_string(), "apr_1".to_string()));
+    db.migrate().unwrap();
+    assert_eq!(recorded(), expected);
+    db.migrate().unwrap();
+    assert_eq!(recorded(), expected);
+}
+
+/// v36: the root of an old correction is the first attempt in its first
+/// version, also where the key names a revised version, a later revision
+/// key, or where an early build recorded that one. A call proposed again
+/// after the user found it never took effect is recorded too; one that only
+/// took a superseded proposal's place is not.
+#[test]
+fn v36_names_old_operations_by_their_first_attempt() {
+    let db = Db::open_in_memory().unwrap();
+    let not_applied = "用户对账：未生效 not booked";
+    for (id, key, status, note) in [
+        ("apr_a", "a", "invalidated", "superseded"),
+        ("apr_b", "b", "executed", ""),
+        ("apr_c", "b#retry-fix_1", "needs_review", ""),
+        ("apr_k1", "k", "failed", not_applied),
+        ("apr_k2", "k#rev-2", "invalidated", "superseded"),
+        ("apr_k3", "k#rev-3", "failed", not_applied),
+        ("apr_k4", "k#rev-4", "executed", ""),
+        ("apr_k5", "k#rev-4#retry-fix_2", "needs_review", ""),
+        ("apr_s1", "s", "invalidated", "superseded"),
+        ("apr_s2", "s#rev-2", "needs_review", ""),
+    ] {
+        db.conn()
+            .execute(
+                "INSERT INTO approvals(id, idempotency_key, kind, action_class, title, preview, payload, payload_hash, reasons, status, note, origin, created_at, expires_at)
+                     VALUES(?1, ?2, 'connector_call', 'third_party_call', '', '', '{}', '', '[]', ?3, ?4, 'chat:s1', '2026-12-01T00:00:00Z', '2026-12-02T00:00:00Z')",
+                params![id, key, status, note],
+            )
+            .unwrap();
+    }
+    db.conn()
+        .execute(
+            "INSERT INTO approval_revisions(approval_id, operation_id, version, previous_id, request_key, request_hash, created_at)
+                 VALUES('apr_b', 'apr_a', 2, 'apr_a', 'r', 'h', '2026-12-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+    let roots = || -> Vec<(String, String)> {
+        let conn = db.conn();
+        let mut st = conn
+            .prepare("SELECT approval_id, root_id FROM approval_corrections ORDER BY approval_id")
+            .unwrap();
+        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        rows.collect::<rusqlite::Result<_>>().unwrap()
+    };
+    let expected = [
+        ("apr_c", "apr_a"),
+        ("apr_k2", "apr_k1"),
+        ("apr_k3", "apr_k1"),
+        ("apr_k4", "apr_k1"),
+        ("apr_k5", "apr_k1"),
+    ]
+    .map(|(id, root)| (id.to_string(), root.to_string()));
+
+    db.conn().execute("DROP TABLE approval_corrections", []).unwrap();
+    db.migrate().unwrap();
+    assert_eq!(roots(), expected);
+
+    // As the early build left it: a wrong root, and one recorded on top.
+    db.conn()
+        .execute("UPDATE approval_corrections SET root_id = 'apr_b' WHERE approval_id = 'apr_c'", [])
+        .unwrap();
+    db.conn().execute("DELETE FROM approval_corrections WHERE approval_id = 'apr_k3'", []).unwrap();
+    db.set_meta("approval_corrections_recorded_v2", "").unwrap();
+    db.migrate().unwrap();
+    assert_eq!(roots(), expected);
+    db.migrate().unwrap();
+    assert_eq!(roots(), expected);
+}
+
+/// v36: the entries of one conversation used to repeat an action on keys of
+/// their own. They become one operation, with everything recorded under
+/// either. Another conversation's, a declared separate operation, a plan
+/// step's and a single entry's superseded proposal stay apart.
+#[test]
+fn v36_joins_what_the_entries_of_a_conversation_left_apart() {
+    let db = Db::open_in_memory().unwrap();
+    let not_applied = "用户对账：未生效 not booked";
+    for (minute, (id, key, origin, status, note)) in [
+        // The command line held the action first, then the API and a wake-up.
+        ("apr_a1", "a", "chat:s1", "invalidated", "superseded"),
+        ("apr_a2", "a#rev-2", "chat:s1", "failed", not_applied),
+        ("apr_a3", "a#origin:api:s1", "api:s1", "executed", ""),
+        ("apr_a4", "a#origin:api:s1#retry-fix_1", "api:s1", "needs_review", ""),
+        ("apr_a5", "a#origin:wake:s1", "wake:s1", "pending", ""),
+        ("apr_a6", "a#origin:chat:s2", "chat:s2", "needs_review", ""),
+        ("apr_a7", "a#op:op_1", "chat:s1", "needs_review", ""),
+        ("apr_a8", "a#step:plan:p1:s1:v1", "chat:s1", "needs_review", ""),
+        // Another conversation held it first; only this one's are joined.
+        ("apr_b1", "b", "chat:s9", "needs_review", ""),
+        ("apr_b2", "b#origin:api:s1", "api:s1", "needs_review", ""),
+        ("apr_b3", "b#origin:chat:s1", "chat:s1", "needs_review", ""),
+        // One entry alone.
+        ("apr_c1", "c", "chat:s9", "needs_review", ""),
+        ("apr_c2", "c#origin:api:s1", "api:s1", "invalidated", "superseded"),
+        ("apr_c3", "c#origin:api:s1#rev-2", "api:s1", "needs_review", ""),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        db.conn()
+            .execute(
+                "INSERT INTO approvals(id, idempotency_key, kind, action_class, title, preview, payload, payload_hash, reasons, status, note, origin, created_at, expires_at)
+                     VALUES(?1, ?2, 'connector_call', 'third_party_call', '', '', '{}', '', '[]', ?3, ?4, ?5, ?6, '2026-12-02T00:00:00Z')",
+                params![id, key, status, note, origin, format!("2026-12-01T00:{minute:02}:00Z")],
+            )
+            .unwrap();
+    }
+    let roots = || -> Vec<(String, String)> {
+        let conn = db.conn();
+        let mut st = conn
+            .prepare("SELECT approval_id, root_id FROM approval_corrections ORDER BY approval_id")
+            .unwrap();
+        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        rows.collect::<rusqlite::Result<_>>().unwrap()
+    };
+    let expected = [
+        ("apr_a2", "apr_a1"),
+        ("apr_a3", "apr_a1"),
+        ("apr_a4", "apr_a1"),
+        ("apr_a5", "apr_a1"),
+        ("apr_b3", "apr_b2"),
+    ]
+    .map(|(id, root)| (id.to_string(), root.to_string()));
+
+    // From before v36.
+    db.conn().execute("DROP TABLE approval_corrections", []).unwrap();
+    db.migrate().unwrap();
+    assert_eq!(roots(), expected);
+    // From an early v36 build, which had recorded the correction alone.
+    db.conn().execute("DELETE FROM approval_corrections WHERE approval_id <> 'apr_a4'", []).unwrap();
+    db.conn().execute("UPDATE approval_corrections SET root_id = 'apr_a3'", []).unwrap();
+    db.conn().execute("DELETE FROM meta WHERE key = 'approval_corrections_recorded_v2'", []).unwrap();
+    db.set_meta("approval_corrections_recorded_v1", "1").unwrap();
+    db.migrate().unwrap();
+    assert_eq!(roots(), expected);
+    db.migrate().unwrap();
+    assert_eq!(roots(), expected);
 }

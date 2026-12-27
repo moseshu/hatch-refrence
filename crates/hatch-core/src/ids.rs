@@ -66,6 +66,30 @@ pub fn same_run(a: &str, b: &str) -> bool {
     a == b || (!a.contains(RUN_MARK) && !b.contains(RUN_MARK))
 }
 
+/// Prefixes of the origins under which one conversation is entered, each
+/// followed by its session id: the command line, the product API and a
+/// wake-up.
+const CONVERSATION_ENTRIES: [&str; 3] = ["chat:", "api:", "wake:"];
+
+/// Every origin the conversation of `origin` can act under, in a fixed
+/// order; only `origin` itself when it is no conversation.
+pub fn conversation_origins(origin: &str) -> Vec<String> {
+    CONVERSATION_ENTRIES
+        .iter()
+        .find_map(|entry| origin.strip_prefix(entry))
+        .filter(|session| !session.is_empty())
+        .map_or_else(
+            || vec![origin.to_string()],
+            |session| CONVERSATION_ENTRIES.iter().map(|entry| format!("{entry}{session}")).collect(),
+        )
+}
+
+/// Whether two origins are the same one, or entries of one conversation.
+/// What was done through one entry stands for the others.
+pub fn same_conversation(a: &str, b: &str) -> bool {
+    a == b || conversation_origins(a).iter().any(|origin| origin == b)
+}
+
 #[cfg(test)]
 #[path = "../tests/unit/ids.rs"]
 mod tests;

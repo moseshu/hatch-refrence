@@ -289,11 +289,21 @@ impl<'a> ApprovalQueue<'a> {
     }
 
     /// An approval of action `kind` keyed `base_key` or one of its scoped
-    /// keys (`{base_key}#…`), of any origin, whose effect nobody knows yet:
-    /// approved and not finished, or attempted with an unknown outcome
-    /// ([`ActionEffect::Uncertain`]). Pending, refused and finished ones
-    /// are settled. The oldest such approval, if any.
-    pub fn unsettled_attempt(&self, kind: &str, base_key: &str) -> Result<Option<Approval>> {
+    /// keys (`{base_key}#…`), or another attempt at the operation of one
+    /// (see [`ApprovalQueue::operation_attempts`]: a correction may use
+    /// another tool or other arguments, and so another key), whose effect
+    /// nobody knows yet: approved and not finished, or attempted with an
+    /// unknown outcome ([`ActionEffect::Uncertain`]). Pending, refused and
+    /// finished ones are settled. The first such approval, if any, looking
+    /// from the oldest one of the action, of the conversation
+    /// `origin` belongs to; of any origin for `None`, and then the caller
+    /// must not name it to a conversation that may not be its own.
+    pub fn unsettled_attempt(
+        &self,
+        kind: &str,
+        base_key: &str,
+        origin: Option<&str>,
+    ) -> Result<Option<Approval>> {
         let conn = self.db.conn();
         let mut st = conn
             .prepare(&format!(
@@ -308,10 +318,15 @@ impl<'a> ApprovalQueue<'a> {
             .collect::<rusqlite::Result<Vec<_>>>()
             .db()?;
         for a in rows {
-            if a.status == ApprovalStatus::Approved
-                || action_effect(self.db, &a)? == ActionEffect::Uncertain
-            {
-                return Ok(Some(a));
+            if origin.is_some_and(|origin| !ids::same_conversation(&a.origin, origin)) {
+                continue;
+            }
+            for attempt in self.operation_attempts(&a.id)? {
+                if attempt.status == ApprovalStatus::Approved
+                    || action_effect(self.db, &attempt)? == ActionEffect::Uncertain
+                {
+                    return Ok(Some(attempt));
+                }
             }
         }
         Ok(None)

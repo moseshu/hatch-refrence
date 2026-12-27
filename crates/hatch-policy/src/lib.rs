@@ -33,6 +33,7 @@ pub mod revisions;
 pub mod safety_floor;
 pub mod step_claims;
 mod command_parse;
+mod corrections;
 mod shell_lex;
 mod shell_lex_engine;
 

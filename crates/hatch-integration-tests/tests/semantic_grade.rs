@@ -519,8 +519,10 @@ fn run_mcp_route_sequence(
             turn_id: String::new(),
             ttl: chrono::Duration::hours(1),
         };
-        let id = match route_action(&h.db, &gate, &h.exec, &req, approval, &at).unwrap() {
-            RouteOutcome::Queued { id, .. } => id,
+        let id = match route_action(&h.db, &gate, &h.exec, &req, approval, &at) {
+            Ok(RouteOutcome::Queued { id, .. }) => id,
+            // A correction may be refused; the test then finds no approval.
+            Err(hatch_core::Error::Denied(_)) if corrects_idx.is_some() => continue,
             other => panic!("expected Queued, got {other:?}"),
         };
         queue.decide(&id, true, "", &at).unwrap();
@@ -613,11 +615,12 @@ fn unlinked_second_call_on_same_tool_still_blocks() {
     );
 }
 
+/// What took effect is not done again in the name of a correction.
 #[test]
-fn correction_link_to_successful_approval_is_rejected_and_blocks() {
+fn correction_of_a_successful_approval_is_refused() {
     let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     std::env::remove_var("HATCH_SEMANTIC_VERIFICATION");
-    let (report, approvals, audit) = run_mcp_route_sequence(&[
+    let (_, approvals, audit) = run_mcp_route_sequence(&[
         (
             "mcp-first-ok",
             "publish",
@@ -625,26 +628,22 @@ fn correction_link_to_successful_approval_is_rejected_and_blocks() {
             None,
         ),
         (
-            "mcp-redundant-fail",
+            "mcp-redundant",
             "publish",
             r#"{"isError":true,"content":[{"type":"text","text":"already published"}]}"#,
             Some(0),
         ),
     ]);
-    assert!(approvals[1].payload.get("corrects").is_none());
+    assert_eq!(approvals.len(), 1, "no second approval");
     assert!(audit.iter().any(|e| e == "correction_link_rejected"));
-    assert!(
-        matches!(report.stop, StopReason::VerificationBlocked(_)),
-        "expected VerificationBlocked, got {:?}",
-        report.stop
-    );
 }
 
+/// An empty receipt reports no error: the call counts as done.
 #[test]
-fn correction_link_to_empty_receipt_is_rejected_and_blocks() {
+fn correction_of_an_empty_receipt_is_refused() {
     let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     std::env::remove_var("HATCH_SEMANTIC_VERIFICATION");
-    let (report, approvals, audit) = run_mcp_route_sequence(&[
+    let (_, approvals, audit) = run_mcp_route_sequence(&[
         ("mcp-empty-receipt", "publish", "", None),
         (
             "mcp-later-ok",
@@ -653,13 +652,8 @@ fn correction_link_to_empty_receipt_is_rejected_and_blocks() {
             Some(0),
         ),
     ]);
-    assert!(approvals[1].payload.get("corrects").is_none());
+    assert_eq!(approvals.len(), 1, "no second approval");
     assert!(audit.iter().any(|e| e == "correction_link_rejected"));
-    assert!(
-        matches!(report.stop, StopReason::VerificationBlocked(_)),
-        "expected VerificationBlocked, got {:?}",
-        report.stop
-    );
 }
 
 #[test]

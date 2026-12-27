@@ -19,6 +19,7 @@
 //! transcript and aren't included in the action list below.
 
 use hatch_policy::ActionClass;
+use hatch_tools::{DispatchFacts, DispatchOutcome};
 
 /// Cap on recorded actions per turn; beyond this the summary stops
 /// growing (the check still fires, the list is just truncated).
@@ -42,14 +43,42 @@ pub fn is_side_effecting(class: ActionClass) -> bool {
     )
 }
 
-/// One executed action, compactly rendered for the check list.
-/// `failed` marks a dispatched call whose result reported an error —
-/// attempted is not done, and the model must see the difference.
-pub fn effect_summary(tool: &str, args_json: &str, failed: bool) -> String {
-    let mut s = format!("{tool}({})", clip_chars(args_json, 160));
-    if failed {
-        s.push_str(" (execution failed)");
+/// How a recorded action ended, as the check list shows it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EffectEnd {
+    Done,
+    /// The call reported an error: attempted is not done.
+    Failed,
+    /// Attempted, and nobody can tell whether it took effect. Calling this
+    /// a failure would invite doing it again.
+    Unknown,
+    /// Refused because an earlier approval already holds the operation.
+    Held,
+}
+
+impl EffectEnd {
+    /// From dispatch's facts; `errored` is how the call's own text read,
+    /// for calls handled outside dispatch.
+    pub fn of(facts: Option<&DispatchFacts>, errored: bool) -> Self {
+        match facts {
+            Some(f) if f.outcome == DispatchOutcome::Unknown => EffectEnd::Unknown,
+            Some(f) if f.error_kind.as_deref() == Some("unclear_operation") => EffectEnd::Held,
+            _ if errored => EffectEnd::Failed,
+            _ => EffectEnd::Done,
+        }
     }
+}
+
+/// One recorded action, compactly rendered for the check list with how it
+/// ended: the model must see the difference.
+pub fn effect_summary(tool: &str, args_json: &str, end: EffectEnd) -> String {
+    let mut s = format!("{tool}({})", clip_chars(args_json, 160));
+    s.push_str(match end {
+        EffectEnd::Done => "",
+        EffectEnd::Failed => " (execution failed)",
+        EffectEnd::Unknown => " (outcome unknown, may have taken effect: report it, do not repeat it)",
+        EffectEnd::Held => " (not run: an earlier approval holds this operation)",
+    });
     s
 }
 

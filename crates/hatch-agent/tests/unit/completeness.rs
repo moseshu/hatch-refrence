@@ -27,8 +27,8 @@ fn read_only_classes_are_not_side_effecting() {
 #[test]
 fn note_carries_request_and_effects_and_marks_failures() {
     let effects = vec![
-        effect_summary("cp", "{\"source\":\"a.txt\"}", false),
-        effect_summary("cp", "{\"source\":\"b.txt\"}", true),
+        effect_summary("cp", "{\"source\":\"a.txt\"}", EffectEnd::Done),
+        effect_summary("cp", "{\"source\":\"b.txt\"}", EffectEnd::Failed),
     ];
     let note = completeness_note("把 a.txt 和 b.txt 都拷过去", &effects);
     assert!(note.contains("把 a.txt 和 b.txt 都拷过去"));
@@ -38,13 +38,38 @@ fn note_carries_request_and_effects_and_marks_failures() {
 }
 
 #[test]
+fn an_unknown_outcome_or_a_refusal_is_not_listed_as_a_failure() {
+    use hatch_tools::FailureStage;
+    let class = Some(ActionClass::ThirdPartyCall);
+    let failed = |kind: &str| DispatchFacts::failed(class, Some(kind.into()), FailureStage::InRun);
+    let refused = |kind: &str| DispatchFacts::not_executed(class, Some(kind.into()));
+    for (facts, end) in [
+        (failed("unknown_outcome"), EffectEnd::Unknown),
+        (failed("partially_applied"), EffectEnd::Unknown),
+        (failed("connector"), EffectEnd::Failed),
+        (refused("unclear_operation"), EffectEnd::Held),
+        (refused("invalid"), EffectEnd::Failed),
+    ] {
+        assert_eq!(EffectEnd::of(Some(&facts), facts.is_error()), end, "{facts:?}");
+    }
+    assert_eq!(EffectEnd::of(None, true), EffectEnd::Failed);
+    assert_eq!(EffectEnd::of(None, false), EffectEnd::Done);
+
+    let unknown = effect_summary("reserve", "{}", EffectEnd::Unknown);
+    assert!(unknown.contains("outcome unknown") && unknown.contains("do not repeat"), "{unknown}");
+    let held = effect_summary("reserve", "{}", EffectEnd::Held);
+    assert!(held.contains("not run"), "{held}");
+    assert!(!unknown.contains("failed") && !held.contains("failed"));
+}
+
+#[test]
 fn long_input_is_clipped() {
     let long = "字".repeat(5000);
     let empty_note = completeness_note(&long, &[]);
     assert!(empty_note.chars().count() < 2200);
     assert!(empty_note.contains(&format!("{}…", "字".repeat(1500))));
 
-    let effect = effect_summary("write_file", &long, true);
+    let effect = effect_summary("write_file", &long, EffectEnd::Failed);
     let effects = vec![effect.clone(); MAX_RECORDED_EFFECTS];
     let full_note = completeness_note(&long, &effects);
     assert!(full_note.chars().count() <= 2400);

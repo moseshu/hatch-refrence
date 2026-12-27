@@ -4,6 +4,7 @@
 //! workflows, sessions). Domain crates own their queries; this crate owns the
 //! connection, the schema and the append-only audit log.
 
+mod corrections;
 mod schema;
 
 use hatch_core::time::{now, to_rfc3339};
@@ -16,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// Current schema version written to `meta`.
-pub const SCHEMA_VERSION: i64 = 35;
+pub const SCHEMA_VERSION: i64 = 36;
 
 /// Map rusqlite errors into the workspace error type.
 pub trait DbResultExt<T> {
@@ -127,6 +128,7 @@ impl Db {
         // Some earlier builds committed the tables before backfilling
         // them. Table existence alone is not proof of completed recovery.
         let had_firings = exists("job_firings")?;
+        let had_corrections = exists("approval_corrections")?;
         c.execute_batch(schema::SCHEMA).db()?;
         // Column added in schema v7: existing databases created the table
         // without it, and `CREATE TABLE IF NOT EXISTS` never alters them.
@@ -740,6 +742,13 @@ impl Db {
             params![hatch_core::BUILD_TAG],
         )
         .db()?;
+        // The table alone does not tell: early v36 builds recorded wrong
+        // roots with it, or (`_v1`) left the entries of a conversation apart.
+        const CORRECTIONS: &str = "approval_corrections_recorded_v2";
+        if !had_corrections || self.meta(CORRECTIONS)?.as_deref() != Some("1") {
+            corrections::record_old(c)?;
+            self.set_meta(CORRECTIONS, "1")?;
+        }
         const RECOVERED: &str = "job_firings_recovered_v1";
         if !had_firings || self.meta(RECOVERED)?.as_deref() != Some("1") {
             self.recover_unfinished_firings(None)?;

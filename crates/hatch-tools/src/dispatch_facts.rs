@@ -301,7 +301,7 @@ impl DispatchFacts {
 }
 
 /// Whether an action of this class can change state.
-fn writes(class: ActionClass) -> bool {
+pub(crate) fn writes(class: ActionClass) -> bool {
     !matches!(
         class,
         ActionClass::ReadPersonal | ActionClass::FetchWeb | ActionClass::BrowseLocal

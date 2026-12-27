@@ -24,3 +24,22 @@ fn runs_of_a_recurring_origin_are_distinct_and_nothing_else_is() {
     // Entries of one conversation that name no run are one scope.
     assert!(same_run("chat:s1", "wake:s1"));
 }
+
+#[test]
+fn the_entries_of_a_conversation_are_one_and_nothing_else_is() {
+    let entries = ["chat:s1", "api:s1", "wake:s1"];
+    for a in entries {
+        assert_eq!(conversation_origins(a), entries);
+        for b in entries {
+            assert!(same_conversation(a, b), "{a} {b}");
+        }
+        for other in ["chat:s2", "api:s2", "s1", "task:s1", "chat:s1#run:r1", "chat:", ""] {
+            assert!(!same_conversation(a, other), "{a} {other}");
+            assert!(!same_conversation(other, a), "{other} {a}");
+        }
+    }
+    assert!(!same_conversation("chat:", "api:"));
+    assert!(same_conversation("mcp:serve", "mcp:serve"));
+    assert!(!same_conversation("mcp:serve", "mcp:http"));
+    assert_eq!(conversation_origins("scheduled:daily#run:r1"), ["scheduled:daily#run:r1"]);
+}

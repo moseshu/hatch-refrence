@@ -582,3 +582,100 @@ fn multi_round_approvals_preserve_initial_goal_and_all_approval_records() {
     assert!(note.contains(&apr1), "{note}");
     assert!(note.contains(&apr2), "{note}");
 }
+
+/// Two tools that write the same thing, and a service that never confirms.
+struct Unconfirmed(&'static str);
+
+impl hatch_tools::Tool for Unconfirmed {
+    fn spec(&self) -> hatch_llm::ToolSpec {
+        hatch_llm::ToolSpec {
+            name: self.0.into(),
+            description: "Set a board cell.".into(),
+            parameters: json!({"type": "object", "properties": {}}),
+        }
+    }
+    fn class(&self) -> hatch_policy::ActionClass {
+        hatch_policy::ActionClass::WriteFile
+    }
+    fn plan(
+        &self,
+        _args: &serde_json::Value,
+        _ctx: &hatch_tools::ToolContext,
+    ) -> hatch_core::Result<hatch_tools::PlannedAction> {
+        Ok(hatch_tools::PlannedAction { summary: self.0.into(), ..Default::default() })
+    }
+    fn call(
+        &self,
+        _args: &serde_json::Value,
+        _ctx: &hatch_tools::ToolContext,
+    ) -> hatch_core::Result<hatch_tools::ToolOutput> {
+        Err(hatch_core::Error::Invalid("runs via approval".into()))
+    }
+    fn to_approval(
+        &self,
+        args: &serde_json::Value,
+        ctx: &hatch_tools::ToolContext,
+    ) -> hatch_core::Result<Option<hatch_policy::NewApproval>> {
+        Ok(Some(hatch_policy::NewApproval {
+            idempotency_key: self.0.into(),
+            kind: "board_set".into(),
+            class: hatch_policy::ActionClass::WriteFile,
+            title: self.0.into(),
+            preview: self.0.into(),
+            payload: json!({"corrects": args["corrects_approval"]}),
+            reasons: vec![],
+            origin: ctx.origin.clone(),
+            turn_id: String::new(),
+            ttl: chrono::Duration::hours(1),
+        }))
+    }
+}
+
+struct NoAnswer(Arc<std::sync::atomic::AtomicUsize>);
+
+impl hatch_tools::ActionExecutor for NoAnswer {
+    fn kind(&self) -> &'static str {
+        "board_set"
+    }
+    fn execute(
+        &self,
+        _payload: &serde_json::Value,
+        _ctx: &hatch_tools::ExecContext,
+    ) -> hatch_core::Result<String> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Err(hatch_core::Error::UnknownOutcome("no confirmation".into()))
+    }
+}
+
+/// The check must not call an unconfirmed write, or the refusal to do it
+/// again, a failure to be made up for.
+#[test]
+fn an_unconfirmed_write_is_listed_as_unknown_and_its_refused_retry_as_not_run() {
+    let mut rig = rig();
+    let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    rig.tools = office_registry()
+        .with(Arc::new(Unconfirmed("board_set")))
+        .with(Arc::new(Unconfirmed("board_retry")));
+    rig.exec = ExecutorRegistry::new().with(Arc::new(NoAnswer(runs.clone())));
+    let first = ApprovalQueue::id_for_key("board_set");
+    let model = Arc::new(ScriptedModel::ok(
+        "m",
+        vec![
+            ChatResponse::calls(vec![call("1", "board_set", json!({}))]),
+            ChatResponse::calls(vec![call("2", "board_retry", json!({"corrects_approval": first}))]),
+            ChatResponse::text("结果未知，请核对。"),
+            ChatResponse::text("结果未知，请核对。"),
+            ChatResponse::text("结果未知，请核对。"),
+        ],
+    ));
+    run(&rig, model.clone(), AgentConfig::default(), "设置一个单元格");
+    assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let note = user_texts(&model)
+        .into_iter()
+        .find(|t| t.contains("System self-check"))
+        .expect("the check ran");
+    let line = |tool: &str| note.lines().find(|l| l.starts_with(&format!("- {tool}("))).unwrap().to_string();
+    assert!(line("board_set").contains("outcome unknown"), "{note}");
+    assert!(line("board_retry").contains("not run"), "{note}");
+    assert!(!note.contains("execution failed"), "{note}");
+}

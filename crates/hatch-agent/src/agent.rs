@@ -2167,7 +2167,7 @@ impl<'a> Agent<'a> {
                     executed_effects.push(crate::completeness::effect_summary(
                         &reported_name,
                         &resolved.arguments_for(&reported_name).to_string(),
-                        fact.errored,
+                        crate::completeness::EffectEnd::of(facts.as_ref(), fact.errored),
                     ));
                 }
                 for id in approvals {

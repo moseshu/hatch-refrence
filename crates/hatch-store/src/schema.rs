@@ -18,6 +18,7 @@ pub const TABLES: &[&str] = &[
     "people",
     "approvals",
     "approval_revisions",
+    "approval_corrections",
     "approval_cancellations",
     "action_ledger",
     "grants",
@@ -366,6 +367,18 @@ CREATE TABLE IF NOT EXISTS approval_revisions (
     created_at    TEXT NOT NULL,
     UNIQUE (operation_id, version)
 );
+
+-- T09, T10a: approvals proposed as a correction of an earlier one, or again
+-- after it was found not to have taken effect. They are attempts at one
+-- operation, named by its first attempt (root_id), whatever became of
+-- either since. Written with the approval.
+CREATE TABLE IF NOT EXISTS approval_corrections (
+    approval_id   TEXT PRIMARY KEY,
+    corrects_id   TEXT NOT NULL,
+    root_id       TEXT NOT NULL,
+    created_at    TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS approval_corrections_root ON approval_corrections(root_id);
 
 -- T09: pending proposals their proposer withdrew. The approval itself ends
 -- `invalidated`; this row says it was a cancellation, which version, and by

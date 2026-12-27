@@ -14,6 +14,7 @@ use crate::intent::{
     IntentGateMode, IntentJudgeInput, IntentVerdictStore, PreparedActionView, VerdictRecord,
 };
 use crate::tool::{ImageAttachment, PlannedAction, Registry, ToolContext};
+use hatch_core::ids::{conversation_origins, same_conversation};
 use hatch_core::time::Timestamp;
 use hatch_core::{CancelToken, Error, Result, Trust};
 use hatch_llm::ToolCall;
@@ -309,6 +310,10 @@ pub fn route_action_with(
             RoutingError::Revised(old, latest) => {
                 Error::Denied(revised_operation(db, &old, &latest, false).content)
             }
+            RoutingError::Uncorrectable(held, effect) => {
+                Error::Denied(uncorrectable_operation(&held, effect).content)
+            }
+            RoutingError::UnverifiableCorrection => Error::Denied(unverifiable_correction().content),
         })
 }
 
@@ -323,6 +328,13 @@ enum RoutingError {
     /// the approval found and the operation's newest version. Nothing was
     /// queued or run.
     Revised(Box<hatch_policy::Approval>, String),
+    /// The call is another attempt at an operation that this approval
+    /// holds, with an unknown outcome or as done (see [`Correction::Held`]).
+    /// Nothing was queued or run.
+    Uncorrectable(Box<hatch_policy::Approval>, hatch_policy::ActionEffect),
+    /// The call says it corrects an approval this conversation does not
+    /// have (see [`Correction::Unverifiable`]). Nothing was queued or run.
+    UnverifiableCorrection,
 }
 
 impl From<Error> for RoutingError {
@@ -344,22 +356,127 @@ fn reported_error(db: &Db, a: &hatch_policy::Approval) -> Result<bool> {
             == Some(hatch_policy::ledger::REPORTED_ERROR))
 }
 
-/// Validate an explicit `payload.corrects` link declared by the model.
-/// When valid, attach this approval to the prior approval's `#retry-` chain
-/// and annotate the preview so the user sees the correction relationship.
-/// When invalid, strip the link and record an audit entry.
+/// How the attempts made so far at one operation ended, by what matters
+/// most for the next one.
+enum Standing {
+    /// Nobody knows how this one ended.
+    Unknown(Box<hatch_policy::Approval>),
+    /// This one took effect.
+    Applied(Box<hatch_policy::Approval>),
+    /// This one reported an error, which may have taken effect in part.
+    Errored(Box<hatch_policy::Approval>),
+    /// None ran, or none took effect.
+    Clear,
+}
+
+/// The [`Standing`] of the operation the approval `id` belongs to, leaving
+/// out the attempts `skip` names.
+fn standing(
+    db: &Db,
+    q: &ApprovalQueue<'_>,
+    id: &str,
+    skip: impl Fn(&hatch_policy::Approval) -> bool,
+) -> Result<Standing> {
+    let mut applied = None;
+    let mut errored = None;
+    for a in q.operation_attempts(id)? {
+        if skip(&a) {
+            continue;
+        }
+        if q.outcome_unknown(&a)? {
+            return Ok(Standing::Unknown(Box::new(a)));
+        }
+        match hatch_policy::action_effect(db, &a)? {
+            hatch_policy::ActionEffect::Applied => applied = Some(a),
+            hatch_policy::ActionEffect::Uncertain => errored = Some(a),
+            _ => {}
+        }
+    }
+    Ok(match (applied, errored) {
+        (Some(a), _) => Standing::Applied(Box::new(a)),
+        (None, Some(a)) => Standing::Errored(Box::new(a)),
+        (None, None) => Standing::Clear,
+    })
+}
+
+/// Why an attempt after the reported error of `a` takes the user.
+fn after_error(a: &hatch_policy::Approval) -> String {
+    format!("同一操作的审批 {} 此前执行报错，可能已部分生效；再次尝试要由你确认，常设授权不能代替", a.id)
+}
+
+/// What a proposal on the free key `key` repeats, on its chain of revision
+/// keys (see [`open_key`]): the last attempt before it that the user found
+/// never took effect, or else the last proposal a newer one superseded.
+/// That one never ran, but its operation may have other attempts.
+fn repeated_proposal(q: &ApprovalQueue<'_>, key: &str) -> Result<Option<hatch_policy::Approval>> {
+    let Some((base, n)) = key.rsplit_once("#rev-") else {
+        return Ok(None);
+    };
+    let Ok(n) = n.parse::<u32>() else {
+        return Ok(None);
+    };
+    let mut superseded = None;
+    for n in (1..n).rev() {
+        let earlier = if n == 1 { base.to_string() } else { format!("{base}#rev-{n}") };
+        if let Some(a) = q.by_key(&earlier)? {
+            if !a.released() {
+                continue;
+            }
+            if a.superseded_by().is_none() {
+                return Ok(Some(a));
+            }
+            superseded = superseded.or(Some(a));
+        }
+    }
+    Ok(superseded)
+}
+
+/// What a call's declared correction of an earlier approval came to.
+enum Correction {
+    /// Nothing declared, or the reference is not one this call can make.
+    None,
+    /// A write names an approval that is not there, or is not this
+    /// conversation's. The two are not told apart.
+    Unverifiable,
+    /// Another attempt at the operation of the approval `of`. `confirm`:
+    /// why it takes the user's own approval, whatever a grant would allow.
+    Attempt { of: String, confirm: Option<String> },
+    /// The operation may not be attempted now, because of this approval of
+    /// it: its outcome is unknown (`Uncertain`) or it took effect
+    /// (`Applied`).
+    Held(Box<hatch_policy::Approval>, hatch_policy::ActionEffect),
+}
+
+/// Judge an explicit `payload.corrects` link declared by the model.
+///
+/// By the model's own word a write naming an earlier approval is that
+/// operation again, whichever tool or arguments it uses, so three things
+/// are decided apart:
+///
+/// * whether it may be attempted at all: not while the outcome of any
+///   attempt at the operation is unknown, nor after one took effect;
+/// * who allows it: after an attempt that reported an error, which may have
+///   taken effect in part, only the user;
+/// * whether it also joins the prior approval's `#retry-` chain, which lets
+///   its success stand for the failed call: only a correction of a reported
+///   error on the same target. Otherwise the link is taken off the payload
+///   and audited, but the caller still records the attempt.
+///
+/// A write that names an approval this conversation does not have may be
+/// repeating anything, so it is refused, not sent as if it named nothing. A
+/// read may always go out.
 fn link_correction(
     db: &Db,
     executors: &ExecutorRegistry,
     q: &ApprovalQueue<'_>,
     approval: &mut NewApproval,
-) -> Result<()> {
+) -> Result<Correction> {
     let Some(raw) = approval
         .payload
         .get(crate::verification::PAYLOAD_CORRECTS_KEY)
         .cloned()
     else {
-        return Ok(());
+        return Ok(Correction::None);
     };
     let raw_id = raw.as_str().map(str::trim).unwrap_or("");
     let reject = |approval: &mut NewApproval, reason: &str| -> Result<()> {
@@ -370,43 +487,27 @@ fn link_correction(
             &approval.origin,
             "correction_link_rejected",
             &format!("{} -> {} ({reason})", approval.kind, raw_id),
-        )?;
-        Ok(())
+        )
     };
     if raw_id.is_empty() {
-        return reject(approval, "empty_id");
+        reject(approval, "empty_id")?;
+        return Ok(Correction::None);
+    }
+    if !crate::dispatch_facts::writes(approval.class) {
+        reject(approval, "read_only")?;
+        return Ok(Correction::None);
     }
     let prior = match q.get(raw_id) {
         Ok(prior) => prior,
-        Err(Error::NotFound(_)) => return reject(approval, "not_found"),
+        Err(Error::NotFound(_)) => {
+            reject(approval, "not_found")?;
+            return Ok(Correction::Unverifiable);
+        }
         Err(error) => return Err(error),
     };
-    if prior.origin != approval.origin {
-        return reject(approval, "origin_mismatch");
-    }
-    if prior.kind != approval.kind {
-        return reject(approval, "kind_mismatch");
-    }
-    if prior.status != ApprovalStatus::Executed {
-        return reject(approval, "not_executed");
-    }
-    if !prior.payload_intact() {
-        return reject(approval, "payload_tampered");
-    }
-    let targets_match = executors.get(&approval.kind).is_some_and(|exec| {
-        matches!(
-            (
-                exec.correction_target(&prior.payload),
-                exec.correction_target(&approval.payload),
-            ),
-            (Some(a), Some(b)) if a == b
-        )
-    });
-    if !targets_match {
-        return reject(approval, "target_mismatch");
-    }
-    if !reported_error(db, &prior)? {
-        return reject(approval, "prior_not_errored");
+    if !same_conversation(&prior.origin, &approval.origin) {
+        reject(approval, "origin_mismatch")?;
+        return Ok(Correction::Unverifiable);
     }
     let base = prior
         .idempotency_key
@@ -417,16 +518,71 @@ fn link_correction(
     // resubmission of the same correction lands on the same key and the
     // idempotency check below treats it as a duplicate, not a new action.
     let suffix = hatch_core::ids::stable_id("fix", &[&prior.id, &approval.idempotency_key]);
-    approval.idempotency_key = format!("{base}#retry-{suffix}");
+    let retry_key = format!("{base}#retry-{suffix}");
+    // This very call made before is left to the idempotency check.
+    let own = |a: &hatch_policy::Approval| {
+        a.id != prior.id
+            && (a.idempotency_key == retry_key
+                || a.idempotency_key
+                    .strip_prefix(&approval.idempotency_key)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('#')))
+    };
+    let confirm = match standing(db, q, &prior.id, own)? {
+        Standing::Unknown(a) => {
+            reject(approval, &format!("unsettled {}", a.id))?;
+            return Ok(Correction::Held(a, hatch_policy::ActionEffect::Uncertain));
+        }
+        Standing::Applied(a) => {
+            reject(approval, &format!("applied {}", a.id))?;
+            return Ok(Correction::Held(a, hatch_policy::ActionEffect::Applied));
+        }
+        Standing::Errored(a) => Some(after_error(&a)),
+        Standing::Clear => None,
+    };
+    let same_target = || {
+        executors.get(&approval.kind).is_some_and(|exec| {
+            matches!(
+                (
+                    exec.correction_target(&prior.payload),
+                    exec.correction_target(&approval.payload),
+                ),
+                (Some(a), Some(b)) if a == b
+            )
+        })
+    };
+    let unlinked = if prior.kind != approval.kind {
+        Some("kind_mismatch")
+    } else if prior.status != ApprovalStatus::Executed {
+        Some("not_executed")
+    } else if !prior.payload_intact() {
+        Some("payload_tampered")
+    } else if !same_target() {
+        Some("target_mismatch")
+    } else if !reported_error(db, &prior)? {
+        Some("prior_not_errored")
+    } else {
+        None
+    };
     // The link is only as good as the user's check of it: show what the
-    // failed call was, not just its ID.
-    approval.preview.push_str(&format!(
-        "\n\n纠正此前执行报错的审批：{}（{}）\n原请求：{}",
+    // earlier call was, not just its ID.
+    let earlier = format!(
+        "{}（{}）\n原请求：{}",
         prior.id,
         prior.title,
         prior.preview.replace('\n', "；")
-    ));
-    Ok(())
+    );
+    if let Some(reason) = unlinked {
+        reject(approval, reason)?;
+        approval
+            .preview
+            .push_str(&format!("\n\n与此前的审批是同一操作：{earlier}"));
+    } else {
+        approval.idempotency_key = retry_key;
+        approval
+            .preview
+            .push_str(&format!("\n\n纠正此前执行报错的审批：{earlier}"));
+    }
+    Ok(Correction::Attempt { of: prior.id, confirm })
 }
 
 /// Intent review can outlive a tool's trust epoch. The exact request and
@@ -517,6 +673,9 @@ fn open_key(q: &ApprovalQueue, base: &str) -> Result<String> {
 ///   (active or already released), so route this caller to its own stable
 ///   scoped key (`#step:{scope}:{step_id}:v{version}` or
 ///   `#origin:{origin}`), advancing only past its own released revisions.
+///
+/// Entries of one conversation (command line, API, wake-up) are the same
+/// origin here.
 fn resolve_idempotency_key(
     db: &Db,
     q: &ApprovalQueue,
@@ -542,7 +701,7 @@ fn resolve_idempotency_key(
                         && theirs.step_id == mine.step_id
                         && theirs.version == mine.version
                 }
-                None => existing.origin == origin,
+                None => same_conversation(&existing.origin, origin),
             };
             let scoped = format!(
                 "{base_key}#step:{}:{}:v{}",
@@ -550,10 +709,21 @@ fn resolve_idempotency_key(
             );
             (shared, scoped)
         }
-        None => (
-            existing.origin == origin,
-            format!("{base_key}#origin:{origin}"),
-        ),
+        None => {
+            // One chain for the conversation, whichever entry it is reached
+            // by; an approval keyed by one of them stays on its own.
+            let mut scoped = None;
+            for entry in conversation_origins(origin) {
+                let key = format!("{base_key}#origin:{entry}");
+                if q.by_key(&key)?.is_some() {
+                    scoped = Some(key);
+                    break;
+                }
+                scoped = scoped.or(Some(key));
+            }
+            let scoped = scoped.unwrap_or_else(|| format!("{base_key}#origin:{origin}"));
+            (same_conversation(&existing.origin, origin), scoped)
+        }
     };
     if shared {
         open_key(q, base_key)
@@ -599,7 +769,7 @@ fn same_operation(
                     && theirs.step_id == mine.step_id
                     && theirs.version == mine.version)
         }
-        (None, None) if step_claim.is_none() && existing.origin == proposal.origin => {
+        (None, None) if step_claim.is_none() && same_conversation(&existing.origin, &proposal.origin) => {
             existing.turn_id == proposal.turn_id
                 || (existing.kind == proposal.kind
                     && existing.class == proposal.class
@@ -632,9 +802,12 @@ enum Declared {
 /// approval `prior_id` (see [`crate::operation`]). Only a proposal of the
 /// same action from the same origin qualifies; any other reference is
 /// audited and ignored, so the call is judged as if it declared nothing.
-/// While any attempt at the same action is unsettled (approved and running,
-/// or with an unknown outcome) no declaration is accepted: whether the
-/// first one took effect must be known before another may be proposed.
+/// While any attempt of this conversation at the same action, or at an
+/// operation that includes it (a correction through another tool or with
+/// other arguments), is unsettled (approved and running, or with an unknown
+/// outcome) no declaration is accepted: whether the first one took effect
+/// must be known before another may be proposed. Another conversation's attempt is its own operation: it
+/// neither holds this one nor is told about.
 /// The key is derived from the prior approval and the turn, so the same
 /// declaration retried within the turn finds its own approval again.
 fn separate_key(
@@ -659,7 +832,7 @@ fn separate_key(
         }
         Err(error) => return Err(error),
     };
-    if prior.origin != approval.origin {
+    if !same_conversation(&prior.origin, &approval.origin) {
         reject("origin_mismatch")?;
         return Ok(Declared::Ignored);
     }
@@ -670,7 +843,7 @@ fn separate_key(
         reject("other_action")?;
         return Ok(Declared::Ignored);
     }
-    if let Some(open) = q.unsettled_attempt(&approval.kind, base_key)? {
+    if let Some(open) = q.unsettled_attempt(&approval.kind, base_key, Some(&approval.origin))? {
         reject(&format!("unsettled {}", open.id))?;
         return Ok(Declared::Unsettled(Box::new(open)));
     }
@@ -743,7 +916,12 @@ fn route_operation(
     separate_from: Option<&str>,
 ) -> std::result::Result<RouteOutcome, RoutingError> {
     let q = ApprovalQueue::new(db);
-    link_correction(db, executors, &q, &mut approval)?;
+    let (mut corrects, mut confirm) = match link_correction(db, executors, &q, &mut approval)? {
+        Correction::None => (None, None),
+        Correction::Unverifiable => return Err(RoutingError::UnverifiableCorrection),
+        Correction::Attempt { of, confirm } => (Some(of), confirm),
+        Correction::Held(held, effect) => return Err(RoutingError::Uncorrectable(held, effect)),
+    };
     let mut base_key = approval.idempotency_key.clone();
     // A declared operation is only the model's word: it gets a key of its
     // own, never the grant or the autonomy that would run it unasked.
@@ -828,6 +1006,55 @@ fn route_operation(
     if let Some(held) = db.transaction(|_| claim(&mut approval))? {
         return held.route();
     }
+    // From here on this would be a new approval. The same action again after
+    // the user found an attempt never took effect is that operation again,
+    // declared or not, so the other attempts at it count here too. So do
+    // those at the operation of a superseded proposal; without any, this one
+    // is its own operation. If one of them has taken effect since, the user
+    // decides whether this is wanted as another operation. A declared
+    // correction is judged once more, now that no earlier attempt can be
+    // this very call.
+    if declared.is_none() && crate::dispatch_facts::writes(approval.class) {
+        if let Some(of) = &corrects {
+            match standing(db, &q, of, |_| false)? {
+                Standing::Unknown(a) => {
+                    return Err(RoutingError::Uncorrectable(a, hatch_policy::ActionEffect::Uncertain))
+                }
+                Standing::Applied(a) => {
+                    return Err(RoutingError::Uncorrectable(a, hatch_policy::ActionEffect::Applied))
+                }
+                Standing::Errored(a) => confirm = Some(after_error(&a)),
+                Standing::Clear => {}
+            }
+        } else if let Some(prior) = repeated_proposal(&q, &approval.idempotency_key)? {
+            match standing(db, &q, &prior.id, |_| false)? {
+                Standing::Unknown(a) => {
+                    return Err(RoutingError::Uncorrectable(a, hatch_policy::ActionEffect::Uncertain))
+                }
+                Standing::Applied(a) => {
+                    confirm = Some(format!(
+                        "同一操作已由审批 {} 完成；批准后会再执行一次",
+                        a.id
+                    ));
+                }
+                Standing::Errored(a) => {
+                    confirm = Some(after_error(&a));
+                    corrects = Some(prior.id);
+                }
+                Standing::Clear => {
+                    corrects = prior.superseded_by().is_none().then_some(prior.id);
+                }
+            }
+        }
+    }
+    // Queue it, and with it which operation it is another attempt at.
+    let enqueue = |a: &NewApproval| -> Result<SubmitOutcome> {
+        let out = q.submit(a, now)?;
+        if let (SubmitOutcome::Created(id), Some(of)) = (&out, &corrects) {
+            q.record_correction(id, of, now)?;
+        }
+        Ok(out)
+    };
     let class = req.class.unwrap_or(approval.class);
     // Grants bound to another version of the policy or tool are void.
     let versions = gate.versions_for(req);
@@ -842,7 +1069,7 @@ fn route_operation(
                     return Ok(Err(held));
                 }
                 bind(&a.idempotency_key)?;
-                Ok(Ok(q.submit(a, now)?))
+                Ok(Ok(enqueue(a)?))
             })
         })
     };
@@ -852,6 +1079,10 @@ fn route_operation(
                 "与审批 {prior} 是同一动作，被声明为另一笔独立操作；这类声明不能代替你的确认"
             )],
         },
+        (decision, _) => decision,
+    };
+    let decision = match (decision, confirm) {
+        (Decision::Allow { .. }, Some(why)) => Decision::RequireApproval { reasons: vec![why] },
         (decision, _) => decision,
     };
     match decision {
@@ -908,7 +1139,7 @@ fn route_operation(
                         return Ok(Err(held));
                     }
                     bind(&approval.idempotency_key)?;
-                    let id = q.submit(&approval, now)?.id().to_string();
+                    let id = enqueue(&approval)?.id().to_string();
                     q.decide(&id, true, &why, now)?;
                     Ok(Ok(id))
                 })
@@ -984,7 +1215,8 @@ fn err_kind(kind: &str, m: String) -> DispatchResult {
 
 /// The answer to a call whose action an approval of another operation
 /// already holds (see [`same_operation`]), or whose declared separate
-/// operation was refused because an attempt at the action is unsettled.
+/// operation was refused because an attempt at the action, or at its
+/// operation, is unsettled.
 /// Nothing was queued or run. What it tells the model depends on that
 /// approval's effect: an unknown outcome must be reconciled before
 /// anything else; otherwise report it, and declare a new operation with
@@ -1001,7 +1233,7 @@ fn unclear_operation(
         || effect == hatch_policy::ActionEffect::Uncertain;
     let message = if unsettled {
         format!(
-            "这次调用的动作与{what}完全相同，而 {id} 的结果还未确认（正在执行，或可能已部分生效）。\
+            "这次调用的动作与{what}相同，或 {id} 是对同一操作的另一次尝试，而 {id} 的结果还未确认（正在执行，或可能已部分生效）。\
              在确认它的结果之前，不能再提交或执行同一动作，也不能声明另一笔。\
              本次既未提交也未执行。向用户说明 {id} 的结果未知，请用户核对实际结果后用 `hatch approvals show {id}` 处理。"
         )
@@ -1020,6 +1252,43 @@ fn unclear_operation(
              无法判断这是同一笔操作的重复，还是另一笔独立的新操作，所以本次既未提交也未执行。\
              不要换参数或换方式重试同一动作：向用户说明 {id} 的状态；\
              若用户确实要另外再做一笔，说明这次无法自动提交，请用户把它作为新任务提出。"
+        )
+    };
+    err_kind("unclear_operation", message)
+}
+
+/// The answer to a write that says it corrects an approval which is not
+/// there or belongs to another conversation. It says neither which, nor
+/// anything about that approval.
+fn unverifiable_correction() -> DispatchResult {
+    err_kind(
+        "unclear_operation",
+        "corrects_approval 指向的审批不在当前会话中，无法确认要更正的操作是否已经生效。\
+         本次既未提交也未执行。若这是再次尝试此前的操作：不要去掉该参数或换用其他工具重提，\
+         核对审批 ID；仍无法确认时向用户说明，请用户核对原操作的结果。\
+         若这是一笔新的操作、并非更正，去掉该参数重新调用。"
+            .into(),
+    )
+}
+
+/// The answer to a write that is another attempt at an operation which
+/// `held` holds: with an unknown outcome, to be settled first, or as done
+/// (see [`link_correction`]). Nothing was queued or run.
+fn uncorrectable_operation(held: &hatch_policy::Approval, effect: hatch_policy::ActionEffect) -> DispatchResult {
+    let id = &held.id;
+    let what = format!("审批 {id}（{}，状态 {}）", held.title, held.status.as_str());
+    let message = if effect == hatch_policy::ActionEffect::Applied {
+        format!(
+            "这次调用声明要更正的操作已由{what}完成，不能以更正的名义再做一次。\
+             本次既未提交也未执行。向用户说明 {id} 已生效；\
+             只有用户明确要求另外再做一笔时，才能把它作为新的操作提出。"
+        )
+    } else {
+        format!(
+            "这次调用是此前一次操作的再次尝试，而同一操作的{what}结果还未确认（正在执行，或可能已经生效）。\
+             在确认它的结果之前，不能提交更正，也不能换用其他工具或参数再做同一操作。\
+             本次既未提交也未执行。可以用只读工具查询实际结果；\
+             向用户说明 {id} 的结果未知，请用户核对后用 `hatch approvals show {id}` 处理。"
         )
     };
     err_kind("unclear_operation", message)
@@ -1431,6 +1700,10 @@ pub fn dispatch_operation(
                     crate::operation::separate_operations_enabled(),
                 ),
             ),
+            Err(RoutingError::Uncorrectable(held, effect)) => {
+                refused(Some(class), uncorrectable_operation(&held, effect))
+            }
+            Err(RoutingError::UnverifiableCorrection) => refused(Some(class), unverifiable_correction()),
             // Routing refuses before the executor is entered; an error
             // after it (e.g. storing its result) is not a refusal kind
             // and stays unknown.

@@ -342,6 +342,14 @@ fn execute_approved_inner(
         }
         if !attempted {
             exec.permitted(&a.payload, &ctx)?;
+            // Another attempt at the same operation may have run since the
+            // user agreed to this one. Checked where the attempt is recorded,
+            // so of several waiting side by side only one can go first.
+            if let Some(why) = q.overtaken(approval_id)? {
+                q.invalidate(approval_id, &why, now)?;
+                db.audit(&a.origin, "approval_overtaken", &format!("{approval_id} — {why}"))?;
+                return Ok(Ok(Err(why)));
+            }
         }
         Ok(Ok(Ok(ledger.begin(&a.idempotency_key, &a.kind, now)?)))
     })?;
