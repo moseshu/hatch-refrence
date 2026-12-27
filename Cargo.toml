@@ -15,6 +15,7 @@ default-members = [
     "crates/hatch-llm",
     "crates/hatch-mcp",
     "crates/hatch-memory",
+    "crates/hatch-office",
     "crates/hatch-plan",
     "crates/hatch-policy",
     "crates/hatch-release",
@@ -93,6 +94,7 @@ hatch-llm = { path = "crates/hatch-llm" }
 hatch-memory = { path = "crates/hatch-memory" }
 hatch-policy = { path = "crates/hatch-policy" }
 hatch-connectors = { path = "crates/hatch-connectors" }
+hatch-office = { path = "crates/hatch-office" }
 hatch-tools = { path = "crates/hatch-tools" }
 hatch-agent = { path = "crates/hatch-agent" }
 hatch-triage = { path = "crates/hatch-triage" }

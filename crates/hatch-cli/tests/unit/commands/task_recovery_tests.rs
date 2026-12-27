@@ -12,17 +12,14 @@ use super::task_driver::{is_fixture_run, Driver};
 use super::task_driver_tests::{answering, count, forget_driver, research, submit, task, world_dir};
 use super::task_heartbeat::{interval, Heartbeat};
 use super::task_resident::ResidentWorker;
-use super::task_gmail::{gmail_world, GmailInviteArgs, GmailRun};
 use super::task_run_failure::{block_for_human, next_for, settle_failed_run, Next};
 use super::task_replan::replan_task;
 use super::task_run_params::RunParams;
-use super::task_run_params_gmail::GmailFlags;
-use super::task_source::{check_change, fixture, gmail, record, server};
+use super::task_source::{check_change, fixture, record, server};
 use super::task_worker::{run_worker, WorkerOpts};
 use crate::app::App;
 use hatch_core::time::now;
 use hatch_core::Error;
-use hatch_eval::World;
 use hatch_llm::scripted::FnModel;
 use hatch_llm::{ChatResponse, LlmError, Router, ToolCall};
 use hatch_policy::{ApprovalQueue, ApprovalStatus};
@@ -210,8 +207,8 @@ fn calls_of_a_failed_run_count_against_the_budget() {
                 if seen.fetch_add(1, Ordering::SeqCst) == 0 && tool_first {
                     return Ok(ChatResponse::calls(vec![ToolCall {
                         id: "c-1".into(),
-                        name: "calendar_list".into(),
-                        arguments: json!({"days": 1}),
+                        name: "memory_search".into(),
+                        arguments: json!({"query": "方案"}),
                     }]));
                 }
                 Err(LlmError::transient("HTTP 503"))
@@ -315,7 +312,7 @@ fn a_step_with_an_ended_approval_is_redone(name: &str, end: impl Fn(&Arc<App>, &
     let (app, _home) = setup();
     let id = submit(
         &app,
-        json!({"goal": format!("发一封邮件（{name}）"), "steps": [{
+        json!({"goal": format!("发一封邮件（{name}）"), "world": world_dir().to_string_lossy(), "steps": [{
             "id": "mail", "title": "发邮件", "tool": "propose_email",
             "arguments": {"to": ["alex@corp.example"], "subject": "进度", "body": "一切正常"},
             "expected": "已发送"}]}),
@@ -506,111 +503,21 @@ fn a_held_task_run_on_a_fixture_world_becomes_a_fixture_run() {
 }
 
 #[test]
-fn a_task_given_a_gmail_account_records_it_and_keeps_its_submission_hash() {
+fn a_task_given_a_fixture_world_records_it_and_keeps_its_submission_hash() {
     let (app, _home) = setup();
     let id = submit(&app, research());
     let hash = |app: &Arc<App>| TaskRunParams::new(&app.db).get(&id).unwrap().unwrap().payload_hash;
     let before = hash(&app);
-    let world = World::load(&world_dir()).unwrap();
     let row = task(&app, &id);
     let params = RunParams::load(&app.db, &id).unwrap();
-    let run = gmail(&world.persona.email);
+    let (dir, run) = (world_dir(), fixture(&world_dir()));
     check_change(&app.db, &row, params.as_ref(), &run, &now()).unwrap();
-    record(&app.db, &row, params, &run, &world, None, None, &app.home.join("out"), &now()).unwrap();
-    assert_eq!(task(&app, &id).source, "gmail");
-    assert_eq!(task(&app, &id).run_identity, format!("gmail:{}", world.persona.email));
+    record(&app.db, &row, params, &run, Some(&dir), &app.home.join("out"), &now()).unwrap();
+    assert_eq!(task(&app, &id).run_identity, run.to_string());
     let stored = RunParams::load(&app.db, &id).unwrap().unwrap();
-    assert_eq!(stored.source, "gmail");
-    assert_eq!(stored.gmail_user, Some(world.persona.email));
+    assert!(stored.world.is_some());
     assert_eq!(hash(&app), before);
     assert_eq!(submit(&app, research()), id, "重复提交仍应找到原任务");
-}
-
-pub(super) fn gmail_run(query: &str) -> GmailRun {
-    GmailRun {
-        user_email: "alex@corp.example".into(),
-        user_name: "Alex".into(),
-        timezone: "Europe/Berlin".into(),
-        query: query.into(),
-        max: 5,
-        title: "本次运行".into(),
-        prompt: Some("只列出截止日期".into()),
-        invite: Some(GmailInviteArgs {
-            event_title: "评审会".into(),
-            event_start: "2026-11-04 10:00".into(),
-            location: String::new(),
-            attendee_name: "Alex".into(),
-            attendee_email: "alex@corp.example".into(),
-            topics: String::new(),
-            create_event: true,
-            calendar: "local".into(),
-        }),
-    }
-}
-
-#[test]
-fn a_gmail_run_leaves_its_scope_for_the_next_run() {
-    let (app, _home) = setup();
-    let out = app.home.join("out");
-    let follow = |id: &str, run: &GmailRun| {
-        let row = task(&app, id);
-        let params = RunParams::load(&app.db, id).unwrap();
-        let world = gmail_world(run, &now()).unwrap();
-        let run_as = gmail(&run.user_email);
-        record(&app.db, &row, params, &run_as, &world, None, Some(run), &out, &now()).unwrap();
-        RunParams::load(&app.db, id).unwrap().unwrap()
-    };
-    let brief = sourceless_child(&app, "meeting-brief");
-    let before = RunParams::load(&app.db, &brief).unwrap().unwrap();
-    let stored = follow(&brief, &gmail_run("from:alex@corp.example"));
-    assert_eq!(stored.gmail_user.as_deref(), Some("alex@corp.example"));
-    let next = stored.to_gmail_run().unwrap();
-    assert_eq!(next.query, "from:alex@corp.example");
-    assert_eq!((next.max, next.prompt.as_deref()), (5, Some("只列出截止日期")));
-    assert_eq!((next.user_name.as_str(), next.timezone.as_str()), ("Alex", "Europe/Berlin"));
-    assert!(next.invite.is_some_and(|i| i.create_event && i.event_title == "评审会"));
-    assert_eq!(stored.title, before.title, "标题属于任务，不随运行改变");
-
-    // Already on Gmail: another scope is followed, and invite arguments
-    // that were not given again stay.
-    let mut other = gmail_run("label:project");
-    other.invite = None;
-    let stored = follow(&brief, &other);
-    assert_eq!(stored.gmail_query, "label:project");
-    assert!(stored.invite.is_some());
-
-    // For a chat task the stored prompt is its goal, not an instruction
-    // about mail.
-    let chat = submit(&app, research());
-    let goal = RunParams::load(&app.db, &chat).unwrap().unwrap().prompt;
-    assert_eq!(follow(&chat, &gmail_run("is:starred")).prompt, goal);
-}
-
-#[test]
-fn flags_left_out_of_a_rerun_keep_what_the_task_recorded() {
-    let (app, _home) = setup();
-    let id = submit(&app, research());
-    let mut stored = RunParams::load(&app.db, &id).unwrap().unwrap();
-    // Nothing recorded for Gmail yet: the defaults, never the chat goal.
-    let fresh = GmailFlags::default().or_recorded(Some(&stored));
-    assert_eq!((fresh.query.as_str(), fresh.max), ("is:unread", 10));
-    assert_eq!((fresh.user, fresh.prompt), (None, None));
-
-    stored.source = "gmail".into();
-    stored.follow_gmail_run(&gmail_run("label:project"));
-    let kept = GmailFlags::default().or_recorded(Some(&stored));
-    assert_eq!((kept.query.as_str(), kept.max), ("label:project", 5));
-    assert_eq!(kept.timezone, "Europe/Berlin");
-    assert_eq!(kept.name.as_deref(), Some("Alex"));
-    let given = GmailFlags {
-        query: Some("is:unread".into()),
-        user: Some("sam@corp.example".into()),
-        ..Default::default()
-    }
-    .or_recorded(Some(&stored));
-    assert_eq!(given.query, "is:unread", "明确给出的值优先，即使等于默认值");
-    assert_eq!(given.max, 5);
-    assert_eq!(given.name, None, "换账号后不沿用原账号的姓名");
 }
 
 #[test]
@@ -622,27 +529,12 @@ fn the_source_cannot_change_under_an_open_approval() {
     let row = task(&app, &id);
     let params = RunParams::load(&app.db, &id).unwrap();
     let refused = |run| check_change(&app.db, &row, params.as_ref(), &run, &now()).is_err();
-    assert!(refused(gmail("alex@corp.example")));
     assert!(refused(fixture(&world_dir())));
     assert!(!refused(server()), "沿用原来源不受影响");
     ApprovalQueue::new(&app.db)
         .decide(&approval, false, "drill", &now())
         .unwrap();
-    assert!(!refused(gmail("alex@corp.example")));
-}
-
-#[test]
-fn a_scripted_task_cannot_be_pointed_at_a_real_account() {
-    let (app, _home) = setup();
-    let id = submit(
-        &app,
-        json!({"goal": "准备会议", "kind": "meeting-brief", "driver": "scripted",
-               "world": world_dir().to_string_lossy()}),
-    );
-    let params = RunParams::load(&app.db, &id).unwrap();
-    let row = task(&app, &id);
-    let run = gmail("alex@corp.example");
-    assert!(check_change(&app.db, &row, params.as_ref(), &run, &now()).is_err());
+    assert!(!refused(fixture(&world_dir())));
 }
 
 // ---- resubmitting and resuming ----------------------------------------

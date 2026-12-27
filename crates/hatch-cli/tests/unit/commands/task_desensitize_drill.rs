@@ -33,7 +33,8 @@ use hatch_llm::{ChatModel, ChatRequest, ChatResponse, LlmError, Router};
 use hatch_policy::{ApprovalQueue, AttentionPolicy, Gatekeeper, PolicyConfig};
 use hatch_store::rusqlite::params;
 use hatch_store::Db;
-use hatch_tools::{CreateEventExecutor, ExecutorRegistry, SendEmailExecutor};
+use hatch_office::{CreateEventExecutor, SendEmailExecutor};
+use hatch_tools::ExecutorRegistry;
 use hatch_triage::{TriageConfig, TriageWorkflow};
 use std::sync::{Arc, Mutex};
 

@@ -38,14 +38,18 @@ pub(super) struct UserMessage {
     pub text: String,
 }
 
-/// Sessions with new messages, oldest first. Sub-agent sessions are work
-/// logs, not conversations with the user — skipped like `SessionStore::list`.
+/// The sessions the user's memory may be learned from. Sub-agent sessions
+/// are work logs, not conversations with the user — skipped like
+/// `SessionStore::list` — and a task over a fixture world is about people
+/// and plans that are made up.
+pub(crate) const USER_SESSIONS: &str = "title NOT LIKE 'subagent:%' AND NOT EXISTS (
+    SELECT 1 FROM tasks t WHERE sessions.title = 'task:' || t.id AND t.run_identity LIKE 'fixture:%')";
+
+/// Sessions with new messages, oldest first.
 pub fn sessions_with_new(db: &Db, watermark: &dyn Fn(&str) -> i64) -> Result<Vec<(String, i64)>> {
     let conn = db.conn();
     let mut st = conn
-        .prepare(
-            "SELECT id FROM sessions WHERE title NOT LIKE 'subagent:%' ORDER BY created_at, rowid",
-        )
+        .prepare(&format!("SELECT id FROM sessions WHERE {USER_SESSIONS} ORDER BY created_at, rowid"))
         .db()?;
     let rows = st.query_map([], |r| r.get::<_, String>(0)).db()?;
     let mut out = Vec::new();

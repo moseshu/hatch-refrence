@@ -19,28 +19,25 @@ pub struct SubmitGoalTool;
 
 impl Tool for SubmitGoalTool {
     fn spec(&self) -> ToolSpec {
+        let properties = json!({
+            "goal": {"type": "string", "description": "the natural-language goal (required): the whole outcome the user wants, with every constraint they gave."},
+            "title": {"type": "string", "description": "optional: task title; defaults from the goal when omitted."},
+            "kind": {"type": "string", "description": "optional: react = open work on the goal in one bounded session with the tools at hand. Without kind, routing by goal structure goes to react / plan / delegate-join."},
+            "mode": {"type": "string", "description": "optional: the execution mode you propose (bounded-react / plan-and-execute / durable-subtasks). The runtime validates it; a mismatch is refused with guidance on which to choose."},
+            "acceptance": {"type": "array", "items": {"type": "string"}, "description": "optional: acceptance criteria, e.g. \"every figure in the report cites its source\". With a plan draft these freeze into the task acceptance contract as natural-language items."},
+            "acceptance_items": {"type": "array", "items": {"type": "object"}, "description": "optional: structured acceptance items frozen with the plan draft. Predicate: {kind:\"predicate\", id, left:{step, field}, op:\"equals|contains|exists|count_at_least\", right:{kind:\"field\", step, field} or {kind:\"literal\", value}, normalize?:\"rfc3339_tz|text\"}. Fields: file.path/content/bytes. NL: {kind:\"nl\", id, expected}."},
+            "idempotency_key": {"type": "string", "description": "optional: caller idempotency key; same key + same content returns the same task, different content conflicts. Derived from the goal when omitted."},
+            "steps": {"type": "array", "items": {"type": "object"}, "description": "optional: Plan-and-Execute plan draft, each step {id, title, tool, arguments, expected}."},
+            "subtasks": {"type": "array", "items": {"type": "object", "properties": {"title": {"type": "string"}, "kind": {"type": "string"}, "budget": {"type": "integer"}}, "required": ["title"]}, "description": "optional: parallelizable sub-questions, each {title, kind?, budget?}. A subtask is carried out from its title, so state its whole objective there; it also sees the overall goal, prompt and acceptance."},
+            "observe": {"type": "boolean", "description": "optional: true means a single question depending on live observation (web search, opening unseen pages, troubleshooting), routed to bounded ReAct. May be omitted when the goal contains a URL."},
+            "prompt": {"type": "string", "description": "optional: instructions for carrying out the goal; the model gets them together with the goal."},
+            "world": {"type": "string", "description": "optional: fixture world directory (eval/tests only)."},
+            "max_model_calls": {"type": "integer", "description": "optional: model-call budget (0 = unlimited)."}
+        });
         ToolSpec {
             name: "submit_goal".into(),
-            description: "Submit the user's natural-language goal as a durable task: routed by risk and task type to a fixed flow, bounded ReAct, Plan-and-Execute, or durable subtasks; written to the task ledger and run automatically by the resident worker — you do not wait for it to finish. Do not use this for simple questions; answer directly. Returns the task id and execution mode; check progress with task_status.".into(),
-            parameters: json!({"type": "object", "properties": {
-                "goal": {"type": "string", "description": "the natural-language goal (required), e.g. \"prepare my meeting with Li Ting tomorrow, checking decisions in recent mail\"."},
-                "title": {"type": "string", "description": "optional: task title; defaults by kind when omitted."},
-                "kind": {"type": "string", "description": "optional: fixed-flow kind (meeting-brief / meeting-invite / weekly-report). Without kind, routing by goal structure goes to react / plan / delegate-join."},
-                "mode": {"type": "string", "description": "optional: the execution mode you propose (fixed-flow / bounded-react / plan-and-execute / durable-subtasks). The runtime validates it; a mismatch is refused with guidance on which to choose."},
-                "acceptance": {"type": "array", "items": {"type": "string"}, "description": "optional: acceptance criteria, e.g. \"the brief cites the source mail for each decision\". With a plan draft these freeze into the task acceptance contract as natural-language items."},
-                "acceptance_items": {"type": "array", "items": {"type": "object"}, "description": "optional: structured acceptance items frozen with the plan draft. Predicate: {kind:\"predicate\", id, left:{step, field}, op:\"equals|contains|exists|count_at_least\", right:{kind:\"field\", step, field} or {kind:\"literal\", value}, normalize?:\"rfc3339_tz|text\"}. Fields: event.title/starts_at/ends_at/location/attendees, mail.from/to/subject/body/meeting_time, file.path/content/bytes. NL: {kind:\"nl\", id, expected}."},
-                "idempotency_key": {"type": "string", "description": "optional: caller idempotency key; same key + same content returns the same task, different content conflicts. Derived from the goal when omitted."},
-                "steps": {"type": "array", "items": {"type": "object"}, "description": "optional: Plan-and-Execute plan draft, each step {id, title, tool, arguments, expected}."},
-                "subtasks": {"type": "array", "items": {"type": "object", "properties": {"title": {"type": "string"}, "kind": {"type": "string"}, "budget": {"type": "integer"}}, "required": ["title"]}, "description": "optional: parallelizable sub-questions, each {title, kind?, budget?}. A subtask is carried out from its title, so state its whole objective there; it also sees the overall goal, prompt and acceptance."},
-                "observe": {"type": "boolean", "description": "optional: true means a single question depending on live observation (web search, opening unseen pages, troubleshooting), routed to bounded ReAct. May be omitted when the goal contains a URL."},
-                "prompt": {"type": "string", "description": "optional: instructions for carrying out the goal; the model gets them together with the goal."},
-                "world": {"type": "string", "description": "optional: fixture world directory (eval/tests); omit for the gmail source."},
-                "source": {"type": "string", "description": "optional: fixture (default) or gmail."},
-                "gmail_user": {"type": "string", "description": "required for the gmail source: account email."},
-                "gmail_name": {"type": "string", "description": "optional: gmail account display name."},
-                "invite": {"type": "object", "description": "optional: meeting-invite parameters {event_title, event_start, attendee_email, location?, attendee_name?, topics?, create_event?, calendar? (local = on-device calendar by default, google = real Google Calendar)}."},
-                "max_model_calls": {"type": "integer", "description": "optional: model-call budget (0 = unlimited)."}
-            }, "required": ["goal"]}),
+            description: "Submit the user's natural-language goal as a durable task: routed by risk and task type to bounded ReAct, Plan-and-Execute or durable subtasks; written to the task ledger and run automatically by the resident worker — you do not wait for it to finish. Do not use this for simple questions; answer directly. Returns the task id and execution mode; check progress with task_status.".into(),
+            parameters: json!({"type": "object", "properties": properties, "required": ["goal"]}),
         }
     }
 

@@ -1,0 +1,37 @@
+[package]
+name = "hatch-office"
+description = "Mail and calendar outside the core: two MCP servers over the connectors, and the office tools of made-up worlds."
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "hatch-mail-mcp"
+path = "src/bin/hatch_mail_mcp.rs"
+
+[[bin]]
+name = "hatch-calendar-mcp"
+path = "src/bin/hatch_calendar_mcp.rs"
+
+[dependencies]
+hatch-connectors.workspace = true
+hatch-core.workspace = true
+hatch-llm.workspace = true
+hatch-memory.workspace = true
+hatch-policy.workspace = true
+hatch-store.workspace = true
+hatch-tools.workspace = true
+hatch-vault.workspace = true
+anyhow.workspace = true
+chrono.workspace = true
+chrono-tz.workspace = true
+clap.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+hatch-mcp.workspace = true
+tempfile.workspace = true

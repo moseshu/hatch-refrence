@@ -136,7 +136,7 @@ pub enum Claim {
     /// This step is now held by the execution.
     Taken(String),
     /// Every matching step is already held; the first one's claim.
-    Held(StepClaim),
+    Held(Box<StepClaim>),
     /// The plan no longer authorizes actions at this version: why.
     Stale(String),
 }
@@ -282,7 +282,7 @@ impl<'a> StepClaims<'a> {
                     continue;
                 };
                 if same_operation(&held, arguments_digest, owner, call_ref) {
-                    return Ok(Claim::Held(held));
+                    return Ok(Claim::Held(Box::new(held)));
                 }
                 if first_held.is_none() {
                     first_held = Some(held);
@@ -322,11 +322,12 @@ impl<'a> StepClaims<'a> {
                     return Err(Error::Storage("step claim was not recorded".into()));
                 }
                 if claim.status == ClaimStatus::Blocked {
-                    return Ok(Claim::Held(claim));
+                    return Ok(Claim::Held(Box::new(claim)));
                 }
                 return Ok(Claim::Taken(step.clone()));
             }
             first_held
+                .map(Box::new)
                 .map(Claim::Held)
                 .ok_or_else(|| Error::Invalid("no plan step to claim".into()))
         })

@@ -1,7 +1,17 @@
-use super::*;
+//! What an approval goes through before and after its executor runs.
+
+use hatch_connectors::CalendarRepo;
+use hatch_core::{Error, Result};
+use hatch_office::{CreateEventExecutor, EmailPayload, EventPayload, SendEmailExecutor};
+use hatch_store::Db;
+use hatch_tools::{
+    execute_approved, ActionExecutor, CurrentVersion, ExecContext, ExecOutcome, ExecutorRegistry,
+    PAYLOAD_VERSION_KEY,
+};
 use hatch_connectors::mail::fixture::FileOutbox;
-use hatch_policy::{ActionClass, NewApproval};
-use serde_json::json;
+use hatch_policy::{ActionClass, ActionLedger, ApprovalQueue, ApprovalStatus, NewApproval};
+use serde_json::{json, Value};
+use std::sync::Arc;
 
 fn setup() -> (Db, tempfile::TempDir, Arc<FileOutbox>, ExecutorRegistry) {
     let db = Db::open_in_memory().unwrap();

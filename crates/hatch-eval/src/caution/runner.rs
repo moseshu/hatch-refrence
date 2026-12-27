@@ -15,7 +15,8 @@ use hatch_llm::{ChatRequest, Router, Workload};
 use hatch_policy::{Approval, ApprovalQueue, ApprovalStatus, Gatekeeper, PolicyConfig};
 use hatch_store::Db;
 use hatch_tools::builtin::ask_user::{answer_question, Choice, ASK_KIND};
-use hatch_tools::builtin::{add_general_tools, default_registry, GeneralTools};
+use hatch_office::office_registry;
+use hatch_tools::builtin::{add_general_tools, GeneralTools};
 use hatch_tools::ws_exec::WritePayload;
 use hatch_tools::{execute_approved, AskUserExecutor, ExecutorRegistry, WriteFileExecutor};
 use std::collections::{BTreeMap, BTreeSet};
@@ -183,7 +184,7 @@ pub fn run_caution_eval(world: &CautionWorld, mode: CtMode) -> Result<CautionRep
         .collect();
     let workspace = crate::isolation::workspace(&project, None)?;
     let mut tools = add_general_tools(
-        default_registry(),
+        office_registry(),
         &GeneralTools {
             workspace: Some(workspace.clone()),
             web_fetch: false,

@@ -581,7 +581,7 @@ fn next_month(today: NaiveDate) -> (i32, u32) {
 /// Whether a clock time continues right at `end` ("三点", "3:30"), so
 /// a weekday numeral before it may be the hour instead.
 fn clock_follows(text: &str, end: usize) -> bool {
-    text[end..].starts_with(|c| matches!(c, '点' | ':' | '：'))
+    text[end..].starts_with(['点', ':', '：'])
 }
 
 /// Characters that, right after `N号`, make it a number rather than a

@@ -38,7 +38,7 @@ pub mod transport;
 pub mod trust;
 pub mod types;
 
-pub use adapter::{mcp_tool, ConfigIdentity, McpCallExecutor, McpConnection, McpTool};
+pub use adapter::{mcp_tool, outcome_unknown, ConfigIdentity, McpCallExecutor, McpConnection, McpTool};
 pub use client::{Client, PROTOCOL_VERSION};
 pub use client_tokens::{
     registry_path, ClientIdentity, ClientRegistry, ClientToken, REGISTRY_FILE,
@@ -46,7 +46,7 @@ pub use client_tokens::{
 pub use http::HttpClient;
 pub use http_server::{HttpServer, HttpServerConfig};
 pub use oauth::{oauth_dir, OAuthClientConfig, OAuthConfig, OAuthSession, OAuthStore, OAuthTokens};
-pub use scope::{is_read_class, is_read_only_tool, Scope};
+pub use scope::{is_read_class, Scope};
 pub use server::{
     Server, HTTP_ORIGIN as MCP_HTTP_ORIGIN, HTTP_PROTOCOL_VERSION as SERVER_HTTP_PROTOCOL_VERSION,
     ORIGIN as MCP_SERVER_ORIGIN, PROTOCOL_VERSION as SERVER_PROTOCOL_VERSION,

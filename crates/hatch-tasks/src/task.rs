@@ -62,6 +62,9 @@ pub enum BlockedKind {
     /// the execution driver was recorded, and guessing could turn an
     /// offline task into a real one.
     Confirm,
+    /// Waits for a tool the next step needs and hatch does not have now.
+    /// Continues once it is there.
+    Connection,
 }
 
 impl BlockedKind {
@@ -76,6 +79,7 @@ impl BlockedKind {
             BlockedKind::Children => "children",
             BlockedKind::Model => "model",
             BlockedKind::Confirm => "confirm",
+            BlockedKind::Connection => "connection",
         }
     }
 
@@ -89,6 +93,7 @@ impl BlockedKind {
             "children" => BlockedKind::Children,
             "model" => BlockedKind::Model,
             "confirm" => BlockedKind::Confirm,
+            "connection" => BlockedKind::Connection,
             _ => BlockedKind::None,
         }
     }

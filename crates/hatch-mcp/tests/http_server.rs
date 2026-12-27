@@ -11,8 +11,9 @@ use hatch_mcp::{
 };
 use hatch_policy::{ApprovalQueue, ApprovalStatus, PolicyConfig};
 use hatch_store::Db;
-use hatch_tools::builtin::{add_general_tools, default_registry, GeneralTools};
-use hatch_tools::{CreateEventExecutor, SendEmailExecutor};
+use hatch_office::office_registry;
+use hatch_tools::builtin::{add_general_tools, GeneralTools};
+use hatch_office::{CreateEventExecutor, SendEmailExecutor};
 use hatch_tools::{ExecutorRegistry, Workspace, WriteFileExecutor};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -44,7 +45,7 @@ fn build_server() -> (Arc<Server>, Arc<Db>, tempfile::TempDir) {
     let db = Arc::new(Db::open_in_memory().unwrap());
     let ws = Workspace::new(dir.path()).unwrap();
     let reg = add_general_tools(
-        default_registry(),
+        office_registry(),
         &GeneralTools {
             workspace: Some(ws),
             web_fetch: false,

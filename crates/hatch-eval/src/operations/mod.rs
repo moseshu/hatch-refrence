@@ -16,11 +16,10 @@ use hatch_policy::{
     ActionClass, Approval, ApprovalQueue, ApprovalStatus, Autonomy, Gatekeeper, PolicyConfig,
 };
 use hatch_store::{Db, DbResultExt};
-use hatch_tools::builtin::{add_general_tools, default_registry, GeneralTools};
-use hatch_tools::{
-    execute_approved, CreateEventExecutor, ExecOutcome, ExecutorRegistry, SendEmailExecutor,
-    Workspace, WriteFileExecutor,
-};
+use hatch_office::office_registry;
+use hatch_tools::builtin::{add_general_tools, GeneralTools};
+use hatch_office::{CreateEventExecutor, SendEmailExecutor};
+use hatch_tools::{execute_approved, ExecOutcome, ExecutorRegistry, Workspace, WriteFileExecutor};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
@@ -320,7 +319,7 @@ fn run_task(
         )));
     let workspace = crate::isolation::workspace(&project, None)?;
     let tools = add_general_tools(
-        default_registry(),
+        office_registry(),
         &GeneralTools {
             workspace: Some(workspace.clone()),
             web_fetch: false,

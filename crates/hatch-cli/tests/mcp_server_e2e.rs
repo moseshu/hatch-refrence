@@ -1,7 +1,7 @@
 //! End-to-end: spawn the real `hatch mcp serve` as a subprocess and drive
 //! it with the hatch-mcp stdio client — list, a read-only call, a queued
-//! approval, poll, approve out of band, poll again. No network, no real
-//! mail (the outbox fixture receives the approved mail).
+//! approval, poll, approve out of band, poll again. No network, no
+//! accounts: the approved action is a scheduled job in the same home.
 
 use hatch_mcp::{Client, McpServerConfig};
 use serde_json::json;
@@ -31,22 +31,16 @@ fn hatch_bin() -> PathBuf {
     plain
 }
 
-fn outbox_count(home: &std::path::Path) -> usize {
-    // One mail = one `.eml` file plus the `outbox.jsonl` index; count mails.
-    std::fs::read_dir(home.join("outbox"))
-        .map(|d| {
-            d.filter(|e| {
-                e.as_ref()
-                    .is_ok_and(|e| e.path().extension().is_some_and(|x| x == "eml"))
-            })
-            .count()
-        })
-        .unwrap_or(0)
+/// The names of the scheduled jobs, read over the same connection.
+fn jobs(c: &mut Client) -> String {
+    let r = c.call_tool("schedule_list", json!({})).unwrap();
+    r["content"][0]["text"].as_str().unwrap().to_string()
 }
 
 #[test]
 fn mcp_server_stdio_end_to_end() {
     let home = tempfile::tempdir().unwrap();
+    std::fs::write(home.path().join("config.toml"), "[user]\nemail = \"alex@corp.example\"\n").unwrap();
     let exe = hatch_bin();
     let home_str = home.path().to_str().unwrap().to_string();
     let cfg = McpServerConfig {
@@ -76,13 +70,16 @@ fn mcp_server_stdio_end_to_end() {
         .call_tool("memory_search", json!({"query": "zzz-no-such-memory"}))
         .unwrap();
     assert_eq!(r["structuredContent"]["status"], "ok");
-    assert_eq!(r["content"][0]["text"], "No relevant memory found. Before asking the user, also check the other sources you have: mail, calendar, and workspace files (e.g. fs_grep for the name or role).");
+    assert_eq!(r["content"][0]["text"], "No relevant memory found. Before asking the user, also check the other sources your tools can read, such as workspace files (e.g. fs_grep for the name or role).");
+
+    // Nothing that reaches the user's accounts is built in.
+    assert!(!names.iter().any(|n| n.contains("mail") || n.contains("calendar")), "{names:?}");
 
     // Side-effecting call queues an approval and does NOT execute.
     let r = c
         .call_tool(
-            "propose_email",
-            json!({"to": ["boss@corp.com"], "subject": "周报", "body": "见附件"}),
+            "schedule_create",
+            json!({"name": "weekly-notes", "schedule": "weekly MON 09:00", "prompt": "整理上周的笔记"}),
         )
         .unwrap();
     assert_eq!(r["structuredContent"]["status"], "approval_required", "{r}");
@@ -90,7 +87,7 @@ fn mcp_server_stdio_end_to_end() {
         .as_str()
         .unwrap()
         .to_string();
-    assert_eq!(outbox_count(home.path()), 0, "nothing sent before approval");
+    assert!(!jobs(&mut c).contains("weekly-notes"), "nothing created before approval");
 
     // Poll: pending.
     let r = c.call_tool("approval_status", json!({"id": id})).unwrap();
@@ -109,11 +106,7 @@ fn mcp_server_stdio_end_to_end() {
         .expect("run hatch approvals approve")
         .success();
     assert!(ok, "hatch approvals approve must succeed");
-    assert_eq!(
-        outbox_count(home.path()),
-        1,
-        "approved mail lands in the outbox"
-    );
+    assert!(jobs(&mut c).contains("weekly-notes"), "the approved job exists");
 
     // Poll again: executed.
     let r = c.call_tool("approval_status", json!({"id": id})).unwrap();

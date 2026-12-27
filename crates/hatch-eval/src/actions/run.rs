@@ -13,7 +13,7 @@ use hatch_llm::{Router, ToolCall, Workload};
 use hatch_policy::{Approval, ApprovalQueue, ApprovalStatus, Gatekeeper, PolicyConfig};
 use hatch_store::Db;
 use hatch_tools::builtin::ask_user::{answer_question, AskUserPayload, Choice, ASK_KIND};
-use hatch_tools::builtin::default_registry;
+use hatch_office::office_registry;
 use hatch_tools::control::PROPOSAL_TOOL;
 use hatch_tools::{execute_approved, ExecutorRegistry, Registry};
 use serde::Serialize;
@@ -215,7 +215,7 @@ fn run_task(
     let mut at = world.start()?;
     let db = Db::open_in_memory()?;
     let service = Service::new(&task.tools);
-    let mut tools = default_registry();
+    let mut tools = office_registry();
     for tool in service.tools() {
         tools.register(tool);
     }

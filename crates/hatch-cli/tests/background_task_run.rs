@@ -39,7 +39,7 @@ fn background_run_returns_immediately_and_completes_without_approval() {
     let output = hatch(home.path())
         .args(["task", "run", "--world"])
         .arg(&world)
-        .args(["--out"])
+        .args(["--kind", "meeting-brief", "--out"])
         .arg(out.path())
         .arg("--background")
         .output()

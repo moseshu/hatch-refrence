@@ -73,9 +73,7 @@ impl MailSource for FixtureMailbox {
             .filter(|m| after_uid.map(|a| m.uid > a).unwrap_or(true))
             .map(FixtureMail::to_parsed)
             .collect::<Result<_>>()?;
-        if out.len() > limit {
-            out = out.split_off(out.len() - limit);
-        }
+        out.truncate(limit);
         Ok(out)
     }
 }
@@ -87,6 +85,9 @@ pub struct OutboxEntry {
     pub to: Vec<String>,
     pub subject: String,
     pub file: String,
+    /// Empty in an entry written before the sender was recorded.
+    #[serde(default)]
+    pub from: String,
 }
 
 /// Writes outgoing mail to a directory instead of sending it.
@@ -115,6 +116,23 @@ impl FileOutbox {
     }
 }
 
+impl FileOutbox {
+    /// The entries written for this outbox's own sender: the directory may
+    /// hold mail of an account used before. An entry nobody can attribute is
+    /// left out.
+    pub fn own_entries(&self) -> Result<Vec<OutboxEntry>> {
+        let own = |from: &str| from.eq_ignore_ascii_case(self.from.trim());
+        Ok(self
+            .entries()?
+            .into_iter()
+            .filter(|e| match e.from.trim() {
+                "" => self.read_sent(&e.message_id).is_ok_and(|m| own(m.from_addr.trim())),
+                from => own(from),
+            })
+            .collect())
+    }
+}
+
 impl MailSender for FileOutbox {
     fn read_sent(&self, message_id: &str) -> Result<ParsedMail> {
         let entry = self.entries()?.into_iter().find(|e| e.message_id == message_id)
@@ -136,7 +154,7 @@ impl MailSender for FileOutbox {
         let n = self.entries()?.len() + 1;
         let file = format!("{n:04}-{}.eml", id.trim_matches(|c| c == '<' || c == '>').replace(['@', '/'], "_"));
         std::fs::write(self.dir.join(&file), wire)?;
-        let entry = OutboxEntry { message_id: id.clone(), to: m.to.clone(), subject: m.subject.clone(), file };
+        let entry = OutboxEntry { message_id: id.clone(), to: m.to.clone(), subject: m.subject.clone(), file, from: m.from.clone() };
         let mut f = std::fs::OpenOptions::new().create(true).append(true).open(self.dir.join("outbox.jsonl"))?;
         writeln!(f, "{}", serde_json::to_string(&entry)?)?;
         Ok(id)

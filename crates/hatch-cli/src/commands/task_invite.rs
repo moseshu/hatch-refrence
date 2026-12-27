@@ -1,25 +1,23 @@
 //! The meeting-invite runner (M1, task 4): a plan-first task.
 //!
-//! The worker builds a three-step plan from the world — read the
+//! The worker builds a three-step plan from a fixture world — read the
 //! calendar, read the invitee's mail, send the invite — submits it
 //! for plan approval, and executes it with `hatch-plan::run_plan`.
 //! The send step goes through the gate (`propose_email` → a
 //! `send_email` approval); the worker blocks the task on each
-//! approval and resumes from the breakpoint. The fixture sender is
-//! the `FileOutbox`: it writes a mail file in the output dir, never
-//! a real send. A real-account run passes a `GmailSender` instead,
-//! which calls the Gmail helper; the approval gate is identical
-//! either way. The invite body is assembled deterministically from
+//! approval and resumes from the breakpoint. The sender is the
+//! `FileOutbox`: it writes a mail file in the output dir, never a
+//! real send. The invite body is assembled deterministically from
 //! the spec (no model-drafted body in M1).
 
 use super::task_plan_mirror::{fail_task, mirror_done_steps, mirror_plan};
 use super::task_run_failure::block_for_human;
+use super::task_source::{data_of, office_executors, tools_for};
 use super::task_worker::is_cancelled;
 use super::task_worker::is_paused;
 use super::task_worker::RunnerOutcome;
-use chrono::{NaiveDateTime, TimeZone};
-use hatch_connectors::calendar::google::GoogleCalendar;
-use hatch_connectors::{MailRepo, MailSender, MailSource};
+use chrono::TimeZone;
+use hatch_connectors::{MailRepo, MailSource};
 use hatch_core::time::{parse_rfc3339, Timestamp};
 use hatch_core::{Error, Result};
 use hatch_eval::World;
@@ -33,11 +31,7 @@ use hatch_store::Db;
 use hatch_tasks::{
     BlockedKind, EventLog, ExecStatus, Lease, StepSpec, TaskApprovals, TaskStore, UnitStore,
 };
-use hatch_tools::builtin::default_registry;
-use hatch_tools::{
-    execute_approved, CreateEventExecutor, CreateGoogleEventExecutor, ExecutorRegistry,
-    SendEmailExecutor,
-};
+use hatch_tools::{execute_approved, ExecutorRegistry};
 use serde_json::json;
 use std::path::Path;
 use std::sync::Arc;
@@ -103,51 +97,6 @@ impl InviteSpec {
             location,
             attendee_name,
             attendee_email,
-            subject,
-            body,
-            cal_from: from_local.format("%Y-%m-%d %H:%M").to_string(),
-        })
-    }
-
-    /// A real-account invite: the spec comes from CLI flags, not a
-    /// world. `event_start` is "YYYY-MM-DD HH:MM" in `tz`; `topics`
-    /// is the 议题 line (empty omits it).
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn from_args(
-        event_title: &str,
-        event_start: &str,
-        location: &str,
-        attendee_name: &str,
-        attendee_email: &str,
-        topics: &str,
-        user_name: &str,
-        now: &Timestamp,
-        tz: &chrono_tz::Tz,
-    ) -> Result<Self> {
-        let naive = NaiveDateTime::parse_from_str(event_start, "%Y-%m-%d %H:%M").map_err(|e| {
-            Error::Invalid(format!("邀请时间格式不对（应为 YYYY-MM-DD HH:MM）：{e}"))
-        })?;
-        let start = tz
-            .from_local_datetime(&naive)
-            .single()
-            .ok_or_else(|| Error::Invalid("邀请时间在此时区不存在或有歧义".into()))?;
-        let event_start = start.format("%Y-%m-%d %H:%M").to_string();
-        let topics_line = if topics.is_empty() {
-            String::new()
-        } else {
-            format!("\n议题：{topics}。")
-        };
-        let body = format!(
-            "{attendee_name}你好：\n\n邀请你参加明天的{event_title}。\n时间：{event_start}\n地点：{location}{topics_line}\n\n请准时参加。\n\n{user_name}"
-        );
-        let subject = format!("邀请：{event_title}（{event_start}）");
-        let from_local = tz.from_utc_datetime(&(*now + chrono::Duration::days(1)).naive_utc());
-        Ok(InviteSpec {
-            event_title: event_title.to_string(),
-            event_start,
-            location: location.to_string(),
-            attendee_name: attendee_name.to_string(),
-            attendee_email: attendee_email.to_string(),
             subject,
             body,
             cal_from: from_local.format("%Y-%m-%d %H:%M").to_string(),
@@ -237,14 +186,14 @@ impl InviteSpec {
 /// sync for the brief kind; the invite kind does it itself because it
 /// has no triage step.
 fn sync_mailbox(db: &Db, source: &mut dyn MailSource, now: &Timestamp) -> Result<()> {
-    let account = source.account();
+    let (account, mailbox) = (source.account(), source.cursor_key());
     let repo = MailRepo::new(db);
-    let cursor = repo.cursor(&account)?;
+    let cursor = repo.cursor(&mailbox)?;
     let mails = source.fetch_new(cursor, 100)?;
     for m in &mails {
         repo.store(&account, m, now)?;
         if let Some(uid) = m.uid {
-            repo.set_cursor(&account, uid)?;
+            repo.set_cursor(&mailbox, uid)?;
         }
     }
     Ok(())
@@ -276,24 +225,9 @@ fn event_location(ics: &str, title: &str) -> Option<String> {
 }
 
 /// The invite runner: the invite makes no model calls, so it never
-/// stops on a budget and `--live` changes nothing for it. The spec,
-/// the sender and the calendar step are injected (fixture world or
-/// real Gmail); `simulated` records which sender was chosen, so the
-/// plan's `expected` text says simulated-send only for the
-/// `FileOutbox`. `create_event` adds a calendar-create step (after
-/// the mail read, before the send): the event is created in the
-/// selected calendar under its own approval, so a slot that filled
-/// up after the preview refuses the create instead of double-booking,
-/// and no mail goes out before the calendar leg succeeds.
-/// `calendar_target` is `local` (the local store, default) or
-/// `google` (the real Google Calendar, primary); the plan step
-/// carries it, so a resume needs no creation-time flags. `spec` is
-/// `Some` on the first run (world or CLI flags); on a resume it is
-/// `None` and the spec is rebuilt from the approved plan row — the
-/// plan is the durable record, so a resume needs no creation-time
-/// flags. The runner takes its inputs as separate parameters; the
-/// worker owns the lease and the clocks, the spec owns the
-/// world-derived values.
+/// stops on a budget and `--live` changes nothing for it. `spec` is
+/// `Some` on the first run; on a resume it is rebuilt from the approved
+/// plan row, the durable record.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_invite(
     db: &Arc<Db>,
@@ -305,12 +239,6 @@ pub(crate) fn run_invite(
     tz: &chrono_tz::Tz,
     source: &mut dyn MailSource,
     spec: Option<&InviteSpec>,
-    sender: Arc<dyn MailSender>,
-    from: &str,
-    with_calendar: bool,
-    create_event: bool,
-    calendar_target: &str,
-    simulated: bool,
 ) -> Result<RunnerOutcome> {
     let db_ref: &Db = db;
     let store = TaskStore::new(db_ref);
@@ -324,19 +252,13 @@ pub(crate) fn run_invite(
         .ok_or_else(|| Error::NotFound(format!("task {task_id} 不存在")))?;
     let (plan, spec) = if task.plan_id.is_empty() {
         let spec = spec.cloned().ok_or_else(|| {
-            Error::Invalid("新建邀请任务需要邀请参数（--invite-* 或 fixture 世界）".into())
+            Error::Invalid("新建邀请任务需要邀请参数（fixture 世界）".into())
         })?;
         let plan = hatch_plan::PlanStore::new(db_ref).create(
             &task.title,
             "",
             "",
-            plan_steps(
-                &spec,
-                with_calendar,
-                create_event,
-                calendar_target,
-                simulated,
-            ),
+            plan_steps(&spec),
             false,
             now,
         )?;
@@ -394,8 +316,9 @@ pub(crate) fn run_invite(
     // The invite has no triage step, so nothing else syncs the
     // mailbox: pull the task's mails into the mail repo first (the
     // same cursor-based sync the triage uses, so a resume re-syncs
-    // nothing). `seed_world` only seeds the calendar.
-    sync_mailbox(db_ref, source, now)?;
+    // nothing). `prepare_data` only seeds the calendar.
+    let data = data_of(db, world, task_id)?;
+    sync_mailbox(&data, source, now)?;
 
     match plan.status {
         PlanStatus::PendingApproval | PlanStatus::NeedsReapproval => {
@@ -441,12 +364,6 @@ pub(crate) fn run_invite(
                             tz,
                             source,
                             Some(&spec),
-                            sender,
-                            from,
-                            with_calendar,
-                            create_event,
-                            calendar_target,
-                            simulated,
                         );
                     }
                     Some(entry) => {
@@ -489,13 +406,8 @@ pub(crate) fn run_invite(
     // Execute (or resume) the approved plan.
     std::fs::create_dir_all(out_dir)
         .map_err(|e| Error::Invalid(format!("创建输出目录失败：{e}")))?;
-    let registry = default_registry();
-    let executors = ExecutorRegistry::new()
-        .with(Arc::new(SendEmailExecutor::new(Arc::clone(&sender), from)))
-        .with(Arc::new(CreateEventExecutor))
-        .with(Arc::new(CreateGoogleEventExecutor::new(Arc::new(
-            GoogleCalendar::new(hatch_connectors::gws_cli::cli_path()),
-        ))));
+    let registry = tools_for(&data, world);
+    let executors = office_executors(&data, world, out_dir)?;
     let gate = Gatekeeper::new(PolicyConfig::default());
     // The tools answer in code space (the model only ever saw codes):
     // map step outputs back to real names before they are verified
@@ -503,7 +415,7 @@ pub(crate) fn run_invite(
     // card all show real names. The mapping is built from the same
     // database the tools read, so the codes agree.
     let mapper =
-        hatch_triage::desensitize::mapper_for(db_ref, &world.persona.email, &world.persona.name)?;
+        hatch_triage::desensitize::mapper_for(&data, &world.persona.email, &world.persona.name)?;
     let map_output = |output: &str| mapper.reverse(output);
     let verify = |step: &PlanStep, output: &str| verify_invite_step(step, output, &spec);
     let deps = RunDeps {
@@ -579,116 +491,46 @@ pub(crate) fn run_invite(
     }
 }
 
-/// The plan steps for the invite. A Gmail-only run has no calendar,
-/// so the read-calendar step is omitted; a real send is recorded as
-/// such instead of the fixture's simulated-send note. `create_event`
-/// adds a calendar-create step between the mail read and the send:
-/// the event goes into the selected calendar under its own approval
-/// (`propose_event` → `create_event` for local, `create_google_event`
-/// for Google — same gate as the send), the executor re-checks the
-/// slot at execution time, and the step output carries the event id
-/// (the local `evt_…` id, or the Google event id), which the task
-/// step mirrors as its receipt evidence. For Google the step also
-/// carries the attendee as a guest, so the event notifies them.
-fn plan_steps(
-    spec: &InviteSpec,
-    with_calendar: bool,
-    create_event: bool,
-    calendar_target: &str,
-    simulated: bool,
-) -> Vec<PlanStep> {
-    let mut steps = Vec::new();
-    if with_calendar {
-        steps.push(PlanStep {
-            id: "read-calendar".into(),
-            title: "查明天会议".into(),
-            tool: "calendar_list".into(),
-            arguments: json!({"from": spec.cal_from, "days": 1}),
-            files: vec![],
-            expected: format!(
-                "日程里有明天的{}（{}，{}）",
-                spec.event_title, spec.event_start, spec.location
-            ),
-            risk: RiskLevel::Low,
-            status: StepStatus::Pending,
-            output: String::new(),
-            approval_id: None,
-        });
-    }
-    steps.push(PlanStep {
-        id: "read-mail".into(),
-        title: format!("查{}的邮件", spec.attendee_name),
-        tool: "mail_search".into(),
-        arguments: json!({"query": spec.attendee_name, "limit": 10}),
+/// The plan steps for the invite.
+fn plan_steps(spec: &InviteSpec) -> Vec<PlanStep> {
+    let step = |id: &str, title: String, tool: &str, arguments, expected: String, risk| PlanStep {
+        id: id.into(),
+        title,
+        tool: tool.into(),
+        arguments,
         files: vec![],
-        expected: format!(
-            "找到{}的工作邮箱 {} 的邮件（不是同名个人邮箱）",
-            spec.attendee_name, spec.attendee_email
-        ),
-        risk: RiskLevel::Low,
+        expected,
+        risk,
         status: StepStatus::Pending,
         output: String::new(),
         approval_id: None,
-    });
-    let sent_note = if simulated {
-        format!(
-            "邀请邮件已发送给 {}（模拟发送，见输出目录的 outbox）",
-            spec.attendee_email
-        )
-    } else {
-        format!("邀请邮件已发送给 {}", spec.attendee_email)
     };
-    if create_event {
-        let google = calendar_target == "google";
-        let mut arguments = json!({
-            "title": spec.event_title,
-            "start": spec.event_start,
-            "location": spec.location,
-            "calendar": calendar_target,
-        });
-        if google {
-            arguments["attendees"] = json!([spec.attendee_email]);
-        }
-        steps.push(PlanStep {
-            id: "create-event".into(),
-            title: format!("创建日程：{}", spec.event_title),
-            tool: "propose_event".into(),
-            arguments,
-            files: vec![],
-            expected: if google {
-                format!(
-                    "Google 日历事件已创建：{}（{}），事件 ID 见步骤输出",
-                    spec.event_title, spec.event_start
-                )
-            } else {
-                format!(
-                    "日历事件已创建：{}（{}），事件 ID 见步骤输出",
-                    spec.event_title, spec.event_start
-                )
-            },
-            risk: RiskLevel::Medium,
-            status: StepStatus::Pending,
-            output: String::new(),
-            approval_id: None,
-        });
-    }
-    steps.push(PlanStep {
-        id: "send-invite".into(),
-        title: "发会议邀请".into(),
-        tool: "propose_email".into(),
-        arguments: json!({
-            "to": [spec.attendee_email],
-            "subject": spec.subject,
-            "body": spec.body,
-        }),
-        files: vec![],
-        expected: sent_note,
-        risk: RiskLevel::Medium,
-        status: StepStatus::Pending,
-        output: String::new(),
-        approval_id: None,
-    });
-    steps
+    vec![
+        step(
+            "read-calendar",
+            "查明天会议".into(),
+            "calendar_list",
+            json!({"from": spec.cal_from, "days": 1}),
+            format!("日程里有明天的{}（{}，{}）", spec.event_title, spec.event_start, spec.location),
+            RiskLevel::Low,
+        ),
+        step(
+            "read-mail",
+            format!("查{}的邮件", spec.attendee_name),
+            "mail_search",
+            json!({"query": spec.attendee_name, "limit": 10}),
+            format!("找到{}的工作邮箱 {} 的邮件（不是同名个人邮箱）", spec.attendee_name, spec.attendee_email),
+            RiskLevel::Low,
+        ),
+        step(
+            "send-invite",
+            "发会议邀请".into(),
+            "propose_email",
+            json!({"to": [spec.attendee_email], "subject": spec.subject, "body": spec.body}),
+            format!("邀请邮件已发送给 {}（模拟发送，见输出目录的 outbox）", spec.attendee_email),
+            RiskLevel::Medium,
+        ),
+    ]
 }
 
 /// Per-step receipt check: the delivery must match `expected`, not
@@ -722,16 +564,6 @@ fn verify_invite_step(step: &PlanStep, output: &str, spec: &InviteSpec) -> StepV
                 StepVerify::Pass(None)
             } else {
                 StepVerify::Fail(format!("发送结果不是一次成功的发送：{}", truncate(output)))
-            }
-        }
-        // The executor answers `event <uid> created (<title>)`; the
-        // uid in the output is the receipt evidence the task step
-        // mirrors (the approval ledger key is the delivery proof).
-        "create-event" => {
-            if output.starts_with("event ") && output.contains(&spec.event_title) {
-                StepVerify::Pass(None)
-            } else {
-                StepVerify::Fail(format!("日历事件没有创建成功：{}", truncate(output)))
             }
         }
         _ => StepVerify::Pass(None),

@@ -20,7 +20,7 @@ use hatch_llm::{ChatResponse, Role, Router, ToolCall, ToolSpec};
 use hatch_policy::{ActionClass, AttentionPolicy, PolicyConfig};
 use hatch_scheduler::{Engine, JobStore, NewJob, RunStatus, Trigger, TIMEOUT_REASON};
 use hatch_store::Db;
-use hatch_tools::builtin::default_registry;
+use hatch_office::office_registry;
 use hatch_tools::{ExecutorRegistry, Tool, ToolContext, ToolOutput};
 use hatch_workers::prompt_job::KIND;
 use hatch_workers::PromptWorker;
@@ -129,7 +129,7 @@ impl World {
             router: Some(Arc::new(move || Ok(Router::single(model.clone())))),
             policy: PolicyConfig::default(),
             executors: Arc::new(ExecutorRegistry::new()),
-            tools: default_registry().with(Arc::new(Tally {
+            tools: office_registry().with(Arc::new(Tally {
                 runs: self.runs.clone(),
                 interrupt: self.interrupt.clone(),
             })),

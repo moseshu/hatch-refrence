@@ -11,10 +11,11 @@ use hatch_connectors::mail::fixture::FileOutbox;
 use hatch_llm::{ChatModel, ChatRequest, ChatResponse, LlmError, Router, ToolCall};
 use hatch_policy::{Gatekeeper, PolicyConfig};
 use hatch_sandbox::{Limits as SandboxLimits, Sandbox, SandboxMode};
-use hatch_tools::builtin::{add_general_tools, default_registry, GeneralTools};
+use hatch_office::office_registry;
+use hatch_tools::builtin::{add_general_tools, GeneralTools};
+use hatch_office::{CreateEventExecutor, SendEmailExecutor};
 use hatch_tools::{
-    CreateEventExecutor, ExecCommandExecutor, ExecutorRegistry, FetchUrlExecutor,
-    SendEmailExecutor, Workspace, WriteFileExecutor,
+    ExecCommandExecutor, ExecutorRegistry, FetchUrlExecutor, Workspace, WriteFileExecutor,
 };
 use serde_json::Value;
 use std::collections::VecDeque;
@@ -111,7 +112,7 @@ fn test_env(task: &ProcessTask) -> Result<ChildEnv> {
         search_backend: None,
         max_command_timeout_secs: 60,
     };
-    let tools = add_general_tools(default_registry(), &general);
+    let tools = add_general_tools(office_registry(), &general);
     // The outbox lives under the shared home when one is set (as in
     // production, where parent and child share a home): the parent's
     // completion verification reads a child-executed send back from

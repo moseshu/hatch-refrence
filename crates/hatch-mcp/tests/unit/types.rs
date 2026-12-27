@@ -91,6 +91,17 @@ fn server_identity_covers_launch_and_credentials_but_not_name_or_timeouts() {
     let id = base.identity();
     let same = McpServerConfig { name: "renamed".into(), timeout_secs: 5, enabled: true, trust_new_tools: true, ..base.clone() };
     assert_eq!(same.identity(), id);
+    // What is declared about single tools belongs to those tools.
+    let declared = |tools: &[&str]| McpServerConfig {
+        read_only_tools: tools.iter().map(|t| t.to_string()).collect(),
+        ..base.clone()
+    };
+    assert_eq!(declared(&["b", "a"]).identity(), id);
+    assert_eq!(declared(&["b", "a", "b"]).identity_value(), declared(&["a", "b"]).identity_value());
+    assert_eq!(server_part(&declared(&["a"]).identity_value()), base.identity_value());
+    assert!(declares_read_only(&declared(&["a"]).identity_value(), "a"));
+    assert!(!declares_read_only(&declared(&["a"]).identity_value(), "b"));
+    assert!(!declares_read_only(&base.identity_value(), "a"));
     for changed in [
         McpServerConfig { args: vec!["python3".into(), "server.py".into(), "--profile=x".into()], ..base.clone() },
         McpServerConfig { command: "/usr/local/bin/env".into(), ..base.clone() },

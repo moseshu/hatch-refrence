@@ -11,7 +11,8 @@ use hatch_llm::Router;
 use hatch_policy::{ActionClass, ApprovalQueue, AttentionPolicy, GrantStore, NewGrant, PolicyConfig};
 use hatch_scheduler::{Engine, JobStore, NewJob, RunResult};
 use hatch_store::Db;
-use hatch_tools::builtin::{add_general_tools, default_registry, GeneralTools};
+use hatch_office::office_registry;
+use hatch_tools::builtin::{add_general_tools, GeneralTools};
 use hatch_tools::{ExecutorRegistry, WriteFileExecutor};
 use hatch_workers::{prompt_job, PromptWorker, RouterFactory, WorkerOutputs};
 use serde_json::{json, Value};
@@ -136,7 +137,7 @@ pub fn run_scheduled_eval(world: &ScheduledWorld, mode: StMode) -> Result<Schedu
     // and skills. Only workspace writes have an executor: anything else a
     // job proposes can only ever wait in the approval queue.
     let tools = add_general_tools(
-        default_registry(),
+        office_registry(),
         &GeneralTools {
             workspace: Some(crate::isolation::workspace(&project, None)?),
             web_fetch: false,

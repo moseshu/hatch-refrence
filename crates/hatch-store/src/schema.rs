@@ -426,7 +426,9 @@ CREATE TABLE IF NOT EXISTS workflow_runs (
     started_at   TEXT NOT NULL,
     finished_at  TEXT,
     status       TEXT NOT NULL,
-    receipt      TEXT NOT NULL DEFAULT ''
+    receipt      TEXT NOT NULL DEFAULT '',
+    -- v35: whose mail the run sorted ('' = not on record).
+    account      TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS workflow_steps (
@@ -781,7 +783,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     -- owner, or an expired lease cannot submit state — its UPDATEs
     -- match zero rows. `blocked_kind` is one of '', 'approval',
     -- 'login', 'missing_info', 'verification', 'paused', 'children',
-    -- 'model', 'confirm' ('' = not blocked).
+    -- 'model', 'confirm', 'connection' ('' = not blocked).
     -- Schema v13 (M1): `plan_id` names the hatch-plan plan this task
     -- runs ('' = none — the meeting-brief kind keeps its steps in
     -- task_steps); `plan_version` is the §10.2 revision (commands carry
@@ -896,6 +898,12 @@ CREATE TABLE IF NOT EXISTS task_units (
     -- with. Empty means a record written before this field
     -- existed; task chat resumes use the associated session.
     origin        TEXT NOT NULL DEFAULT '',
+    -- v33: calls the offline script answered. They reach no model
+    -- and count against no budget.
+    simulated_calls INTEGER NOT NULL DEFAULT 0,
+    -- The part of model_calls from before the split about which nobody
+    -- can tell whether a model or the offline script answered.
+    undetermined_calls INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (task_id, unit_seq)
 );
 -- v24: L0 intent-gate verdicts, one row per dispatch attempt the

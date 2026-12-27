@@ -206,13 +206,13 @@ pub fn run(home: Option<&Path>, cmd: PlanCmd) -> Result<()> {
             ApprovalQueue::new(&app.db)
                 .decide(&entry.id, true, &note, &now)
                 .map_err(|e| anyhow!(e.to_string()))?;
-            let executors = app.executors(false)?;
+            let executors = app.executors()?;
             match execute_approved(&app.db, &executors, &entry.id, &now)? {
                 ExecOutcome::Executed(r) => {
                     println!("{r}。执行：`hatch plan run {id}`。")
                 }
                 ExecOutcome::AlreadyDone(r) => println!("此前已批准过，未重复：{r}"),
-                ExecOutcome::Ambiguous(r) => println!("未执行：{r}"),
+                ExecOutcome::Ambiguous(r) => println!("结果未知，请先核对：{r}"),
                 ExecOutcome::Failed(r) => println!("批准执行失败：{r}"),
                 ExecOutcome::Invalidated(r) => println!("未执行，审批已失效：{r}"),
             }
@@ -314,7 +314,7 @@ pub fn run(home: Option<&Path>, cmd: PlanCmd) -> Result<()> {
         }
         PlanCmd::Run { id } => {
             let set = super::tools::tool_registry(&app, None)?;
-            let executors = app.executors(false)?;
+            let executors = app.executors()?;
             let gate = app.policy()?;
             let deps = RunDeps {
                 db: &app.db,

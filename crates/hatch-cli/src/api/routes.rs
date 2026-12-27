@@ -127,8 +127,6 @@ pub fn dispatch_json(ctx: &ApiCtx, req: &HttpRequest) -> Result<(u16, Value), Ap
         ("GET", ["v1", "goals", id]) => resources::goal_get(ctx, id),
         ("GET", ["v1", "feed"]) => resources::feed_list(ctx, req),
         ("GET", ["v1", "ideas"]) => resources::ideas_list(ctx, req),
-        ("GET", ["v1", "calendar", "events"]) => resources::calendar_events(ctx, req),
-        ("GET", ["v1", "mail", "triage"]) => resources::mail_triage(ctx),
         _ => {
             if known_path(&segments) {
                 Err(ApiError::new(
@@ -197,8 +195,6 @@ fn known_path(segments: &[&str]) -> bool {
             | ["v1", "goals", _]
             | ["v1", "feed"]
             | ["v1", "ideas"]
-            | ["v1", "calendar", "events"]
-            | ["v1", "mail", "triage"]
     )
 }
 

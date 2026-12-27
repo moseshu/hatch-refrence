@@ -2,7 +2,7 @@
 
 [中文](README.md)
 
-hatch is a personal agent assistant you can deploy to the cloud (a single Rust binary, backend only). It runs resident, manages your mail, calendar, memory and workspace, calls tools in conversation, uses a browser, delegates tasks asynchronously to sub-agents, works in the background on a schedule, and puts every outward action through an auditable, revocable channel that requires your confirmation.
+hatch is a personal agent assistant you can deploy to the cloud (a single Rust binary, backend only). It runs resident, carries out whatever you ask, manages your memory and workspace, connects to outside services over MCP when you want it to, calls tools in conversation, uses a browser, delegates tasks asynchronously to sub-agents, works in the background on a schedule, and puts every outward action through an auditable, revocable channel that requires your confirmation.
 
 A few key design choices:
 
@@ -32,7 +32,7 @@ Initialize and self-check:
 
 ```bash
 hatch init              # creates ~/.hatch/config.toml and the database (HATCH_HOME overrides the dir)
-hatch doctor            # self-check: config, database, model, mail, sandbox, scheduler (never prints secrets)
+hatch doctor            # self-check: config, database, model, sandbox, scheduler (never prints secrets)
 ```
 
 Configure a model (env vars only; secrets never go into config files):
@@ -57,7 +57,7 @@ Model names and service URLs are always supplied by you via config/env — no ve
 
 ```bash
 # One-shot question from the CLI
-hatch ask "Am I free Wednesday afternoon?"
+hatch ask "Compare three local backup options and recommend one"
 
 # Resident daemon + product API (the frontend entry point, default 127.0.0.1:8787)
 hatch daemon run --api
@@ -65,8 +65,43 @@ hatch daemon run --api
 # One chat turn over the API (JSON shape; add Accept: text/event-stream for SSE)
 curl -X POST http://127.0.0.1:8787/v1/sessions -d '{}'
 curl -X POST http://127.0.0.1:8787/v1/sessions/<id>/messages \
-  -H 'Content-Type: application/json' -d '{"text":"check my mail today"}'
+  -H 'Content-Type: application/json' -d '{"text":"plan my week"}'
 ```
+
+### Mail and calendar (optional, off by default)
+
+hatch itself neither reads nor writes mail or calendars. They are separate MCP servers, connected only once configured and enabled in `config.toml`. Two ship with hatch; any other MCP server will do as well:
+
+```toml
+[[mcp_servers]]
+name = "mail"
+command = "hatch-mail-mcp"
+args = ["--account", "you@example.com", "--imap-host", "imap.example.com"]
+token_ref = "mail"          # the password is in the vault: hatch vault set mail
+timeout_secs = 180
+read_only_tools = ["search_mail", "read_mail"]
+enabled = true
+
+[[mcp_servers]]
+name = "calendar"
+command = "hatch-calendar-mcp"
+timeout_secs = 60
+read_only_tools = ["list_events", "free_slots"]
+enabled = true
+```
+
+Both are read-only by default. Sending needs `--allow-send --smtp-host <host>`, creating events `--allow-write`. Tools listed for the first time are held until you look at them with `hatch mcp review` and confirm with `hatch mcp trust`. Every call needs approval, reads included, unless a standing grant names the tool. `read_only_tools` is your own word on which tools only read: calling one again reads again, while an identical call to any other tool is not repeated. A server's claim about itself does not count, and approval is needed all the same. After you add or remove a tool there, that tool needs confirming again and earlier approvals and grants for it are void; other tools are not affected, and a running assistant offers it again only after a restart. `hatch mcp call` needs `--approve` for every tool not declared read-only. For Google (`--provider gmail` / `--provider google`), `--account` names the account; the account actually signed in is checked before every read and write, and nothing happens if it is another one. Their data is under `$HATCH_HOME/mcp/`; if you run hatch with `--home`, give the servers a `--data-dir`.
+
+The on-device calendar is maintained from the command line:
+
+```bash
+hatch-calendar-mcp import calendar.ics               # import an .ics file
+hatch-calendar-mcp sync --dry-run --url https://caldav.example.com/ --username you@example.com
+hatch-calendar-mcp conflicts                         # settle with: resolve <uid> --keep local|server
+hatch-calendar-mcp import-db ~/.hatch/hatch.db       # copy events from an older hatch; with CalDAV, sync instead
+```
+
+Upgrading: `[mail]` and `[caldav]` in `config.toml` no longer do anything (`hatch doctor` says so), and the `hatch triage` and `hatch calendar` commands are gone. Tasks that relied on an account stop and say why, with their finished steps kept. Old mail and calendar approvals that never ran are not carried out; reject them and ask again. MCP tools are available in chat only for now, not to background tasks.
 
 ## Architecture
 
@@ -79,18 +114,18 @@ curl -X POST http://127.0.0.1:8787/v1/sessions/<id>/messages \
   ┌────────────────────────────────────────▼────────────────────────────────────────┐
   │  scheduling  hatch-scheduler (task store·runner·daemon)  hatch-workers (bg jobs) │
   │  scenarios   hatch-agent (chat loop·context·compaction·sub-agents)               │
-  │              hatch-triage (mail triage)  hatch-plan (plan mode·acceptance)       │
+  │              hatch-triage (eval triage)  hatch-plan (plan mode·acceptance)       │
   │              hatch-eval (evaluation)                                             │
   │  capability  hatch-tools (tool SDK·single dispatch·executors·checkpoints)        │
   │  domain      hatch-policy (gate·approvals·idempotency ledger)                    │
-  │              hatch-memory (claim memory)  hatch-connectors (mail·calendar)       │
+  │              hatch-memory (claim memory)  hatch-connectors (protocols)           │
   │              hatch-llm (4-protocol model routing)  hatch-sandbox (command box)   │
   │              hatch-browser (Chromium)  hatch-inference (proxy·usage)             │
   │              hatch-mcp (MCP client/server)                                       │
   │  foundation  hatch-store (single-file SQLite)  hatch-core (errors·IDs·trust·…)    │
   └──────────────────────────────────────────────────────────────────────────────────┘
                                            │
-          outside world: your model service · IMAP/SMTP mail · CalDAV · web · MCP servers
+          outside world: your model service · web · MCP servers (mail, calendars, …; off by default)
 ```
 
 | crate | Responsibility |
@@ -103,11 +138,12 @@ curl -X POST http://127.0.0.1:8787/v1/sessions/<id>/messages \
 | `hatch-connectors` | IMAP / SMTP / MIME (incl. GBK), ICS parsing, conflict & free-slot detection; connector framework and local file notes connector |
 | `hatch-sandbox` | Process sandbox: namespaces, pivot_root, capability drop, no_new_privs, seccomp, rlimit, timeout kills the process tree |
 | `hatch-browser` | Chromium management (per-profile isolation, cross-process reconnect, idle reaping), CDP sessions, page snapshots, target-address blocking |
-| `hatch-tools` | Tool SDK, mail/calendar/memory/file/command/web/browser tools, workspace path guard, checkpoints, single dispatch |
+| `hatch-tools` | Tool SDK, memory/file/command/web/browser/schedule tools, workspace path guard, checkpoints, single dispatch |
 | `hatch-agent` | Behavior spec, layered context assembly, compaction, sessions (fork / rewind), cancellable turn loop, async sub-agents, intent gate and semantic grading |
-| `hatch-triage` | Triage workflow: isolated classification, code post-processing, meeting handling, drafting, durable steps, receipts |
+| `hatch-office` | The mail and calendar MCP servers (`hatch-mail-mcp`, `hatch-calendar-mcp`), and the made-up mailbox and calendar of evaluation worlds |
+| `hatch-triage` | The triage workflow of evaluation worlds: isolated classification, code post-processing, meeting handling, drafting, durable steps, receipts |
 | `hatch-scheduler` | Schedule expressions (DST-correct), tasks / run records / dedup tables, watchdog & retries, auto-disable, daemon |
-| `hatch-workers` | Daily brief, scheduled triage, memory maintenance & extraction, background-output handoff |
+| `hatch-workers` | Daily brief, memory maintenance & extraction, background-output handoff |
 | `hatch-goals` | Goal workspaces, idea library, daily feed |
 | `hatch-eval` | Evaluation worlds and reports (triage, workspace, sub-agents, scheduler, browser) |
 | `hatch-plan` | Plan mode: structured-plan parsing/validation, SQLite persistence & state machine, per-step execution with deviation detection, cross-step acceptance contracts |
@@ -167,7 +203,7 @@ User goal → model produces a structured plan (steps + params + acceptance cont
 
 ### Background runs
 
-`hatch daemon run` executes scheduled jobs (daily brief, scheduled triage, memory maintenance, …); outputs reach the assistant as "background updates" next conversation. Triggers missed while down are recorded and run at most once; failures retry with backoff and auto-disable after repeated failure, with a notification.
+`hatch daemon run` executes scheduled jobs (daily brief, memory maintenance, …); outputs reach the assistant as "background updates" next conversation. Triggers missed while down are recorded and run at most once; failures retry with backoff and auto-disable after repeated failure, with a notification.
 
 ## External service interface (for frontend integration)
 
@@ -181,13 +217,13 @@ A complete product API already exists: `hatch daemon run --api` serves HTTP/1.1 
 |---|---|---|
 | Health/status | `GET /health`, `GET /status` | Liveness probe and runtime status |
 | Sessions & chat | `POST/GET /sessions`, `GET/DELETE /sessions/{id}`, `POST /sessions/{id}/messages`, `POST /sessions/{id}/cancel`, `POST /sessions/{id}/fork`, `POST /sessions/{id}/rewind` | Messages support JSON and SSE shapes (`Accept: text/event-stream`); one turn at a time per session, conflicts get 409 |
-| Tasks | `GET/POST /tasks`, `GET /tasks/{id}`, `GET /tasks/{id}/events`, `POST /tasks/{id}/cancel\|pause\|resume\|command` | Event stream supports SSE + `Last-Event-ID` resume |
+| Tasks | `GET/POST /tasks`, `GET /tasks/{id}`, `GET /tasks/{id}/events`, `POST /tasks/{id}/cancel\|pause\|resume\|command` | Event stream supports SSE + `Last-Event-ID` resume. `kind` is optional: by default a task works on its `title` / `prompt` and needs no account. `blocked_kind: connection` means it waits for a tool one of its steps needs |
 | Approvals | `GET /approvals`, `GET /approvals/{id}`, `POST /approvals/{id}/approve\|deny` | What executes is exactly what `GET` showed (payload hash check) |
 | Sub-agents | `GET /agents`, `GET /agents/{id}`, `POST /agents/{id}/cancel\|pause\|resume` | Async delegation status and control |
 | Memory | `GET /memory/search`, `POST /memory/claims`, `GET /memory/claims/{id}`, `GET /memory/people`, `GET /memory/people/{email}` | Claim search and people pages |
 | Jobs | `GET/POST /jobs`, `GET/PATCH/DELETE /jobs/{id}`, `POST /jobs/{id}/run`, `GET /jobs/{id}/runs` | Schedule management |
 | Artifacts | `POST /artifacts`, `GET /artifacts/{id}`, `DELETE /artifacts/{id}`, `GET /artifacts/quota`, `GET /artifacts/{id}/shares`, `POST /artifacts/{id}/share\|revoke`, `GET /shared/<token>` | Versioned deliverables and share links |
-| Misc | `GET /goals`, `POST /goals`, `GET /goals/{id}`, `GET /feed`, `GET /ideas`, `GET /calendar/events`, `GET /mail/triage`, `GET /skills`, `GET /connectors`, `GET /connectors/{name}`, `GET /inference/usage` | Goals/feed/ideas/calendar/mail triage (read-only)/skills/connectors/usage |
+| Misc | `GET /goals`, `POST /goals`, `GET /goals/{id}`, `GET /feed`, `GET /ideas`, `GET /skills`, `GET /connectors`, `GET /connectors/{name}`, `GET /inference/usage` | Goals/feed/ideas/skills/connectors/usage |
 
 **SSE events** (chat turn): `message` (answer deltas), `tool_call` / `tool_result` (progress), `approval_needed`, `done` (turn report: answer, verification, stop reason, steps, tool_calls). Candidate answer text streams only after the independent completion check passes — no emit-then-retract.
 
@@ -220,17 +256,16 @@ Explicitly not in v1: payments (suggest-only, never executed), real multi-channe
 ## Common commands
 
 ```bash
-hatch ask "Am I free Wednesday afternoon?"     # one-shot question
+hatch ask "What are the action items in these minutes?"  # one-shot question
 hatch chat --stream --workspace ~/projects/demo
 hatch chat --resume <session>
 hatch session list | fork <id> | rewind <id> --to <seq>
 hatch agents list | runs | show <run_id> | cancel <run_id>
-hatch triage run --dry-run                     # mail triage (dry run)
 hatch approvals list                           # pending actions
 hatch approvals show <id>                      # exact payload that would execute
 hatch approvals approve <id>
 hatch grants add --class send_message --to "*@corp.com" --days 30   # standing grant
-hatch plan new "collect the todos from this week's unread mail"     # plan mode
+hatch plan new "collect the todos mentioned in notes/"     # plan mode
 hatch jobs enable daily-brief                  # daily brief at 08:30
 hatch daemon run --api                         # resident + product API
 ```
@@ -250,7 +285,7 @@ hatch browser resume <session>
 Chat is "think while doing" by default. Plan mode inverts it: the model first submits a **structured plan** (ordered steps, each with tool name, parameters, files involved, expected result, risk level); the plan is stored in SQLite for your approval, and only then executes step by step — each step checked against the approved snapshot, any deviation in tool/params/files stops the run as "needs re-approval". The acceptance contract freezes with the approval (see Cross-step acceptance).
 
 ```bash
-hatch plan new "collect the todos from this week's unread mail"
+hatch plan new "collect the todos mentioned in notes/"
 hatch plan list
 hatch plan show plan_xxxx
 hatch plan approve plan_xxxx       # approve (approver + time recorded, all steps snapshotted)
@@ -264,7 +299,7 @@ Plan mode also works in chat: `hatch chat --plan` (or `[agent] plan_mode = true`
 
 **Skills** are Markdown files at `$HATCH_HOME/skills/<name>/SKILL.md` (or `./skills/`): YAML frontmatter (`name` / `description` / `tools` / `scope` / `version`) followed by the body. When active, the body joins a stable context layer every turn and the turn's tool list is filtered to the skill's `tools`. A skill is a user-installed working-style note: it cannot grant new tools, cannot bypass approvals, and its demands are never treated as the user's. See `skills/example-brief/SKILL.md`.
 
-**MCP client**: stdio and HTTP/SSE (JSON-RPC 2.0). Add `[[mcp_servers]]` to `config.toml`; remote tools register as `mcp_<server>_<tool>`. Server output is always untrusted; calls always go through the approval queue and results are tagged untrusted.
+**MCP client**: stdio and HTTP/SSE (JSON-RPC 2.0). Add `[[mcp_servers]]` to `config.toml`; remote tools register as `mcp_<server>_<tool>`. Server output is always untrusted; calls always go through the approval queue and results are tagged untrusted. A call that was sent but got no reliable reply is recorded as unknown and waits for you to check it; it is never retried on its own.
 
 **MCP server** (`hatch mcp serve`) exposes hatch's tools to MCP clients over stdio and streamable HTTP (protocol 2025-03-26). HTTP supports per-client tokens (`hatch mcp token create <name> [--scope read|write]`; registry `<home>/mcp-clients.json` 0600, hashes only, revocation effective next request; approval origin `mcp:http:<client>`) and in-process TLS (`--tls-cert/--tls-key`; non-loopback binds require TLS + token by default, or explicit `--allow-plain-http`). Legacy shared tokens (vault `mcp-http` / `HATCH_MCP_TOKEN`) still work as a transition path. Calls needing approval do not execute; they return `approval_required` + approval id, polled via `approval_status`.
 

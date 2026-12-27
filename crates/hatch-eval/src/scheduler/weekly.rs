@@ -13,7 +13,7 @@ use hatch_core::{CancelToken, Result};
 use hatch_policy::{AttentionPolicy, Notifier};
 use hatch_scheduler::{Engine, JobStore, NewJob};
 use hatch_store::{params, Db};
-use hatch_workers::weekly_report::{self, WeeklyReportWorker};
+use hatch_triage::weekly_report::{self, WeeklyReportWorker};
 use hatch_workers::{RouterFactory, WorkerOutputs};
 use std::sync::Arc;
 
@@ -76,7 +76,6 @@ pub fn run(
             ..Default::default()
         },
         user_name: world.spec.persona.name.clone(),
-        mail_configured: true,
     };
     let e = Engine::new(&db, world.tz).register(weekly_report::KIND, Arc::new(worker));
     let local = now.with_timezone(&world.tz);

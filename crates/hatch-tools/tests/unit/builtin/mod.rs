@@ -8,7 +8,7 @@ fn times() {
     assert_eq!(a, b);
     assert!(parse_user_time("明天", &tz).is_err());
     let names = default_registry().names();
-    assert_eq!(names.len(), 13);
+    assert_eq!(names.len(), 8);
     for expected in [
         "schedule_create",
         "schedule_list",

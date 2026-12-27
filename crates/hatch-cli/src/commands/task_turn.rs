@@ -154,6 +154,8 @@ pub(crate) fn task_turn_state(db: &Db, task_id: &str, now: &Timestamp) -> Result
 /// database refuses) stops the turn through `halt` before any of its
 /// calls is dispatched: nobody could resume it, and an approval it asked
 /// for would not belong to the task.
+/// `simulated` is set when the offline script decides: it counts the calls
+/// put down with their batches, which the end of the turn must not add again.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn record_turn_event(
     units: &UnitStore,
@@ -162,6 +164,7 @@ pub(crate) fn record_turn_event(
     lease: &Lease,
     current_unit: &Cell<Option<i64>>,
     answer: &Cell<Option<String>>,
+    simulated: Option<&Cell<u64>>,
     ev: StepEvent,
     origin: &str,
     now: &Timestamp,
@@ -236,10 +239,14 @@ pub(crate) fn record_turn_event(
                         batch_taint: tainted,
                         batch_step: step as i64,
                         origin: origin.to_string(),
+                        simulated: simulated.is_some(),
                     };
                     match units.begin_unit(task_id, lease, step_id, &specs, &ctx, now) {
                         Ok(unit) => {
                             current_unit.set(Some(unit.unit_seq));
+                            if let Some(noted) = simulated {
+                                noted.set(noted.get() + 1);
+                            }
                             if kill_after_decision {
                                 panic!("drill: terminate after decision");
                             }
@@ -498,7 +505,8 @@ pub(crate) fn replay_unit_into_session(
 
 /// Finish the turn's unit from the turn report: the unit's model
 /// calls plus the report's, and the tool-call count as the larger of
-/// the recorded batch and the report's.
+/// the recorded batch and the report's. `simulated`: the offline script
+/// answered the turn, not a model.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn finish_turn_unit(
     db: &Db,
@@ -506,20 +514,41 @@ pub(crate) fn finish_turn_unit(
     step_id: &str,
     lease: &Lease,
     unit_seq: i64,
-    model_calls: u64,
+    calls: u64,
+    simulated: bool,
     tool_calls: u64,
     now: &Timestamp,
 ) -> Result<()> {
     let units = UnitStore::new(db);
-    let (mc, tc) = match units.latest_unit(task_id, step_id)? {
-        Some(u) if u.unit_seq == unit_seq => (
-            u.model_calls + model_calls,
-            (u.calls.len() as u64).max(tool_calls),
-        ),
-        _ => (model_calls, tool_calls),
+    let (made, tc) = match units.latest_unit(task_id, step_id)? {
+        Some(u) if u.unit_seq == unit_seq => {
+            let before = if simulated { u.simulated_calls } else { u.model_calls };
+            (before + calls, (u.calls.len() as u64).max(tool_calls))
+        }
+        _ => (calls, tool_calls),
     };
-    let _ = units.finish_unit(task_id, lease, unit_seq, ExecStatus::Done, mc, tc, now);
+    let _ = finish_calls(&units, task_id, lease, unit_seq, made, simulated, tc, now);
     Ok(())
+}
+
+/// Finish a unit with the calls it made, put down as what they were.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn finish_calls(
+    units: &UnitStore,
+    task_id: &str,
+    lease: &Lease,
+    unit_seq: i64,
+    calls: u64,
+    simulated: bool,
+    tool_calls: u64,
+    now: &Timestamp,
+) -> Result<()> {
+    let done = ExecStatus::Done;
+    if simulated {
+        units.finish_simulated_unit(task_id, lease, unit_seq, done, calls, tool_calls, now)
+    } else {
+        units.finish_unit(task_id, lease, unit_seq, done, calls, tool_calls, now)
+    }
 }
 
 /// Whether a caught panic is the drill's kill point.

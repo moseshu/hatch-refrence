@@ -15,6 +15,8 @@
 //! batch the store already has reuses that unit instead of starting a
 //! duplicate.
 
+use super::task_may_propose;
+use super::task_source::{data_of, tools_for};
 use super::task_turn::{
     drill_kill_error, finish_turn_unit, is_drill_panic, record_turn_event,
     replay_unit_into_session, resume_pending_calls, task_turn_state, Halt, TaskTurnState,
@@ -31,7 +33,6 @@ use hatch_llm::{ChatResponse, LlmError, Role, Router, ToolCall};
 use hatch_policy::{Gatekeeper, PolicyConfig};
 use hatch_store::Db;
 use hatch_tasks::{Lease, UnitStore};
-use hatch_tools::builtin::default_registry;
 use hatch_tools::ExecutorRegistry;
 use serde_json::json;
 use std::cell::Cell;
@@ -44,8 +45,8 @@ use std::sync::Arc;
 /// `world_now` is the fixture clock: the script model's calendar
 /// window ("tomorrow's" meeting) is anchored to the world's own date,
 /// not to the runtime clock.
-/// `prompt` overrides the gather instruction (Gmail runs ask about
-/// recent mail in general); `None` keeps the fixture instruction.
+/// `prompt` overrides the gather instruction (a task that
+/// says what it is about); `None` keeps the fixture instruction.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_gather(
     db: &Arc<Db>,
@@ -70,6 +71,12 @@ pub(crate) fn run_gather(
     } = task_turn_state(db_ref, task_id, now)?;
     let current_unit: Cell<Option<i64>> = Cell::new(None);
     let answer: Cell<Option<String>> = Cell::new(None);
+    // Script calls already on record with the batches they decided.
+    let noted = Cell::new(0u64);
+    // One registry for the turn and for a batch recorded earlier: what the
+    // task may not propose now, it may not replay either.
+    let data = data_of(db, world, task_id)?;
+    let tools = task_may_propose::report_tools(db_ref, task_id, &tools_for(&data, world))?;
     // L0 intent gate (Observe): the judge rides the live router when
     // there is one, else a scripted allow-judge; off unless
     // HATCH_INTENT_GATE says observe.
@@ -91,9 +98,6 @@ pub(crate) fn run_gather(
     {
         current_unit.set(Some(seq));
         if !pos.pending_calls.is_empty() {
-            // The recorded batch re-dispatches through the
-            // turn's own registry (see task_turn).
-            let tools = default_registry();
             resume_pending_calls(
                 db_ref,
                 task_id,
@@ -111,15 +115,14 @@ pub(crate) fn run_gather(
                 prompt.unwrap_or_default(),
                 intent_mode,
                 // The gather turn has no broker: its pending
-                // calls are calendar/mail reads, and the
-                // resume registry still carries web_fetch.
+                // calls are calendar/mail reads.
                 None,
                 &origin,
             )?;
         }
         replay_unit_into_session(db_ref, &sessions, &session, task_id, "gather", seq, now)?;
     }
-    let db_arc = Arc::clone(db);
+    let db_arc = Arc::clone(&data);
     let world_arc = Arc::new(world.clone());
     let now_copy = *world_now;
     let tz_copy = *tz;
@@ -132,7 +135,7 @@ pub(crate) fn run_gather(
     // only used for tool contexts (the mail tool needs the real owner
     // address to build the same mapping) and never enters the prompt.
     let mapper = Arc::new(hatch_triage::desensitize::mapper_for(
-        db_ref,
+        &data,
         &world.persona.email,
         &world.persona.name,
     )?);
@@ -171,7 +174,6 @@ pub(crate) fn run_gather(
             &script_router
         }
     };
-    let tools = default_registry();
     let exec = ExecutorRegistry::new();
     let gate = Gatekeeper::new(PolicyConfig::default());
     let agent = Agent {
@@ -192,6 +194,7 @@ pub(crate) fn run_gather(
             // budget caps total calls.
             max_steps: 6,
             origin: Some(origin.clone()),
+            memory_db: Some(data),
             ..Default::default()
         },
     };
@@ -212,6 +215,7 @@ pub(crate) fn run_gather(
                         lease,
                         &current_unit,
                         &answer,
+                        live_router.is_none().then_some(&noted),
                         ev,
                         &origin,
                         now,
@@ -238,6 +242,7 @@ pub(crate) fn run_gather(
         "gather 回合被验证阻塞，未产出可信简报",
         "gather 回合没有产出简报",
     )?;
+    super::task_pending::record(db_ref, task_id, lease, "gather", &report, now)?;
     // The answer is in code space (the model only ever saw codes,
     // and the scripted brief is forwarded the same way); map it back
     // before it is stored as the step output, so the plan card shows
@@ -251,7 +256,8 @@ pub(crate) fn run_gather(
             "gather",
             lease,
             seq,
-            report.model_calls,
+            report.model_calls.saturating_sub(noted.get()),
+            live_router.is_none(),
             report.tool_calls.len() as u64,
             now,
         )?;

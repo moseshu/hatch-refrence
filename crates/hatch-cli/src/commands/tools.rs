@@ -23,7 +23,7 @@ use anyhow::Result;
 use hatch_skills::Skill;
 use hatch_tools::builtin::browser::add_browser_tools;
 use hatch_tools::builtin::skills::add_skill_tools;
-use hatch_tools::builtin::{add_general_tools, default_registry};
+use hatch_tools::builtin::add_general_tools;
 use hatch_tools::{Registry, Workspace};
 use std::path::Path;
 use std::sync::Arc;
@@ -42,7 +42,7 @@ pub(crate) struct ToolSet {
 /// Build the full tool registry for this process (see the module docs).
 pub(crate) fn tool_registry(app: &App, workspace: Option<&Path>) -> Result<ToolSet> {
     let general = app.general_tools(workspace)?;
-    let mut tools = add_general_tools(default_registry(), &general);
+    let mut tools = add_general_tools(app.base_tools(), &general);
     if let Some(b) = app.browser() {
         tools = add_browser_tools(tools, b);
     }

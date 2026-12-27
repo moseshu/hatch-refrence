@@ -169,12 +169,13 @@ pub fn run_plan(deps: &RunDeps, plan_id: &str, now: &Timestamp) -> Result<RunRep
     // with no workspace configured — fails here as a whole: no step
     // executes, no approval is queued, the plan stays `approved`.
     // (Creation time already validates, but a tool can be removed or a
-    // step tampered with between approval and run.)
+    // step tampered with between approval and run.) A finished step is not
+    // run again, so its tool may be gone.
     let ws = match &deps.workspace_root {
         Some(root) => Some(Workspace::new(root)?),
         None => None,
     };
-    for step in &plan.steps {
+    for step in plan.steps.iter().filter(|s| s.status != StepStatus::Done) {
         validate_step(step, deps.registry, ws.as_ref())?;
     }
 

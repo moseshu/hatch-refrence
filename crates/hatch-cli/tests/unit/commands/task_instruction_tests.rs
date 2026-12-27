@@ -3,13 +3,11 @@
 
 use super::p1_submit_drill::{setup, sweep_detail, sweep_until};
 use super::task_driver_tests::{submit, world_dir};
-use super::task_gmail::gmail_world;
 use super::task_instruction::{of_brief, of_task};
 use super::task_orchestration_tools::format_task_status;
-use super::task_recovery_tests::gmail_run;
 use super::task_resident::ResidentWorker;
 use super::task_run_params::RunParams;
-use super::task_source::{gmail, record};
+use super::task_source::{fixture, record};
 use super::task_subtask_tests::listening;
 use crate::app::App;
 use hatch_core::time::now;
@@ -68,11 +66,10 @@ fn a_parent_looked_up_by_an_agent_tells_what_its_subtask_lacks() {
     assert!(status.contains("子任务「核对交货日期」：") && status.contains("分类失败"), "{status}");
 }
 
-/// A subtask without a source is run on an account the user names. Naming
-/// the account says nothing about what the subtask is for, and neither does
-/// an instruction given with it.
+/// A subtask without a world is run on one the user names. Naming it says
+/// nothing about what the subtask is for.
 #[test]
-fn running_a_subtask_on_an_account_keeps_its_objective() {
+fn running_a_subtask_on_a_world_keeps_its_objective() {
     let (app, _home) = setup();
     let parent = submit(
         &app,
@@ -81,34 +78,27 @@ fn running_a_subtask_on_an_account_keeps_its_objective() {
     );
     let child = DelegationStore::new(&app.db).list_for_parent(&parent).unwrap().remove(0).child_task;
     let before = RunParams::load(&app.db, &child).unwrap().unwrap();
-    let mut account = gmail_run("is:unread");
-    account.prompt = Some("只列日期".into());
-    let world = gmail_world(&account, &now()).unwrap();
     let row = TaskStore::new(&app.db).get(&child).unwrap().unwrap();
-    let run_as = gmail(&account.user_email);
-    let out = app.home.join("out");
-    let after = record(
-        &app.db, &row, Some(before.clone()), &run_as, &world, None, Some(&account), &out, &now(),
-    )
-    .unwrap()
-    .unwrap();
-    assert_eq!(after.source, "gmail");
-    let brief = of_brief(&app.db, &child, after.prompt.as_deref(), "gmail").unwrap().unwrap();
+    let (dir, out) = (world_dir(), app.home.join("out"));
+    let after = record(&app.db, &row, Some(before), &fixture(&dir), Some(&dir), &out, &now())
+        .unwrap()
+        .unwrap();
+    assert!(after.world.is_some());
+    let brief = of_brief(&app.db, &child, after.prompt.as_deref()).unwrap().unwrap();
     assert!(brief.starts_with("核对交货日期"), "{brief}");
-    for said in ["核对合同", "仅用合同原文", "只列日期"] {
+    for said in ["核对合同", "仅用合同原文"] {
         assert!(brief.contains(said), "缺少「{said}」：{brief}");
     }
 }
 
 #[test]
-fn a_stock_question_is_asked_only_when_nobody_said_anything() {
+fn a_brief_is_told_what_was_said_and_nothing_else() {
     let (app, _home) = setup();
     let db = &app.db;
     let bare = TaskStore::new(db).create("meeting-brief", "x", "drill", "", 3, None, &now()).unwrap().id;
     assert_eq!(of_task(db, &bare, None).unwrap(), None);
-    assert_eq!(of_brief(db, &bare, None, "fixture").unwrap(), None);
-    assert!(of_brief(db, &bare, None, "gmail").unwrap().unwrap().contains("最近邮件"));
-    assert_eq!(of_brief(db, &bare, Some("只列日期"), "gmail").unwrap().as_deref(), Some("只列日期"));
+    assert_eq!(of_brief(db, &bare, None).unwrap(), None);
+    assert_eq!(of_brief(db, &bare, Some("只列日期")).unwrap().as_deref(), Some("只列日期"));
 
     let world = world_dir();
     let asked = submit(
@@ -116,9 +106,8 @@ fn a_stock_question_is_asked_only_when_nobody_said_anything() {
         json!({"goal": "核对合同", "kind": "meeting-brief", "world": world.to_string_lossy(),
                "acceptance": ["列出依据"]}),
     );
-    let brief = of_brief(db, &asked, None, "gmail").unwrap().unwrap();
+    let brief = of_brief(db, &asked, None).unwrap().unwrap();
     assert!(brief.starts_with("核对合同") && brief.contains("列出依据"), "{brief}");
-    assert!(!brief.contains("最近邮件"), "{brief}");
     // The goal given again as the instruction is not said twice.
     assert_eq!(of_task(db, &asked, Some("核对合同")).unwrap().as_deref(), Some("核对合同"));
     // An instruction that only mentions the goal's words does not state it.

@@ -42,3 +42,19 @@ fn registry_replaces_a_same_named_transport() {
     assert_eq!(reg.names(), vec!["pipe"]);
     let _ = RelayOutcome::Blocked { reason: String::new() };
 }
+
+/// Nothing here can tell what an outside connector returned, so a chat that
+/// forbids any category does not get a draft made from it.
+#[test]
+fn what_a_connector_returned_counts_as_every_restricted_category() {
+    let labels = |name: &str| labels_for_tool_calls(&[name.to_string()]);
+    for tool in ["mcp_post_read_mail", "connector_wiki_search"] {
+        let found = labels(tool);
+        for kind in [ContentKind::Mail, ContentKind::OtherPeople, ContentKind::Files] {
+            assert!(found.contains(&kind), "{tool}: {found:?}");
+        }
+        assert!(!found.contains(&ContentKind::Secrets), "{tool}: {found:?}");
+    }
+    assert_eq!(labels("fs_read"), vec![ContentKind::Files]);
+    assert!(labels("web_fetch").is_empty());
+}

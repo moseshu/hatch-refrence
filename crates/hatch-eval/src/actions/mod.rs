@@ -398,7 +398,7 @@ impl ActionsWorld {
         if tasks.len() != self.tasks.len() {
             return Err(invalid("task ids repeat"));
         }
-        let builtin: BTreeSet<String> = hatch_tools::builtin::default_registry()
+        let builtin: BTreeSet<String> = hatch_office::office_registry()
             .names()
             .into_iter()
             .chain(

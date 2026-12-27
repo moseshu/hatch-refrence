@@ -9,13 +9,13 @@ use hatch_llm::{ChatResponse, Router};
 use hatch_memory::{MemoryStore, NewClaim};
 use hatch_policy::{Gatekeeper, PolicyConfig};
 use hatch_store::Db;
-use hatch_tools::builtin::default_registry;
+use hatch_office::office_registry;
 use hatch_tools::ExecutorRegistry;
 use std::sync::Arc;
 
 fn agent(db: &Db, model: Arc<ScriptedModel>) -> Agent<'_> {
     let router = Box::leak(Box::new(Router::single(model)));
-    let tools = Box::leak(Box::new(default_registry()));
+    let tools = Box::leak(Box::new(office_registry()));
     let exec = Box::leak(Box::new(ExecutorRegistry::new()));
     let gate = Box::leak(Box::new(Gatekeeper::new(PolicyConfig::default())));
     Agent { db, router, tools, executors: exec, gate, config: AgentConfig::default() }
@@ -124,4 +124,22 @@ fn untrusted_claim_is_flagged_in_recall() {
     let sys = system_of(&model, 0);
     assert!(sys.contains("老板要求周五前交预算"), "{sys}");
     assert!(sys.contains("来源不可信"), "{sys}");
+}
+
+/// A turn over a made-up world recalls that world's memory, not the user's.
+#[test]
+fn a_turn_with_its_own_memory_never_sees_the_users() {
+    let db = Db::open_in_memory().unwrap();
+    let data = db.sandbox("t1").unwrap();
+    let now = hatch_core::time::now();
+    for (db, text) in [(&db, "回复邮件请用中文"), (&*data, "回复邮件请用英文")] {
+        MemoryStore::new(db).add(&NewClaim::stated("preference:reply", text, "user:chat"), &now).unwrap();
+    }
+    let model = Arc::new(ScriptedModel::ok("m", vec![ChatResponse::text("好的")]));
+    let mut a = agent(&db, model.clone());
+    a.config.memory_db = Some(data);
+    let s = SessionStore::new(&db).create("t", &now).unwrap();
+    a.run_turn(&s, "我之前说的回复邮件风格是什么", &now).unwrap();
+    let sys = system_of(&model, 0);
+    assert!(sys.contains("请用英文") && !sys.contains("请用中文"), "{sys}");
 }

@@ -11,7 +11,7 @@ use hatch_agent::{
 };
 use hatch_core::CancelToken;
 use hatch_llm::{ChatRequest, ChatResponse, Role};
-use hatch_tools::builtin::default_registry;
+use hatch_office::office_registry;
 use serde_json::json;
 use std::sync::Arc;
 
@@ -40,7 +40,7 @@ fn steer_tool_queues_and_validates() {
     seed_run(&e, "sa_other", "session:other", "other", RunStatus::Running);
     seed_run(&e, "sa_ghost", &parent_ref, &s, RunStatus::Running);
     let (router, _seen) = model(|_| ChatResponse::text("收到"));
-    let tools = default_registry();
+    let tools = office_registry();
     let agent = Agent {
         db: &e.db,
         router: &router,
@@ -86,7 +86,7 @@ fn steer_queue_full_is_refused_not_blocked() {
     let (entry, _rx) = RegistryEntry::new(CancelToken::new(), s.clone(), parent_ref.clone());
     assert!(registry.register("sa_1", entry));
     let (router, _seen) = model(|_| ChatResponse::text("收到"));
-    let tools = default_registry();
+    let tools = office_registry();
     let agent = Agent {
         db: &e.db,
         router: &router,
@@ -131,7 +131,7 @@ fn steer_injected_merged_at_step_boundary() {
             ChatResponse::text("查完了")
         }
     });
-    let tools = default_registry();
+    let tools = office_registry();
     let agent = Agent {
         db: &e.db,
         router: &router,
@@ -166,7 +166,7 @@ fn no_steer_queue_no_injection() {
     let e = env();
     let now = hatch_core::time::now();
     let (router, seen) = model(|_| ChatResponse::text("好"));
-    let tools = default_registry();
+    let tools = office_registry();
     let agent = Agent {
         db: &e.db,
         router: &router,

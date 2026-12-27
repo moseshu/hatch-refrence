@@ -33,7 +33,7 @@ fn setup() -> (Arc<Db>, PathBuf, TempDir, Timestamp) {
 fn opts(task_id: Option<String>, now: Timestamp, kill: KillPoint) -> WorkerOpts {
     WorkerOpts {
         task_id,
-        kind: None,
+        kind: Some("meeting-brief".into()),
         lease_ttl_secs: 1,
         now_override: Some(now),
         kill,
@@ -80,7 +80,8 @@ fn worker_runs_to_completion_and_writes_brief_v1() {
     let first = run_worker(&db, &dir, out.path(), opts(None, now, KillPoint::None)).unwrap();
     assert_eq!(first.steps_done, 3, "triage + gather + artifact 一次跑完");
     assert!(first.blocked.is_none(), "不应在审批上暂停");
-    assert!(first.model_calls >= 2, "至少一次分诊 + 两次 gather 调用");
+    assert!(first.simulated_calls >= 2, "至少一次分诊 + 两次 gather 调用");
+    assert_eq!(first.model_calls, 0, "离线脚本不算模型调用");
     assert!(out.path().join("brief-v1.md").exists(), "简报应在同一轮写出");
     let store = TaskStore::new(&db);
     let task = store.get(&first.task_id).unwrap().unwrap();
@@ -161,9 +162,20 @@ fn kill_after_decision_resumes_without_redeciding() {
     .unwrap();
     // The decision was NOT re-made: only the answer call ran.
     assert_eq!(
-        report.model_calls, 1,
+        report.simulated_calls, 1,
         "恢复只应再调一次模型（回答），不重做决策"
     );
+    // Together with the decision the dead process made, the task shows as
+    // many calls as a run nobody interrupted.
+    let (whole, dir, out, now) = setup();
+    let undisturbed = run_worker(&whole, &dir, out.path(), opts(None, now, KillPoint::None)).unwrap();
+    assert_eq!(
+        units.total_simulated_calls(&task_id).unwrap(),
+        UnitStore::new(&whole).total_simulated_calls(&undisturbed.task_id).unwrap(),
+        "中断前的决策也要入账，且不重复"
+    );
+    assert_eq!(units.total_simulated_calls(&task_id).unwrap(), undisturbed.simulated_calls);
+    assert_eq!(units.total_model_calls(&task_id).unwrap(), 0);
     assert_eq!(
         count_units(&db, &task_id, "gather"),
         1,

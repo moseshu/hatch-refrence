@@ -2,8 +2,7 @@
 //! job engine (`hatch-scheduler`).
 //!
 //! `schedule_create` / `schedule_delete` never act directly: they
-//! build an approval with an immutable payload (the
-//! [`ProposeEmail`](super::actions::ProposeEmail) pattern), and the
+//! build an approval with an immutable payload, and the
 //! dispatcher decides whether it waits for the user or (under a
 //! grant) executes through the `create_job` / `delete_job`
 //! executors. `schedule_list` is a plain read.

@@ -12,6 +12,7 @@ name = "hatch"
 path = "src/main.rs"
 
 [dependencies]
+hatch-office.workspace = true
 hatch-core.workspace = true
 hatch-store.workspace = true
 hatch-llm.workspace = true

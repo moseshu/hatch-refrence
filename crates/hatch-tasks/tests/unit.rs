@@ -337,3 +337,33 @@ fn a_step_already_done_on_a_delegated_row_is_kept() {
         assert_eq!(again, steps, "{rows:?}");
     }
 }
+
+#[test]
+fn simulated_calls_are_counted_apart_from_the_budget() {
+    let (db, task_id, lease) = setup();
+    let units = UnitStore::new(&db);
+    let t = now();
+    TaskStore::new(&db).set_budget_leased(&task_id, &lease, 2, &t).unwrap();
+    units.ensure_steps(&task_id, &lease, &specs(), &t).unwrap();
+    let begin = || {
+        units
+            .begin_unit(&task_id, &lease, "triage", &calls(), &UnitContext::default(), &t)
+            .unwrap()
+            .unit_seq
+    };
+    let offline = begin();
+    units
+        .finish_simulated_unit(&task_id, &lease, offline, ExecStatus::Done, 9, 1, &t)
+        .unwrap();
+    assert_eq!(units.total_simulated_calls(&task_id).unwrap(), 9);
+    assert_eq!(units.total_model_calls(&task_id).unwrap(), 0);
+
+    // The whole budget is left for a model, and holds for it.
+    let live = begin();
+    assert!(units.reserve_model_call(&task_id, &lease, &t).unwrap());
+    assert!(units.reserve_model_call(&task_id, &lease, &t).unwrap());
+    assert!(!units.reserve_model_call(&task_id, &lease, &t).unwrap());
+    units.finish_unit(&task_id, &lease, live, ExecStatus::Done, 2, 1, &t).unwrap();
+    assert_eq!(units.total_model_calls(&task_id).unwrap(), 2);
+    assert_eq!(units.total_simulated_calls(&task_id).unwrap(), 9);
+}

@@ -21,7 +21,7 @@ use hatch_llm::{ChatResponse, Router, ToolCall};
 use hatch_plan::{pending_plan_approval, PlanApproveExecutor, PlanStep, PlanStore, RiskLevel, StepStatus};
 use hatch_policy::{ApprovalQueue, ApprovalStatus, Revised, RevisionRefusal};
 use hatch_test_support::agent::{call, Harness};
-use hatch_tools::builtin::default_registry;
+use hatch_office::office_registry;
 use hatch_tools::operation::SEPARATE_FROM_ARG;
 use hatch_tools::verification::CORRECTS_APPROVAL_ARG;
 use hatch_tools::{
@@ -58,7 +58,7 @@ impl ActionExecutor for Recording {
 
 fn harness() -> (Harness, Arc<Mutex<Vec<Value>>>) {
     let mut h = Harness::new();
-    h.tools = default_registry().with(Arc::new(ConnectorTool {
+    h.tools = office_registry().with(Arc::new(ConnectorTool {
         connector: "stock".into(),
         op: "reserve".into(),
         description: "Reserve units of stock".into(),

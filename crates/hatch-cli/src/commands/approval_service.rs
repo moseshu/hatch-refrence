@@ -15,10 +15,10 @@
 //!    bound to — a newer version invalidates it first, so no other
 //!    path can execute it either (M1 §10.2);
 //! 3. a cancelled task's approvals never execute;
-//! 4. the executor is chosen by the bound task's source — a Gmail
-//!    task sends with the Gmail sender, a fixture run lands in the
-//!    outbox whatever sender is configured and never writes a real
-//!    calendar (T02), `--dry-run` always forces the outbox;
+//! 4. the executors are the server's, or for a fixture run those of
+//!    its own made-up world, whatever is configured (T02). An action
+//!    nothing here can carry out is refused before it is decided, and
+//!    so is a `--dry-run` of one that has no stand-in;
 //! 5. the execution itself runs through [`execute_approved`], so the
 //!    idempotency ledger, the 72h TTL and the approval snapshot keep
 //!    their semantics: a second attempt reports `AlreadyDone`, a
@@ -34,22 +34,12 @@
 //! cancel windows do not apply to it the same way.
 
 use super::task_driver::is_fixture_run;
-use super::task_source::{mail_route, MailRoute};
 use crate::app::App;
-#[cfg(test)]
-use hatch_connectors::MailSender;
 use hatch_core::time::Timestamp;
 use hatch_core::{Error, Result};
 use hatch_policy::{ApprovalQueue, ApprovalStatus};
 use hatch_tasks::{Task, TaskApprovals, TaskStatus, TaskStore};
-use hatch_tools::{execute_approved, ExecOutcome};
-#[cfg(test)]
-use std::sync::Arc;
-
-/// The approval kind that writes the real Google Calendar.
-const GOOGLE_EVENT_KIND: &str = "create_google_event";
-/// The approval kind that sends mail.
-const MAIL_KIND: &str = "send_email";
+use hatch_tools::{execute_approved, ExecContext, ExecOutcome};
 
 /// What the service did. `Refused` means nothing was decided and
 /// nothing executed (the approval may have been invalidated as part
@@ -100,11 +90,12 @@ enum Guard {
 }
 
 /// The unified approval execution service. Built on `&App` because
-/// executor selection needs the app's sender configuration.
+/// executor selection needs the app's configuration.
 pub struct ApprovalService<'a> {
     app: &'a App,
+    /// One more executor, standing for whatever the server is given.
     #[cfg(test)]
-    pub(super) sender_override: Option<Arc<dyn MailSender>>,
+    pub(super) extra: Option<std::sync::Arc<dyn hatch_tools::ActionExecutor>>,
 }
 
 impl<'a> ApprovalService<'a> {
@@ -112,7 +103,7 @@ impl<'a> ApprovalService<'a> {
         Self {
             app,
             #[cfg(test)]
-            sender_override: None,
+            extra: None,
         }
     }
 
@@ -133,6 +124,11 @@ impl<'a> ApprovalService<'a> {
             Guard::Refused(reason) => return Ok(ServiceOutcome::Refused(reason)),
             Guard::Proceed(task) => task,
         };
+        // Before the decision, so an approval that cannot be carried out for
+        // now is not used up.
+        if let Some(reason) = self.not_permitted(id, task.as_deref(), dry_run, now)? {
+            return Ok(ServiceOutcome::Refused(reason));
+        }
         // Decided, revised or cancelled by someone else since it was read:
         // a refusal like the one above, not a malformed request.
         let status = match q.decide(id, true, note, now) {
@@ -150,7 +146,7 @@ impl<'a> ApprovalService<'a> {
                 status.as_str()
             )));
         }
-        self.execute_decided_with(id, task.as_deref(), dry_run, now)
+        self.execute_decided_with(id, task.as_deref(), now)
     }
 
     /// Reject a pending approval: the CLI and HTTP entry point. The inner
@@ -185,12 +181,7 @@ impl<'a> ApprovalService<'a> {
     /// Execute an already-decided approval: the worker recovery path.
     /// Only an approval in `Approved` state can be recovered this
     /// way; anything else is refused without executing.
-    pub fn execute_decided(
-        &self,
-        id: &str,
-        dry_run: bool,
-        now: &Timestamp,
-    ) -> Result<ServiceOutcome> {
+    pub fn execute_decided(&self, id: &str, now: &Timestamp) -> Result<ServiceOutcome> {
         let q = ApprovalQueue::new(&self.app.db);
         let current = q.get(id)?.status;
         if current != ApprovalStatus::Approved {
@@ -202,7 +193,7 @@ impl<'a> ApprovalService<'a> {
             Guard::Refused(reason) => return Ok(ServiceOutcome::Refused(reason)),
             Guard::Proceed(task) => task,
         };
-        self.execute_decided_with(id, task.as_deref(), dry_run, now)
+        self.execute_decided_with(id, task.as_deref(), now)
     }
 
     /// Settle every decided-but-unexecuted approval linked to a task,
@@ -223,7 +214,7 @@ impl<'a> ApprovalService<'a> {
                 .get(&link.approval_id)?
                 .status;
             if status == ApprovalStatus::Approved {
-                let outcome = self.execute_decided(&link.approval_id, false, now)?;
+                let outcome = self.execute_decided(&link.approval_id, now)?;
                 settled.push((link.approval_id, outcome));
             }
         }
@@ -261,50 +252,59 @@ impl<'a> ApprovalService<'a> {
                 "{id} 所属任务已取消，审批已失效，不会执行。"
             )));
         }
-        // The outbox covers a fixture run's mail; a real calendar has
-        // no local stand-in, so that write is refused.
-        if q.get(id)?.kind == GOOGLE_EVENT_KIND && is_fixture_run(&self.app.db, &task)? {
-            let _ = q.invalidate(id, "夹具任务不能写入真实日历", now);
-            return Ok(Guard::Refused(format!(
-                "{id} 属于夹具任务，不会写入真实日历。"
-            )));
-        }
-        // Sent from another address it would not be the mail the user
-        // approved. It stays open: naming the account settles it.
-        if q.get(id)?.kind == MAIL_KIND {
-            if let MailRoute::Unknown(how) = mail_route(&self.app.db, &task)? {
-                return Ok(Guard::Refused(format!(
-                    "{id} 所属任务没有记录以哪个账户运行，无法确认发件人，不会执行。{how}。"
-                )));
-            }
-        }
         Ok(Guard::Proceed(Some(Box::new(task))))
     }
 
-    /// Choose the executor registry by what the bound task ran as (M2):
-    /// its mail leaves through the same connector and from the same
-    /// address, see [`mail_route`]. `--dry-run` always forces the outbox,
-    /// so a dry run can never send for real.
-    fn executors_for(
+    /// The executors for an approval of `task`: a fixture run's act on its
+    /// own data, any other the server's.
+    fn executors_for(&self, task: Option<&Task>) -> Result<hatch_tools::ExecutorRegistry> {
+        let fixture = match task {
+            Some(task) if is_fixture_run(&self.app.db, task)? => Some(self.app.db.sandbox(&task.id)?),
+            _ => None,
+        };
+        let registry = match fixture {
+            Some(data) => self.app.fixture_executors(data),
+            None => self.app.executors(),
+        }
+        .map_err(|e| Error::Config(format!("执行器配置失败：{e}")))?;
+        #[cfg(test)]
+        let registry = self.extra.iter().cloned().fold(registry, hatch_tools::ExecutorRegistry::with);
+        Ok(registry)
+    }
+
+    /// Why approval `id` would not be carried out now, if so.
+    fn not_permitted(
         &self,
+        id: &str,
         task: Option<&Task>,
         dry_run: bool,
-    ) -> Result<hatch_tools::ExecutorRegistry> {
-        let config = |e: anyhow::Error| Error::Config(format!("执行器配置失败：{e}"));
-        let app_exec = |dry_run: bool| self.app.executors(dry_run).map_err(config);
-        let Some(task) = task.filter(|_| !dry_run) else {
-            return app_exec(dry_run);
+        now: &Timestamp,
+    ) -> Result<Option<String>> {
+        let fixture = match task {
+            Some(task) => is_fixture_run(&self.app.db, task)?,
+            None => false,
         };
-        match mail_route(&self.app.db, task)? {
-            MailRoute::Connector { sender, from } => {
-                #[cfg(test)]
-                let sender = self.sender_override.clone().unwrap_or(sender);
-                self.app.executors_with_sender(false, Some((sender, from))).map_err(config)
-            }
-            MailRoute::Configured => app_exec(false),
-            // The guard refused the mail of an unknown one; whatever else
-            // it asked for needs no sender.
-            MailRoute::Outbox | MailRoute::Unknown(_) => app_exec(true),
+        if dry_run && !fixture {
+            return Ok(Some(format!("审批 {id} 没有执行：这个动作会真实发生，没有可用的模拟方式；审批保持待决")));
+        }
+        let approval = ApprovalQueue::new(&self.app.db).get(id)?;
+        let Some(exec) = self.executors_for(task)?.get(&approval.kind) else {
+            return Ok(Some(format!(
+                "审批 {id} 没有执行：hatch 没有能执行「{}」的功能。审批保持待决：请拒绝它；仍需要时，启用提供这项功能的 MCP 连接器后重新提出",
+                approval.kind
+            )));
+        };
+        let ctx = ExecContext {
+            db: &self.app.db,
+            now: *now,
+            approval_id: id,
+            origin: &approval.origin,
+            cancel: None,
+        };
+        match exec.permitted(&approval.payload, &ctx) {
+            Ok(()) => Ok(None),
+            Err(Error::Denied(reason)) => Ok(Some(format!("审批 {id} 没有执行：{reason}"))),
+            Err(e) => Err(e),
         }
     }
 
@@ -312,10 +312,9 @@ impl<'a> ApprovalService<'a> {
         &self,
         id: &str,
         task: Option<&Task>,
-        dry_run: bool,
         now: &Timestamp,
     ) -> Result<ServiceOutcome> {
-        let exec = self.executors_for(task, dry_run)?;
+        let exec = self.executors_for(task)?;
         // MCP servers connect lazily. A standalone approval process (CLI,
         // HTTP API, worker recovery) has not connected them yet, so connect
         // first: the executor needs the live server to list its tools again
@@ -330,7 +329,13 @@ impl<'a> ApprovalService<'a> {
                 return Ok(ServiceOutcome::Invalidated(a.note));
             }
         }
-        match execute_approved(&self.app.db, &exec, id, now)? {
+        let outcome = match execute_approved(&self.app.db, &exec, id, now) {
+            Err(Error::Denied(reason)) => {
+                return Ok(ServiceOutcome::Refused(format!("审批 {id} 没有执行：{reason}")));
+            }
+            other => other?,
+        };
+        match outcome {
             ExecOutcome::Executed(r) => Ok(ServiceOutcome::Executed(r)),
             ExecOutcome::AlreadyDone(r) => Ok(ServiceOutcome::AlreadyDone(r)),
             ExecOutcome::Ambiguous(r) => Ok(ServiceOutcome::Ambiguous(r)),

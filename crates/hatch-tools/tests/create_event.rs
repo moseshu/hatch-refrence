@@ -9,9 +9,8 @@
 use hatch_connectors::{CalendarRepo, Event};
 use hatch_policy::{ActionClass, ApprovalQueue, ApprovalStatus, NewApproval};
 use hatch_store::Db;
-use hatch_tools::{
-    execute_approved, CreateEventExecutor, EventPayload, ExecContext, ExecOutcome, ExecutorRegistry,
-};
+use hatch_office::{CreateEventExecutor, EventPayload};
+use hatch_tools::{execute_approved, ExecContext, ExecOutcome, ExecutorRegistry};
 use std::sync::Arc;
 
 fn setup() -> (Db, ExecutorRegistry) {

@@ -3,7 +3,6 @@
 //! `artifact` (write the brief file through the `fs_write` approval
 //! gate — M1: never a direct `std::fs::write` any more).
 
-use hatch_connectors::mail::fixture::FileOutbox;
 use hatch_connectors::MailSource;
 use hatch_core::time::Timestamp;
 use hatch_core::{CancelToken, Error, Result};
@@ -16,8 +15,7 @@ use hatch_tasks::{EventLog, ExecStatus, Lease, TaskApprovals, TaskStore, UnitCal
 use hatch_tools::builtin::{add_general_tools, default_registry, GeneralTools};
 use hatch_tools::ws_exec::WritePayload;
 use hatch_tools::{
-    dispatch_call, CreateEventExecutor, ExecutorRegistry, SendEmailExecutor, ToolContext,
-    Workspace, WriteFileExecutor,
+    dispatch_call, ExecutorRegistry, ToolContext, Workspace, WriteFileExecutor,
 };
 use hatch_triage::{TriageConfig, TriageWorkflow};
 use serde_json::json;
@@ -25,9 +23,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// Step 1: run the triage workflow over the task's mailbox. The
-/// mailbox is injected (fixture world or real Gmail); the workflow
-/// itself is unchanged, so desensitization applies either way.
-/// Triage never sends real mail: its executor keeps the `FileOutbox`.
+/// mailbox is injected from the fixture world.
+/// The task reads the mail to report on it, so the run is read-only: it
+/// drafts and proposes nothing, and has no executor to act with.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_triage(
     db: &Db,
@@ -35,14 +33,9 @@ pub(crate) fn run_triage(
     source: &mut dyn MailSource,
     now: &Timestamp,
     tz: &chrono_tz::Tz,
-    out_dir: &Path,
     live_router: Option<&Router>,
 ) -> Result<hatch_triage::Receipt> {
-    let account = world.persona.email.clone();
-    let outbox = Arc::new(FileOutbox::new(out_dir, &account)?);
-    let exec = ExecutorRegistry::new()
-        .with(Arc::new(SendEmailExecutor::new(outbox.clone(), &account)))
-        .with(Arc::new(CreateEventExecutor));
+    let exec = ExecutorRegistry::new();
     let gate = Gatekeeper::new(PolicyConfig::default());
     // M1: `--live` runs triage on the real model; the default is still
     // the scripted oracle (CI makes zero real calls).
@@ -71,7 +64,14 @@ pub(crate) fn run_triage(
             approval_ttl_hours: 72,
         },
     };
-    wf.run(source, now)
+    wf.run_read_only(source, now)
+}
+
+/// The file named by the output of a finished artifact step, which reads
+/// `<what>已写入 <path>` whatever kind of task wrote it.
+pub(crate) fn written_path(output: &str) -> Option<&str> {
+    let (_, path) = output.split_once("已写入 ")?;
+    Some(path.trim()).filter(|p| !p.is_empty())
 }
 
 /// What the artifact step resolved to on this run.
@@ -114,6 +114,8 @@ pub(crate) fn run_artifact(
     out_dir: &Path,
     now: &Timestamp,
     tz: &chrono_tz::Tz,
+    // Where the mail the report is about is, see `task_source::data_of`.
+    data: &Db,
     user_email: &str,
     user_name: &str,
     // File-name stem, e.g. "brief-v" or "weekly-report-v" — the
@@ -132,7 +134,7 @@ pub(crate) fn run_artifact(
     // the approval shows and the file holds real names. Rebuilding
     // the mapping from the same database yields the same codes, so a
     // resume after a crash maps back identically.
-    let mapper = hatch_triage::desensitize::mapper_for(db, user_email, user_name)?;
+    let mapper = hatch_triage::desensitize::mapper_for(data, user_email, user_name)?;
     let expected = mapper.reverse(&gather.output);
     // The task's current plan version scopes the origin (see
     // `artifact_origin`): a resume at the same version reuses the

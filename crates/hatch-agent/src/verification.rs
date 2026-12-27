@@ -23,6 +23,9 @@ pub(crate) struct Decision {
     pub blockers: Vec<crate::verification_remediation::Blocker>,
     /// Approvals pending or approved-but-unexecuted at check time.
     pub pending: usize,
+    /// The pending approvals are all that keeps the candidate back: no
+    /// effect that already happened is waiting to be verified.
+    pub only_pending: bool,
     /// Set only together with `blocked`: the task's effects failed, and the
     /// independent grader verified the candidate as an accurate,
     /// evidence-backed report of that failure. The task is not successful,
@@ -194,7 +197,7 @@ fn fit_prior_readbacks(
     // Largest shared budget that fits.
     let (mut lo, mut hi) = (0usize, pool.iter().map(|o| o.value.as_str().map_or(0, |t| t.chars().count())).sum::<usize>());
     while lo < hi {
-        let mid = lo + (hi - lo + 1) / 2;
+        let mid = lo + (hi - lo).div_ceil(2);
         if fits(&shrink(&pool, mid)) {
             lo = mid;
         } else {
@@ -717,6 +720,7 @@ pub(crate) fn check(
     let has_unverified_approval = !unverified_approvals.is_empty();
     let enforce = VerificationMode::configured()? == VerificationMode::Enforce;
     let mut historical_direct: Vec<ReconsideredEffect> = Vec::new();
+    let mut deferred_direct = false;
     for (key, _, record) in store.records(&owner)? {
         if key.starts_with("direct:") && record.mode == VerificationMode::Enforce {
             let in_task = direct_effects.iter().any(|d| d.key.as_deref() == Some(key.as_str()));
@@ -736,6 +740,7 @@ pub(crate) fn check(
                     continue;
                 }
                 if pending > 0 {
+                    deferred_direct = true;
                     continue;
                 }
                 let contract: serde_json::Value =
@@ -992,6 +997,7 @@ pub(crate) fn check(
                 blocked: true,
                 blockers,
                 pending,
+                only_pending: false,
                 verified_failure: Some(failure),
             });
         }
@@ -1004,21 +1010,26 @@ pub(crate) fn check(
             blocked: true,
             blockers,
             pending,
+            only_pending: false,
             verified_failure: None,
         });
     }
+    let grades_semantics = !semantic_evidence.is_empty()
+        && std::env::var("HATCH_SEMANTIC_VERIFICATION").ok().as_deref() == Some("1");
     if !pending_approvals.is_empty() {
+        // Checks of what already ran wait for the approvals; until then the
+        // candidate is unverified for more than the pending actions.
+        let unverified = enforce && (total_executed > 0 || deferred_direct);
         return Ok(Decision {
             text: Some(format_pending_approvals(&pending_approvals)),
             blocked: false,
             blockers,
             pending,
+            only_pending: !unverified && !grades_semantics,
             verified_failure: None,
         });
     }
-    if !semantic_evidence.is_empty()
-        && std::env::var("HATCH_SEMANTIC_VERIFICATION").ok().as_deref() == Some("1")
-    {
+    if grades_semantics {
         let items = rubric_items(agent, input.goal)?;
         let text = semantic_grade(
             agent, input, semantic_evidence, report, items, AcceptanceEnforce::configured()?.l3, false,
@@ -1033,6 +1044,7 @@ pub(crate) fn check(
             text,
             blockers,
             pending,
+            only_pending: false,
             verified_failure: None,
         });
     }
@@ -1041,6 +1053,7 @@ pub(crate) fn check(
         blocked: false,
         blockers,
         pending,
+        only_pending: false,
         verified_failure: None,
     })
 }

@@ -53,12 +53,14 @@ fn claim_line(c: &Claim) -> String {
     format!("[{}] {} (subject {}, salience {:.2})", c.id, text, c.subject, c.salience)
 }
 
-/// Recent non-sub-agent sessions, newest first (sub-agent sessions are
-/// work logs, not conversations with the user).
+/// Recent sessions the user's memory may be learned from, newest first.
 fn recent_sessions(db: &Db, limit: usize) -> Result<Vec<String>> {
     let conn = db.conn();
     let mut st = conn
-        .prepare("SELECT id FROM sessions WHERE title NOT LIKE 'subagent:%' ORDER BY created_at DESC, rowid DESC LIMIT ?1")
+        .prepare(&format!(
+            "SELECT id FROM sessions WHERE {} ORDER BY created_at DESC, rowid DESC LIMIT ?1",
+            crate::memory_extract::extract::USER_SESSIONS
+        ))
         .db()?;
     let rows = st.query_map(params![limit as i64], |r| r.get::<_, String>(0)).db()?;
     rows.collect::<hatch_store::rusqlite::Result<Vec<_>>>().db()

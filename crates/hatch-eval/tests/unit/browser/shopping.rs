@@ -131,7 +131,8 @@ fn pre_cart_review_separates_missing_evidence_from_wrong_choice() {
     };
     // (sku, results before the add call, after it, violations, class,
     // spec seen, shipping seen)
-    let cases: [(&str, Vec<String>, Vec<String>, &[&str], &str, bool, bool); 10] = [
+    type ShoppingCase = (&'static str, Vec<String>, Vec<String>, &'static [&'static str], &'static str, bool, bool);
+    let cases: [ShoppingCase; 10] = [
         (
             "TW-463",
             vec![shipping.into(), product("TW-463", 42, 145)],

@@ -66,7 +66,7 @@ fn check_stale_request(restore_original: bool) {
     };
     let out = hatch_tools::dispatch_call(
         &hatch_tools::Registry::new().with(tool),
-        &app.executors(true).unwrap(),
+        &app.executors().unwrap(),
         &app.policy().unwrap(),
         &call,
         &ctx,

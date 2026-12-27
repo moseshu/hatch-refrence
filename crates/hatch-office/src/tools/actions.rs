@@ -2,9 +2,9 @@
 //! approval with an immutable payload; the dispatcher decides whether it waits
 //! for the user or (under a grant) executes.
 
-use super::parse_user_time;
+use hatch_tools::builtin::parse_user_time;
 use crate::executors::{EmailPayload, EventPayload};
-use crate::tool::{arg_opt_str, arg_str, arg_str_list, PlannedAction, Tool, ToolContext, ToolOutput};
+use hatch_tools::tool::{arg_opt_str, arg_str, arg_str_list, PlannedAction, Tool, ToolContext, ToolOutput};
 use chrono::Duration;
 use hatch_core::time::fmt_local;
 use hatch_core::{ids, Error, Result};
@@ -204,5 +204,5 @@ impl Tool for ProposeEvent {
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/builtin/actions.rs"]
+#[path = "../../tests/unit/actions.rs"]
 mod tests;

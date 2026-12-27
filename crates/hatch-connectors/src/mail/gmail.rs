@@ -19,7 +19,8 @@ use super::gmail_parse::{
     parse_message_list_ids, parse_read_message, parse_send_id, parse_triage_list,
 };
 use super::{MailSender, MailSource, OutgoingMail, ParsedMail};
-use hatch_core::Result;
+use crate::gws_cli::{read, GoogleAccount, GoogleService};
+use hatch_core::{Error, Result};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -63,23 +64,23 @@ impl GmailConfig {
     }
 }
 
-/// The real mailbox: `+triage` for the list, `+read` per message.
+/// The real mailbox: `+triage` for the list, `+read` per message. Mail is
+/// handed over only when the helper is signed in to `account` both before and
+/// after it was read.
 pub struct GmailMailbox {
     cfg: GmailConfig,
+    account: GoogleAccount,
     runner: Arc<dyn GmailCliRunner>,
 }
 
 impl GmailMailbox {
-    pub fn new(cfg: GmailConfig) -> Self {
-        let cli = cfg.cli.clone();
-        GmailMailbox {
-            cfg,
-            runner: Arc::new(ProcessRunner::new(cli)),
-        }
+    pub fn new(cfg: GmailConfig, account: &str) -> Self {
+        let runner = Arc::new(ProcessRunner::new(cfg.cli.clone()));
+        Self::with_runner(cfg, account, runner)
     }
 
-    pub fn with_runner(cfg: GmailConfig, runner: Arc<dyn GmailCliRunner>) -> Self {
-        GmailMailbox { cfg, runner }
+    pub fn with_runner(cfg: GmailConfig, account: &str, runner: Arc<dyn GmailCliRunner>) -> Self {
+        GmailMailbox { cfg, account: GoogleAccount::new(account, GoogleService::Gmail, runner.clone()), runner }
     }
 }
 
@@ -95,6 +96,7 @@ impl MailSource for GmailMailbox {
         if n == 0 {
             return Ok(vec![]);
         }
+        self.account.verify()?;
         let mut argv: Vec<String> = vec![
             "gmail".into(),
             "+triage".into(),
@@ -107,7 +109,7 @@ impl MailSource for GmailMailbox {
             argv.push("--query".into());
             argv.push(q.clone());
         }
-        let items = parse_triage_list(&self.runner.run(&argv, TRIAGE_TIMEOUT)?)?;
+        let items = parse_triage_list(&read(&*self.runner, &argv, TRIAGE_TIMEOUT)?)?;
         let mut mails = Vec::new();
         for item in items.into_iter().take(n) {
             let argv: Vec<String> = vec![
@@ -119,39 +121,48 @@ impl MailSource for GmailMailbox {
                 "--format".into(),
                 "json".into(),
             ];
-            let out = self.runner.run(&argv, READ_TIMEOUT)?;
+            let out = read(&*self.runner, &argv, READ_TIMEOUT)?;
             mails.push(parse_read_message(&out, &item.id)?);
         }
+        // The caller files these under this account for good.
+        self.account.verify()?;
         Ok(mails)
     }
 }
 
 /// The real sender: `+send`. Only ever constructed for a real-account
 /// task, and only ever invoked through the approval-gated
-/// `SendEmailExecutor` — an unapproved send never reaches here.
+/// `SendEmailExecutor` — an unapproved send never reaches here. Every send
+/// first checks that the helper is signed in to `account`.
 pub struct GmailSender {
+    account: GoogleAccount,
     runner: Arc<dyn GmailCliRunner>,
 }
 
 impl GmailSender {
-    pub fn new(cli: PathBuf) -> Self {
-        GmailSender {
-            runner: Arc::new(ProcessRunner::new(cli)),
-        }
+    pub fn new(cli: PathBuf, account: &str) -> Self {
+        Self::with_runner(account, Arc::new(ProcessRunner::new(cli)))
     }
 
-    pub fn with_runner(runner: Arc<dyn GmailCliRunner>) -> Self {
-        GmailSender { runner }
+    pub fn with_runner(account: &str, runner: Arc<dyn GmailCliRunner>) -> Self {
+        GmailSender { account: GoogleAccount::new(account, GoogleService::Gmail, runner.clone()), runner }
+    }
+
+    fn read_message(&self, message_id: &str) -> Result<ParsedMail> {
+        // gmail users.messages.get verifies both the provider id and SENT label.
+        let argv = ["gmail".into(), "users".into(), "messages".into(), "get".into(),
+            "--params".into(), serde_json::json!({"userId":"me", "id":message_id, "format":"raw"}).to_string()];
+        let out = read(&*self.runner, &argv, READ_TIMEOUT)?;
+        super::sent_read::parse_gmail_sent(&out, message_id)
     }
 }
 
 impl MailSender for GmailSender {
     fn read_sent(&self, message_id: &str) -> Result<ParsedMail> {
-        // gmail users.messages.get verifies both the provider id and SENT label.
-        let argv = vec!["gmail".into(), "users".into(), "messages".into(), "get".into(),
-            "--params".into(), serde_json::json!({"userId":"me", "id":message_id, "format":"raw"}).to_string()];
-        let out = self.runner.run(&argv, READ_TIMEOUT)?;
-        super::sent_read::parse_gmail_sent(&out, message_id)
+        self.account.verify()?;
+        let sent = self.read_message(message_id)?;
+        self.account.verify()?;
+        Ok(sent)
     }
 
     fn send(&self, mail: &OutgoingMail) -> Result<String> {
@@ -171,23 +182,29 @@ impl MailSender for GmailSender {
             argv.push("--from".into());
             argv.push(mail.from.clone());
         }
+        // Last, so that as little as possible lies between this and the send.
+        self.account.verify()?;
         let started_unix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        match self.runner.run(&argv, SEND_TIMEOUT) {
-            Ok(out) => Ok(parse_send_id(&out)),
-            Err(send_err) => {
-                // A failed call does not prove the mail was not sent:
-                // the helper can be killed on timeout after Gmail
-                // already accepted the message. Reconcile against the
-                // sent mailbox before declaring failure — claiming
-                // failure here invites a duplicate resend.
-                match self.reconcile_sent(mail, started_unix) {
-                    Ok(Some(id)) => Ok(id),
-                    _ => Err(send_err),
-                }
-            }
+        let unconfirmed = match self.runner.run(&argv, SEND_TIMEOUT) {
+            Ok(out) => match parse_send_id(&out) {
+                Some(id) => return Ok(id),
+                None => Error::UnknownOutcome("发信程序没有返回邮件 ID，邮件可能已经发出，请核对".into()),
+            },
+            Err(e) => e,
+        };
+        // Neither a failed call nor one without a receipt proves that the
+        // mail was not sent: the helper can be killed on timeout after Gmail
+        // already accepted the message. Reconcile against the sent mailbox
+        // before declaring failure — claiming failure here invites a
+        // duplicate resend. What cannot be looked up stays unknown, whatever
+        // the send itself reported.
+        match self.reconcile_sent(mail, started_unix) {
+            Ok(Some(id)) => Ok(id),
+            Ok(None) => Err(unconfirmed),
+            Err(why) => Err(Error::UnknownOutcome(format!("{unconfirmed}；也无法核对已发送邮件：{why}"))),
         }
     }
 }
@@ -195,13 +212,18 @@ impl MailSender for GmailSender {
 impl GmailSender {
     /// Look for this exact message in the sent mailbox: same
     /// recipients, subject and body, sent no earlier than this
-    /// attempt (with a small clock-skew allowance). Returns the
+    /// attempt. One like it that is older, or undated, may be an
+    /// earlier mail sent on purpose or this one under another clock:
+    /// that is an error, not a match. Returns the
     /// provider id when found; the caller's verification gate then
-    /// re-reads it independently as usual.
+    /// re-reads it independently as usual. The mailbox searched is the
+    /// configured account's only if the helper is signed in to it both
+    /// before and after: the login may have changed since the send.
     fn reconcile_sent(&self, mail: &OutgoingMail, started_unix: u64) -> Result<Option<String>> {
         let Some(first_to) = mail.to.first() else {
             return Ok(None);
         };
+        self.account.verify()?;
         let after = started_unix.saturating_sub(120);
         let query = format!("in:sent to:{first_to} after:{after}");
         let argv: Vec<String> = vec![
@@ -212,18 +234,33 @@ impl GmailSender {
             "--params".into(),
             serde_json::json!({"userId": "me", "q": query, "maxResults": 10}).to_string(),
         ];
-        let out = self.runner.run(&argv, READ_TIMEOUT)?;
-        for id in parse_message_list_ids(&out) {
-            let Ok(sent) = self.read_sent(&id) else {
-                continue;
+        let out = read(&*self.runner, &argv, READ_TIMEOUT)?;
+        let mut unclear = None;
+        for id in parse_message_list_ids(&out)? {
+            let sent = match self.read_message(&id) {
+                Ok(sent) => sent,
+                Err(e) => {
+                    unclear = Some(e);
+                    continue;
+                }
             };
             if sent.subject == mail.subject
                 && same_recipients(&sent.to, &mail.to)
-                && sent.body.trim() == mail.body.trim()
+                && same_text(&sent.body, &mail.body)
             {
+                if sent.sent_at.is_none_or(|at| at.timestamp() < started_unix as i64) {
+                    unclear = Some(Error::Connector("已发送邮件里有一封内容相同，但时间更早或不明，无法判断是不是这一封".into()));
+                    continue;
+                }
+                self.account.verify()?;
                 return Ok(Some(id));
             }
         }
+        // One of those could have been the mail.
+        if let Some(e) = unclear {
+            return Err(e);
+        }
+        self.account.verify()?;
         Ok(None)
     }
 }
@@ -235,6 +272,11 @@ fn normalize_addr(raw: &str) -> String {
         _ => raw,
     };
     addr.trim().to_ascii_lowercase()
+}
+
+/// Mail travels with its own line ends.
+fn same_text(a: &str, b: &str) -> bool {
+    a.replace("\r\n", "\n").trim() == b.replace("\r\n", "\n").trim()
 }
 
 fn same_recipients(a: &[String], b: &[String]) -> bool {

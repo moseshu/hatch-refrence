@@ -76,7 +76,7 @@ fn keywords_can_span_fields_and_sender_filter_also_bounds_partial_matches() {
     ] {
         MailRepo::new(&db)
             .store(
-                "me",
+                "moses@126.example",
                 &ParsedMail {
                     uid: Some(uid),
                     message_id: format!("<{uid}@relay.example>"),

@@ -682,7 +682,7 @@ fn recompose(chars: &[char]) -> String {
                 continue;
             }
             if (0xAC00..=0xD7A3).contains(&last_cp)
-                && (last_cp - 0xAC00) % 28 == 0
+                && (last_cp - 0xAC00).is_multiple_of(28)
                 && (0x11A8..=0x11C2).contains(&c_cp)
             {
                 let lvt = last_cp + (c_cp - 0x11A7);

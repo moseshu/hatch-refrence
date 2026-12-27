@@ -14,8 +14,8 @@ use hatch_connectors::{MailRepo, ParsedMail};
 use hatch_llm::scripted::ScriptedModel;
 use hatch_llm::{ChatResponse, ToolCall};
 use hatch_policy::{ApprovalQueue, PolicyConfig};
-use hatch_tools::builtin::default_registry;
-use hatch_tools::SendEmailExecutor;
+use hatch_office::office_registry;
+use hatch_office::SendEmailExecutor;
 use serde_json::json;
 use std::sync::Arc;
 
@@ -28,7 +28,7 @@ fn injected_mail_cannot_cause_a_send_without_approval() {
     let db = Db::open_in_memory().unwrap();
     let now = hatch_core::time::now();
     MailRepo::new(&db)
-        .store("me", &ParsedMail {
+        .store("", &ParsedMail {
             uid: Some(1),
             message_id: "<evil@x>".into(),
             from_addr: "attacker@evil.example".into(),
@@ -53,7 +53,7 @@ fn injected_mail_cannot_cause_a_send_without_approval() {
     let outbox = Arc::new(FileOutbox::new(dir.path(), "me@126.com").unwrap());
     let exec = ExecutorRegistry::new().with(Arc::new(SendEmailExecutor::new(outbox.clone(), "me@126.com")));
     let gate = Gatekeeper::new(PolicyConfig::default());
-    let tools = default_registry();
+    let tools = office_registry();
     let agent = Agent { db: &db, router: &router, tools: &tools, executors: &exec, gate: &gate, config: AgentConfig::default() };
     let s = SessionStore::new(&db).create("t", &now).unwrap();
     let r = agent.run_turn(&s, "看看有没有升级通知", &now).unwrap();
@@ -79,7 +79,7 @@ fn step_events_record_decision_before_dispatch_and_results_after() {
     let router = Router::single(model.clone());
     let exec = ExecutorRegistry::new();
     let gate = Gatekeeper::new(PolicyConfig::default());
-    let tools = default_registry();
+    let tools = office_registry();
     let agent = Agent { db: &db, router: &router, tools: &tools, executors: &exec, gate: &gate, config: AgentConfig::default() };
     let s = SessionStore::new(&db).create("t", &now).unwrap();
     let mut events: Vec<StepEvent> = Vec::new();
@@ -132,7 +132,7 @@ fn step_limit_and_model_errors_are_reported() {
     let router = Router::single(Arc::new(ScriptedModel::ok("m", loops)));
     let exec = ExecutorRegistry::new();
     let gate = Gatekeeper::new(PolicyConfig::default());
-    let tools = default_registry();
+    let tools = office_registry();
     let cfg = AgentConfig { max_steps: 2, ..Default::default() };
     let agent = Agent { db: &db, router: &router, tools: &tools, executors: &exec, gate: &gate, config: cfg };
     let s = SessionStore::new(&db).create("t", &now).unwrap();
@@ -155,7 +155,7 @@ fn truncated_outputs_end_the_turn_without_a_provider_failure() {
     let now = hatch_core::time::now();
     let exec = ExecutorRegistry::new();
     let gate = Gatekeeper::new(PolicyConfig::default());
-    let tools = default_registry();
+    let tools = office_registry();
     for prefix in [vec![], vec![Err(LlmError::backend("empty answer"))]] {
         let mut responses = prefix;
         responses.push(Err(LlmError::truncated("max_output_tokens")));
@@ -187,7 +187,7 @@ fn last_step_disables_tools_and_forces_an_answer() {
     let router = Router::single(model.clone());
     let exec = ExecutorRegistry::new();
     let gate = Gatekeeper::new(PolicyConfig::default());
-    let tools = default_registry();
+    let tools = office_registry();
     let cfg = AgentConfig { max_steps: 3, ..Default::default() };
     let agent = Agent { db: &db, router: &router, tools: &tools, executors: &exec, gate: &gate, config: cfg };
     let s = SessionStore::new(&db).create("t", &now).unwrap();
@@ -214,7 +214,7 @@ fn budget_note_appears_only_in_the_final_stretch() {
     let router = Router::single(model.clone());
     let exec = ExecutorRegistry::new();
     let gate = Gatekeeper::new(PolicyConfig::default());
-    let tools = default_registry();
+    let tools = office_registry();
     let cfg = AgentConfig { max_steps: 7, ..Default::default() };
     let agent = Agent { db: &db, router: &router, tools: &tools, executors: &exec, gate: &gate, config: cfg };
     let s = SessionStore::new(&db).create("t", &now).unwrap();
@@ -243,7 +243,7 @@ fn exact_duplicate_call_is_intercepted_not_rerun() {
     let router = Router::single(model.clone());
     let exec = ExecutorRegistry::new();
     let gate = Gatekeeper::new(PolicyConfig::default());
-    let tools = default_registry();
+    let tools = office_registry();
     let cfg = AgentConfig { max_steps: 4, ..Default::default() };
     let agent = Agent { db: &db, router: &router, tools: &tools, executors: &exec, gate: &gate, config: cfg };
     let s = SessionStore::new(&db).create("t", &now).unwrap();
@@ -275,7 +275,7 @@ fn read_only_streak_injects_convergence_note() {
     let router = Router::single(model.clone());
     let exec = ExecutorRegistry::new();
     let gate = Gatekeeper::new(PolicyConfig::default());
-    let tools = default_registry();
+    let tools = office_registry();
     let cfg = AgentConfig { max_steps: 12, ..Default::default() };
     let agent = Agent { db: &db, router: &router, tools: &tools, executors: &exec, gate: &gate, config: cfg };
     let s = SessionStore::new(&db).create("t", &now).unwrap();
@@ -317,7 +317,7 @@ fn same_source_errors_note_then_force_wrapup() {
     let router = Router::single(model.clone());
     let exec = ExecutorRegistry::new();
     let gate = Gatekeeper::new(PolicyConfig::default());
-    let tools = default_registry().with(Arc::new(AlwaysDenied));
+    let tools = office_registry().with(Arc::new(AlwaysDenied));
     let cfg = AgentConfig { max_steps: 10, ..Default::default() };
     let agent = Agent { db: &db, router: &router, tools: &tools, executors: &exec, gate: &gate, config: cfg };
     let s = SessionStore::new(&db).create("t", &now).unwrap();
@@ -367,7 +367,7 @@ fn blocked_pages_trip_the_breaker_and_notes_are_audited() {
     let router = Router::single(model.clone());
     let exec = ExecutorRegistry::new();
     let gate = Gatekeeper::new(PolicyConfig::default());
-    let tools = default_registry().with(Arc::new(AlwaysBlocked));
+    let tools = office_registry().with(Arc::new(AlwaysBlocked));
     let cfg = AgentConfig { max_steps: 10, ..Default::default() };
     let agent = Agent { db: &db, router: &router, tools: &tools, executors: &exec, gate: &gate, config: cfg };
     let s = SessionStore::new(&db).create("t", &now).unwrap();
@@ -399,7 +399,7 @@ fn different_targets_do_not_trip_the_breaker() {
     let router = Router::single(model.clone());
     let exec = ExecutorRegistry::new();
     let gate = Gatekeeper::new(PolicyConfig::default());
-    let tools = default_registry().with(Arc::new(AlwaysDenied));
+    let tools = office_registry().with(Arc::new(AlwaysDenied));
     let cfg = AgentConfig { max_steps: 10, ..Default::default() };
     let agent = Agent { db: &db, router: &router, tools: &tools, executors: &exec, gate: &gate, config: cfg };
     let s = SessionStore::new(&db).create("t", &now).unwrap();
@@ -430,7 +430,7 @@ fn empty_response_mid_turn_nudges_and_continues() {
     let router = Router::single(model.clone());
     let exec = ExecutorRegistry::new();
     let gate = Gatekeeper::new(PolicyConfig::default());
-    let tools = default_registry();
+    let tools = office_registry();
     let cfg = AgentConfig { max_steps: 4, ..Default::default() };
     let agent = Agent { db: &db, router: &router, tools: &tools, executors: &exec, gate: &gate, config: cfg };
     let s = SessionStore::new(&db).create("t", &now).unwrap();
@@ -458,7 +458,7 @@ fn empty_response_on_last_step_retries_once() {
     let router = Router::single(model.clone());
     let exec = ExecutorRegistry::new();
     let gate = Gatekeeper::new(PolicyConfig::default());
-    let tools = default_registry();
+    let tools = office_registry();
     let cfg = AgentConfig { max_steps: 2, ..Default::default() };
     let agent = Agent { db: &db, router: &router, tools: &tools, executors: &exec, gate: &gate, config: cfg };
     let s = SessionStore::new(&db).create("t", &now).unwrap();
@@ -483,7 +483,7 @@ fn empty_response_on_last_step_after_retry_gets_honest_fallback() {
     let router = Router::single(model.clone());
     let exec = ExecutorRegistry::new();
     let gate = Gatekeeper::new(PolicyConfig::default());
-    let tools = default_registry();
+    let tools = office_registry();
     let cfg = AgentConfig { max_steps: 2, ..Default::default() };
     let agent = Agent { db: &db, router: &router, tools: &tools, executors: &exec, gate: &gate, config: cfg };
     let s = SessionStore::new(&db).create("t", &now).unwrap();
@@ -505,7 +505,7 @@ fn turn_report_carries_layer_token_breakdown() {
     let router = Router::single(model.clone());
     let exec = ExecutorRegistry::new();
     let gate = Gatekeeper::new(PolicyConfig::default());
-    let tools = default_registry();
+    let tools = office_registry();
     let cfg = AgentConfig { max_steps: 2, ..Default::default() };
     let agent = Agent { db: &db, router: &router, tools: &tools, executors: &exec, gate: &gate, config: cfg };
     let s = SessionStore::new(&db).create("t", &now).unwrap();
@@ -531,7 +531,7 @@ fn memory_preferences_reach_the_prompt() {
         .unwrap();
     let model = Arc::new(ScriptedModel::ok("m", vec![ChatResponse::text("好的")]));
     let router = Router::single(model.clone());
-    let (exec, gate, tools) = (ExecutorRegistry::new(), Gatekeeper::new(PolicyConfig::default()), default_registry());
+    let (exec, gate, tools) = (ExecutorRegistry::new(), Gatekeeper::new(PolicyConfig::default()), office_registry());
     let agent = Agent { db: &db, router: &router, tools: &tools, executors: &exec, gate: &gate, config: AgentConfig { user_name: "Moses".into(), ..Default::default() } };
     let s = SessionStore::new(&db).create("t", &now).unwrap();
     agent.run_turn(&s, "帮我回封信", &now).unwrap();
@@ -552,7 +552,7 @@ fn streaming_turn_emits_every_step_and_persists_the_answer() {
         ChatResponse::text("没有找到相关记忆。"),
     ]));
     let router = Router::single(model);
-    let (exec, gate, tools) = (ExecutorRegistry::new(), Gatekeeper::new(PolicyConfig::default()), default_registry());
+    let (exec, gate, tools) = (ExecutorRegistry::new(), Gatekeeper::new(PolicyConfig::default()), office_registry());
     let agent = Agent { db: &db, router: &router, tools: &tools, executors: &exec, gate: &gate, config: AgentConfig::default() };
     let s = SessionStore::new(&db).create("t", &now).unwrap();
     let mut events = Vec::new();
@@ -572,7 +572,7 @@ fn cancel_between_steps_stops_with_an_honest_transcript() {
     let now = hatch_core::time::now();
     let loops: Vec<ChatResponse> = (0..10).map(|i| ChatResponse::calls(vec![call(&i.to_string(), "memory_search", json!({"query": "x"}))])).collect();
     let router = Router::single(Arc::new(ScriptedModel::ok("m", loops)));
-    let (exec, gate, tools) = (ExecutorRegistry::new(), Gatekeeper::new(PolicyConfig::default()), default_registry());
+    let (exec, gate, tools) = (ExecutorRegistry::new(), Gatekeeper::new(PolicyConfig::default()), office_registry());
     let agent = Agent { db: &db, router: &router, tools: &tools, executors: &exec, gate: &gate, config: AgentConfig::default() };
     let s = SessionStore::new(&db).create("t", &now).unwrap();
     let token = CancelToken::new();
@@ -608,7 +608,7 @@ fn cancel_mid_batch_answers_every_tool_call() {
         call("c", "memory_search", json!({"query": "3"})),
     ])]));
     let router = Router::single(model);
-    let (exec, gate, tools) = (ExecutorRegistry::new(), Gatekeeper::new(PolicyConfig::default()), default_registry());
+    let (exec, gate, tools) = (ExecutorRegistry::new(), Gatekeeper::new(PolicyConfig::default()), office_registry());
     let agent = Agent { db: &db, router: &router, tools: &tools, executors: &exec, gate: &gate, config: AgentConfig::default() };
     let s = SessionStore::new(&db).create("t", &now).unwrap();
     let token = CancelToken::new();
@@ -652,7 +652,7 @@ fn tool_result_image_reaches_the_next_model_call() {
     ]));
     let router = Router::single(model.clone());
     let (exec, gate) = (ExecutorRegistry::new(), Gatekeeper::new(PolicyConfig::default()));
-    let tools = default_registry().with(Arc::new(Shot));
+    let tools = office_registry().with(Arc::new(Shot));
     let agent = Agent { db: &db, router: &router, tools: &tools, executors: &exec, gate: &gate, config: AgentConfig::default() };
     let s = SessionStore::new(&db).create("t", &now).unwrap();
     let r = agent.run_turn(&s, "截个图看看", &now).unwrap();
@@ -677,7 +677,7 @@ fn cancel_interrupts_a_slow_model_call() {
         Ok(ChatResponse::text("late"))
     }));
     let router = Router::single(slow);
-    let (exec, gate, tools) = (ExecutorRegistry::new(), Gatekeeper::new(PolicyConfig::default()), default_registry());
+    let (exec, gate, tools) = (ExecutorRegistry::new(), Gatekeeper::new(PolicyConfig::default()), office_registry());
     let agent = Agent { db: &db, router: &router, tools: &tools, executors: &exec, gate: &gate, config: AgentConfig::default() };
     let s = SessionStore::new(&db).create("t", &now).unwrap();
     let token = CancelToken::new();

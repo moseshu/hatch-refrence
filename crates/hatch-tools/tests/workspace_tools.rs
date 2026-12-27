@@ -110,7 +110,6 @@ fn edit_executes_immediately_with_diff_and_checkpoint() {
     assert_eq!(std::fs::read_to_string(e.dir.path().join("config/settings.ini")).unwrap(), "name = demo\ntimeout = 30\n");
 }
 
-#[test]
 /// Under ActNotify the write executes at dispatch, so there is no
 /// queue window for the file to change in — but the executor still
 /// refuses a write whose base hash no longer matches the file (the

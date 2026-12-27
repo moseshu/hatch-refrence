@@ -16,7 +16,8 @@ use hatch_plan::acceptance::AcceptanceItem;
 use hatch_plan::plan::{PlanStep, RiskLevel, StepStatus};
 use hatch_plan::PlanStore;
 use hatch_policy::{ActionClass, ApprovalQueue, NewApproval};
-use hatch_tools::builtin::{add_general_tools, default_registry, GeneralTools};
+use hatch_office::office_registry;
+use hatch_tools::builtin::{add_general_tools, GeneralTools};
 use hatch_tools::verification::{EffectContract, EvidenceCheck, Layer, Verdict};
 use hatch_tools::{execute_approved, ActionExecutor, ExecContext, ExecOutcome, ExecutorRegistry, WriteFileExecutor};
 use serde_json::{json, Value};
@@ -175,7 +176,7 @@ impl ActionExecutor for StubFetch {
 fn harness(observe_fields: bool) -> Harness {
     let mut h = Harness::new();
     h.tools = add_general_tools(
-        default_registry(),
+        office_registry(),
         &GeneralTools {
             workspace: None,
             web_fetch: true,

@@ -8,8 +8,8 @@ use hatch_plan::{
 use hatch_connectors::mail::fixture::FileOutbox;
 use hatch_policy::{ApprovalQueue, ApprovalStatus, Gatekeeper, PolicyConfig};
 use hatch_store::{params, Db};
-use hatch_tools::builtin::default_registry;
-use hatch_tools::executors::{CreateEventExecutor, SendEmailExecutor};
+use hatch_office::office_registry;
+use hatch_office::{CreateEventExecutor, SendEmailExecutor};
 use hatch_tools::{ExecutorRegistry, Registry};
 use serde_json::json;
 use std::sync::Arc;
@@ -52,7 +52,7 @@ fn env() -> Env {
         outbox,
         _dir: dir,
         gate: Gatekeeper::new(PolicyConfig::default()),
-        reg: default_registry(),
+        reg: office_registry(),
     }
 }
 

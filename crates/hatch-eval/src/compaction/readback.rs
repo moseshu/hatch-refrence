@@ -120,7 +120,7 @@ pub fn run(dir: &Path, mode: CpMode<'_>) -> Result<ReadbackReport> {
                 .iter()
                 .map(|case| {
                     let value = case.answer_visible.then_some(case.expected.as_str());
-                    ChatResponse::text(&json!({ "value": value }).to_string())
+                    ChatResponse::text(json!({ "value": value }).to_string())
                 })
                 .collect();
             scripted_router =

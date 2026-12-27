@@ -7,9 +7,8 @@
 use hatch_core::time::now;
 use hatch_policy::{ActionClass, ApprovalQueue, NewApproval};
 use hatch_store::Db;
-use hatch_tools::{
-    execute_approved, CreateEventExecutor, EventPayload, ExecutorRegistry,
-};
+use hatch_office::{CreateEventExecutor, EventPayload};
+use hatch_tools::{execute_approved, ExecutorRegistry};
 use std::sync::Arc;
 
 fn local_payload() -> EventPayload {

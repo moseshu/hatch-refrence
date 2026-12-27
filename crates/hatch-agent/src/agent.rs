@@ -43,6 +43,13 @@ use hatch_tools::{
 
 type ModelResponseObserver<'a> = dyn FnMut(usize, &ChatRequest) + 'a;
 
+enum TurnEntry<'a, 'b> {
+    Continue(Option<&'a TurnContinuation>),
+    Review(TurnIntentReview<'a>),
+    Observe(&'a mut ModelResponseObserver<'b>),
+    Task(&'a mut TaskEvidence),
+}
+
 pub struct Agent<'a> {
     pub db: &'a Db,
     pub router: &'a Router,
@@ -323,9 +330,7 @@ impl ApprovalHandoff {
     /// state. Skips `meta` entirely when this `origin` has no executed
     /// `BrowserSubmit` approvals.
     fn load_persisted_for_turn(
-        db: &Db,
-        router: &Router,
-        reserved_calls: u64,
+        agent: &Agent<'_>,
         session: &str,
         origin: &str,
         input: &str,
@@ -333,6 +338,7 @@ impl ApprovalHandoff {
         cancel: &CancelToken,
         report: &mut TurnReport,
     ) -> Result<PersistedLookup> {
+        let db = agent.db;
         let has_executed_browser_submit: bool = db
             .conn()
             .query_row(
@@ -411,7 +417,7 @@ impl ApprovalHandoff {
         if candidates.is_empty() {
             return Ok(PersistedLookup::None);
         }
-        classify_resume_task(router, reserved_calls, input, &candidates, cancel, report)
+        classify_resume_task(agent.router, agent.config.reserved_model_calls, input, &candidates, cancel, report)
     }
 
     fn demote_reads_to_prior(&mut self) {
@@ -515,6 +521,10 @@ impl ApprovalHandoff {
 }
 
 impl<'a> Agent<'a> {
+    pub(crate) fn memory_db(&self) -> &Db {
+        self.config.memory_db.as_deref().unwrap_or(self.db)
+    }
+
     fn layers(
         &self,
         query: &str,
@@ -525,7 +535,7 @@ impl<'a> Agent<'a> {
         skill_catalog: Option<&str>,
     ) -> Result<Layers> {
         let mem = MemoryStore::with_ranking(
-            self.db,
+            self.memory_db(),
             hatch_memory::RankingConfig::from_days(self.config.salience_half_life_days),
         );
         let (profile, mut recalled) = memory_context(&mem, query, now, self.config.recall);
@@ -677,7 +687,7 @@ impl<'a> Agent<'a> {
         opts: RunOptions<'_>,
         continuation: Option<&TurnContinuation>,
     ) -> Result<TurnReport> {
-        self.run_inner(session, input, now, opts, continuation, None, None, None)
+        self.run_inner(session, input, now, opts, TurnEntry::Continue(continuation))
     }
 
     /// Run with an injected L0 reviewer and optional prior user intent.
@@ -689,7 +699,7 @@ impl<'a> Agent<'a> {
         opts: RunOptions<'_>,
         review: TurnIntentReview<'_>,
     ) -> Result<TurnReport> {
-        self.run_inner(session, input, now, opts, None, Some(review), None, None)
+        self.run_inner(session, input, now, opts, TurnEntry::Review(review))
     }
 
     /// Observe the request that received a response, before its tool calls
@@ -702,7 +712,7 @@ impl<'a> Agent<'a> {
         opts: RunOptions<'_>,
         observer: &mut ModelResponseObserver<'_>,
     ) -> Result<TurnReport> {
-        self.run_inner(session, input, now, opts, None, None, Some(observer), None)
+        self.run_inner(session, input, now, opts, TurnEntry::Observe(observer))
     }
 
     /// Run one turn of a task whose caller controls approval resumption.
@@ -715,7 +725,7 @@ impl<'a> Agent<'a> {
         opts: RunOptions<'_>,
         task: &mut TaskEvidence,
     ) -> Result<TurnReport> {
-        self.run_inner(session, input, now, opts, None, None, None, Some(task))
+        self.run_inner(session, input, now, opts, TurnEntry::Task(task))
     }
 
     fn run_inner(
@@ -724,11 +734,14 @@ impl<'a> Agent<'a> {
         input: &str,
         now: &Timestamp,
         opts: RunOptions<'_>,
-        continuation: Option<&TurnContinuation>,
-        intent_review: Option<TurnIntentReview<'_>>,
-        mut on_model_response: Option<&mut ModelResponseObserver<'_>>,
-        mut task: Option<&mut TaskEvidence>,
+        entry: TurnEntry<'_, '_>,
     ) -> Result<TurnReport> {
+        let (continuation, intent_review, mut on_model_response, mut task) = match entry {
+            TurnEntry::Continue(saved) => (saved, None, None, None),
+            TurnEntry::Review(review) => (None, Some(review), None, None),
+            TurnEntry::Observe(observer) => (None, None, Some(observer), None),
+            TurnEntry::Task(task) => (None, None, None, Some(task)),
+        };
         let mut report = TurnReport::default();
         let expected_origin = self
             .config
@@ -740,9 +753,7 @@ impl<'a> Agent<'a> {
             Some(t) => t.0.take(),
             None if verification_mode == hatch_plan::verification::VerificationMode::Off => None,
             None => match ApprovalHandoff::load_persisted_for_turn(
-                self.db,
-                self.router,
-                self.config.reserved_model_calls,
+                self,
                 session,
                 &expected_origin,
                 input,
@@ -888,7 +899,7 @@ impl<'a> Agent<'a> {
         // P3: nightly synthesis — read once per turn, before the step
         // loop, so the stable prefix cannot change mid-turn. A read
         // failure means "no synthesis", never a failed turn.
-        let synthesis = hatch_memory::load_synthesis(self.db).ok().flatten();
+        let synthesis = hatch_memory::load_synthesis(self.memory_db()).ok().flatten();
         let budget = self.config.effective_budget();
         let skill_catalog = self
             .tools
@@ -911,7 +922,7 @@ impl<'a> Agent<'a> {
             self.config.reanchor_every,
         ) {
             crate::turn_plan::PlanBinding::Unbound => (None, None),
-            crate::turn_plan::PlanBinding::Bound(p) => (Some(p), None),
+            crate::turn_plan::PlanBinding::Bound(p) => (Some(*p), None),
             crate::turn_plan::PlanBinding::Invalid(why) => (None, Some(why)),
         };
         // §3.4: measure the stable prefix before deciding on compaction.
@@ -1507,6 +1518,9 @@ impl<'a> Agent<'a> {
                         "verified_failure",
                         &clip(failure, 500),
                     );
+                }
+                if decision.only_pending && !candidate.trim().is_empty() {
+                    report.withheld = Some(candidate.clone());
                 }
                 let text = decision.text.unwrap_or_else(|| candidate.clone());
                 if let Some(sink) = on_delta.as_mut() {

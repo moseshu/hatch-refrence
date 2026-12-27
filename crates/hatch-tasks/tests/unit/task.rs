@@ -33,6 +33,7 @@ fn blocked_kind_roundtrip() {
         BlockedKind::Children,
         BlockedKind::Model,
         BlockedKind::Confirm,
+        BlockedKind::Connection,
     ] {
         assert_eq!(BlockedKind::parse(k.as_str()), k);
     }

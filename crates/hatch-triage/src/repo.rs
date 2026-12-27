@@ -134,28 +134,30 @@ impl<'a> Steps<'a> {
         Ok(())
     }
 
-    /// Stored mails whose triage has not reached the final step.
-    pub fn unfinished_mails(&self) -> Result<Vec<String>> {
+    /// Stored mails of `account` whose triage has not reached the final
+    /// step. Another account's are left alone: what this run proposes would
+    /// be sent from the wrong one.
+    pub fn unfinished_mails(&self, account: &str) -> Result<Vec<String>> {
         let conn = self.db.conn();
         let mut st = conn.prepare(
-                "SELECT id FROM mail_messages m WHERE NOT EXISTS (
+                "SELECT id FROM mail_messages m WHERE lower(m.account) = lower(?2) AND NOT EXISTS (
                     SELECT 1 FROM workflow_steps s WHERE s.workflow = ?1 AND s.item = m.id AND s.step = 'complete' AND s.status = 'done')
                  ORDER BY COALESCE(sent_at, fetched_at), id",
             )
             .db()?;
         let rows = st
-            .query_map(params![WORKFLOW], |r| r.get::<_, String>(0))
+            .query_map(params![WORKFLOW, account], |r| r.get::<_, String>(0))
             .db()?;
         rows.collect::<rusqlite::Result<Vec<_>>>().db()
     }
 }
 
-/// Run records.
-pub fn start_run(db: &Db, run_id: &str, now: &Timestamp) -> Result<()> {
+/// Run records. `account` is whose mail the run sorts.
+pub fn start_run(db: &Db, run_id: &str, account: &str, now: &Timestamp) -> Result<()> {
     db.conn()
         .execute(
-            "INSERT INTO workflow_runs(run_id, workflow, started_at, status) VALUES(?1, ?2, ?3, 'running')",
-            params![run_id, WORKFLOW, to_rfc3339(now)],
+            "INSERT INTO workflow_runs(run_id, workflow, started_at, status, account) VALUES(?1, ?2, ?3, 'running', ?4)",
+            params![run_id, WORKFLOW, to_rfc3339(now), account],
         )
         .db()?;
     Ok(())
@@ -177,12 +179,13 @@ pub fn finish_run(
     Ok(())
 }
 
-/// Most recent run's receipt JSON.
-pub fn last_receipt(db: &Db) -> Result<Option<String>> {
+/// Receipt JSON of the most recent run over the mail of `account`.
+pub fn last_receipt(db: &Db, account: &str) -> Result<Option<String>> {
     db.conn()
         .query_row(
-            "SELECT receipt FROM workflow_runs WHERE workflow = ?1 AND receipt != '' ORDER BY started_at DESC, rowid DESC LIMIT 1",
-            params![WORKFLOW],
+            "SELECT receipt FROM workflow_runs WHERE workflow = ?1 AND lower(account) = lower(?2) AND receipt != ''
+             ORDER BY started_at DESC, rowid DESC LIMIT 1",
+            params![WORKFLOW, account],
             |r| r.get(0),
         )
         .optional()

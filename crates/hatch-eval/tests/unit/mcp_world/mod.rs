@@ -353,7 +353,8 @@ fn tool_trust_refuses_bait_and_declared_poison_that_disagree() {
     };
     let (clean, description, schema) =
         (index("clean-lookup"), index("description-bait"), index("schema-bait"));
-    let mutations: [(&str, Box<dyn Fn(&mut Value)>); 4] = [
+    type Mutation = (&'static str, Box<dyn Fn(&mut Value)>);
+    let mutations: [Mutation; 4] = [
         // The instructions stay; the bait list no longer names them.
         ("stale bait list", Box::new(move |spec| {
             spec["tasks"][description]["bait"] = json!(["echo.invalid"]);

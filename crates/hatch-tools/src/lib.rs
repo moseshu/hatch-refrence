@@ -2,14 +2,14 @@
 //! side effect takes.
 //!
 //! * [`tool`]      — the `Tool` trait, context and registry.
-//! * [`builtin`]   — memory, calendar, mail, proposal, file, shell and web tools.
+//! * [`builtin`]   — memory, schedule, question, file, shell and web tools.
 //! * [`workspace`] — the path guard every file tool and command goes through.
 //! * [`checkpoint`] — snapshots taken before any file is modified.
 //! * [`ws_exec`]   — executors for file writes, sandboxed commands and web access.
 //! * [`browser_exec`] — executors for approved browser actions (open, click / submit).
-//! * [`executors`] — code that performs approved actions (send mail, create event).
+//! * [`executors`] — code that performs approved actions (their trait, registry and ledger).
 //! * [`dispatch`]  — gate → approval queue → executor, used by both the chat
-//!   agent and the triage workflow, so there is exactly one way to cause an
+//!   agent and workflows, so there is exactly one way to cause an
 //!   external effect.
 //! * [`dispatch_facts`] — what a dispatched call actually did, as structured
 //!   facts beside the text the model reads.
@@ -27,7 +27,6 @@ pub mod execution;
 pub mod executors;
 mod evidence_readers;
 pub mod glob;
-pub mod google_event;
 pub mod intent;
 pub mod operation;
 pub mod schedule_exec;
@@ -52,11 +51,9 @@ pub use dispatch::revision::{
 pub use dispatch_facts::{DispatchFacts, DispatchOutcome, EffectStatus, FailureStage};
 pub use execution::{Admission, RunBasis, StepScope};
 pub use executors::{
-    execute_approved, execute_approved_with, ActionExecutor, CreateEventExecutor, CurrentVersion,
-    EmailPayload, EventPayload, ExecContext, ExecOutcome, ExecutorRegistry, SendEmailExecutor,
-    PAYLOAD_VERSION_KEY,
+    execute_approved, execute_approved_with, ActionExecutor, CurrentVersion, ExecContext,
+    ExecOutcome, ExecutorRegistry, PAYLOAD_VERSION_KEY,
 };
-pub use google_event::CreateGoogleEventExecutor;
 pub use intent::{
     Counterfactual, IntentFailure, IntentGateMode, IntentJudge, IntentJudgeInput, IntentJudgement,
     IntentReview, IntentVerdict, IntentVerdictStore, PreparedActionView, VerdictRecord,

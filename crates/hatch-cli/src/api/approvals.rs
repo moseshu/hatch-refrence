@@ -51,8 +51,8 @@ pub fn show(ctx: &ApiCtx, id: &str) -> Result<(u16, Value), ApiError> {
 /// `POST /v1/approvals/{id}/approve` — body `{"note"?, "dry_run"?}`.
 /// Approves and executes; the outcome tells the client what happened.
 /// Runs through the shared [`ApprovalService`], so the HTTP path
-/// gets the same plan-version check, cancellation guard and Gmail
-/// sender selection as the CLI. A successful decision wakes the
+/// gets the same plan-version check, cancellation guard and executor
+/// selection as the CLI. A successful decision wakes the
 /// resident worker: the task the approval waited on can continue
 /// without a manual `task run`.
 pub fn approve(ctx: &ApiCtx, req: &HttpRequest, id: &str) -> Result<(u16, Value), ApiError> {

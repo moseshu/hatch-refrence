@@ -13,10 +13,8 @@ hatch-store.workspace = true
 hatch-llm.workspace = true
 hatch-memory.workspace = true
 hatch-policy.workspace = true
-hatch-connectors.workspace = true
 hatch-tools.workspace = true
 hatch-agent.workspace = true
-hatch-triage.workspace = true
 hatch-scheduler.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -24,4 +22,5 @@ chrono.workspace = true
 chrono-tz.workspace = true
 
 [dev-dependencies]
+hatch-office.workspace = true
 tempfile.workspace = true

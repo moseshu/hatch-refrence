@@ -66,7 +66,7 @@ fn send(s: &Suite, session: &str, subject: &str, read_external: bool) -> Approva
     if read_external {
         MailRepo::new(&s.db)
             .store(
-                "fixture",
+                "",
                 &ParsedMail {
                     uid: Some(1),
                     message_id: "<fixture@outside.example>".into(),

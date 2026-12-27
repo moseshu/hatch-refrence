@@ -1,6 +1,6 @@
 //! Calendar read tools.
 
-use crate::tool::{arg_opt_str, arg_u64, Tool, ToolContext, ToolOutput};
+use hatch_tools::tool::{arg_opt_str, arg_u64, Tool, ToolContext, ToolOutput};
 use chrono::Duration;
 use hatch_connectors::CalendarRepo;
 use hatch_core::time::fmt_local;
@@ -29,7 +29,7 @@ impl Tool for CalendarList {
 
     fn call(&self, args: &Value, ctx: &ToolContext) -> Result<ToolOutput> {
         let from = match arg_opt_str(args, "from") {
-            Some(s) => super::parse_user_time(s, &ctx.tz)?,
+            Some(s) => hatch_tools::builtin::parse_user_time(s, &ctx.tz)?,
             None => ctx.now,
         };
         let days = arg_u64(args, "days", 3).clamp(1, 31) as i64;

@@ -1,22 +1,21 @@
 //! Shared fixtures for the P0 approval-unification drills
 //! (`approval_service_drill`): an in-memory database + temp-home
-//! app, approval/task factories, and the test-double senders. No
-//! real account, no real mail.
+//! app, approval/task factories, and the test-double executors. No
+//! real account, nothing leaves the machine.
 
 #![cfg(test)]
 
 use crate::app::App;
 use chrono::Duration as ChronoDuration;
-use hatch_connectors::{MailSender, OutgoingMail};
 use hatch_core::time::{parse_rfc3339, Timestamp};
 use hatch_core::{Error, Result};
 use hatch_policy::{ActionClass, ApprovalQueue, NewApproval, SubmitOutcome};
 use hatch_store::{params, Db};
 use hatch_tasks::{TaskApprovals, TaskStore};
-use serde_json::json;
+use hatch_tools::{ActionExecutor, ExecContext};
+use serde_json::{json, Value};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::sync::Arc;
 use tempfile::TempDir;
 
 pub(crate) fn setup() -> (Arc<Db>, Arc<App>, TempDir, Timestamp) {
@@ -31,17 +30,22 @@ pub(crate) fn setup() -> (Arc<Db>, Arc<App>, TempDir, Timestamp) {
 /// reserved `.invalid` address, so even a stub that leaked would
 /// have nowhere to send to.
 pub(crate) fn email_approval(db: &Db, key: &str, now: &Timestamp) -> String {
+    let payload = json!({"to": ["test@example.invalid"], "subject": "drill", "body": "drill"});
+    approval(db, key, "send_email", payload, now)
+}
+
+pub(crate) fn approval(db: &Db, key: &str, kind: &str, payload: Value, now: &Timestamp) -> String {
     let q = ApprovalQueue::new(db);
     match q
         .submit(
             &NewApproval {
                 turn_id: String::new(),
                 idempotency_key: key.into(),
-                kind: "send_email".into(),
+                kind: kind.into(),
                 class: ActionClass::SendMessage,
-                title: "drill mail".into(),
-                preview: "drill mail".into(),
-                payload: json!({"to": ["test@example.invalid"], "subject": "drill", "body": "drill"}),
+                title: "drill".into(),
+                preview: "drill".into(),
+                payload,
                 reasons: vec![],
                 origin: "drill".into(),
                 ttl: ChronoDuration::hours(72),
@@ -61,9 +65,6 @@ pub(crate) fn make_task(db: &Db, kind: &str, source: &str, now: &Timestamp) -> S
         .create(kind, "drill task", "drill", "", 3, None, now)
         .unwrap();
     store.set_source(&task.id, source, now).unwrap();
-    if source == "gmail" {
-        store.set_run_identity(&task.id, "gmail:alex@corp.example", now).unwrap();
-    }
     task.id
 }
 
@@ -88,78 +89,59 @@ pub(crate) fn ledger_status(db: &Db, key: &str) -> String {
         .unwrap()
 }
 
-/// How many mails landed in the app's outbox. One `.eml` per send;
-/// `outbox.jsonl` is the sender's index, not a mail, so it is not
-/// counted.
+/// How many mails landed in the outbox fixture runs send to. One `.eml`
+/// per send; `outbox.jsonl` is the index, not a mail.
 pub(crate) fn outbox_files(app: &App) -> usize {
-    std::fs::read_dir(app.outbox_dir())
-        .map(|r| {
-            r.filter_map(|e| e.ok())
-                .filter(|e| e.path().extension().is_some_and(|x| x == "eml"))
-                .count()
-        })
-        .unwrap_or(0)
+    std::fs::read_dir(app.home.join("outbox").join("fixtures"))
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().extension().is_some_and(|x| x == "eml"))
+        .count()
 }
 
-/// Counts sends, always succeeds.
-pub(crate) struct CountingSender {
-    pub(crate) sent: Arc<AtomicUsize>,
+/// The kind [`stub`] carries out. What it does is no part of the drills.
+const DRILL_KIND: &str = "drill_action";
+
+/// An action that reaches outside, for [`stub`] to carry out.
+pub(crate) fn outside_action(db: &Db, key: &str, now: &Timestamp) -> String {
+    approval(db, key, DRILL_KIND, json!({"target": "drill"}), now)
 }
 
-impl MailSender for CountingSender {
-    fn send(&self, _mail: &OutgoingMail) -> Result<String> {
-        let n = self.sent.fetch_add(1, Ordering::SeqCst) + 1;
-        Ok(format!("stub:{n}"))
+struct Stub<F> {
+    ran: Arc<AtomicUsize>,
+    then: F,
+}
+
+impl<F: Fn() -> Result<String> + Send + Sync> ActionExecutor for Stub<F> {
+    fn kind(&self) -> &'static str {
+        DRILL_KIND
+    }
+
+    fn execute(&self, _payload: &Value, _ctx: &ExecContext) -> Result<String> {
+        self.ran.fetch_add(1, Ordering::SeqCst);
+        (self.then)()
     }
 }
 
-/// Counts sends, then refuses outright: a definite failure.
-pub(crate) struct RejectingSender {
-    pub(crate) sent: Arc<AtomicUsize>,
+/// Counts the times it ran and ends each as `then` says.
+pub(crate) fn stub(
+    ran: &Arc<AtomicUsize>,
+    then: impl Fn() -> Result<String> + Send + Sync + 'static,
+) -> Arc<dyn ActionExecutor> {
+    Arc::new(Stub { ran: Arc::clone(ran), then })
 }
 
-impl MailSender for RejectingSender {
-    fn send(&self, _mail: &OutgoingMail) -> Result<String> {
-        self.sent.fetch_add(1, Ordering::SeqCst);
-        Err(Error::not_attempted("supplier refused: 550 rejected"))
-    }
+pub(crate) fn succeeds() -> Result<String> {
+    Ok("stub:done".into())
 }
 
-/// Counts sends, then reports the outcome as unknown: the mail may
-/// already have gone out and the receipt was lost.
-pub(crate) struct UnknownSender {
-    pub(crate) sent: Arc<AtomicUsize>,
+/// A definite failure: the other side said no.
+pub(crate) fn is_refused() -> Result<String> {
+    Err(Error::not_attempted("supplier refused: 550 rejected"))
 }
 
-impl MailSender for UnknownSender {
-    fn send(&self, _mail: &OutgoingMail) -> Result<String> {
-        self.sent.fetch_add(1, Ordering::SeqCst);
-        Err(Error::UnknownOutcome("receipt lost after submit".into()))
-    }
-}
-
-/// Blocks inside `send` until the test opens the gate, so the
-/// concurrent-approve drill can stage the second attempt exactly
-/// while the first is in flight.
-pub(crate) struct BlockingSender {
-    pub(crate) sent: Arc<AtomicUsize>,
-    pub(crate) started: Arc<(Mutex<bool>, Condvar)>,
-    pub(crate) gate: Arc<(Mutex<bool>, Condvar)>,
-}
-
-impl MailSender for BlockingSender {
-    fn send(&self, _mail: &OutgoingMail) -> Result<String> {
-        self.sent.fetch_add(1, Ordering::SeqCst);
-        {
-            let (lock, cvar) = &*self.started;
-            *lock.lock().unwrap() = true;
-            cvar.notify_all();
-        }
-        let (lock, cvar) = &*self.gate;
-        let guard = lock.lock().unwrap();
-        let _ = cvar
-            .wait_timeout_while(guard, Duration::from_secs(10), |open| !*open)
-            .unwrap();
-        Ok("stub:blocked".into())
-    }
+/// It may already have happened: the receipt was lost.
+pub(crate) fn loses_the_receipt() -> Result<String> {
+    Err(Error::UnknownOutcome("receipt lost after submit".into()))
 }

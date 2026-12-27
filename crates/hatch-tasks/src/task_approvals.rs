@@ -75,7 +75,7 @@ impl<'a> TaskApprovals<'a> {
         let conn = self.db.conn();
         let mut st = conn
             .prepare(
-                "SELECT task_id, approval_id, plan_version, step_id, created_at FROM task_approvals WHERE task_id = ?1 ORDER BY created_at",
+                "SELECT task_id, approval_id, plan_version, step_id, created_at FROM task_approvals WHERE task_id = ?1 ORDER BY created_at, rowid",
             )
             .db()?;
         let rows = st

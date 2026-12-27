@@ -1,10 +1,10 @@
 use super::*;
 use crate::plan::{PlanStep, RiskLevel, StepStatus};
-use hatch_tools::builtin::default_registry;
+use hatch_office::office_registry;
 use serde_json::json;
 
 fn reg() -> Registry {
-    default_registry()
+    office_registry()
 }
 
 fn ws() -> (tempfile::TempDir, Workspace) {
@@ -83,7 +83,7 @@ fn rejects_missing_required_arguments() {
 fn rejects_path_escape_and_missing_workspace() {
     let (_d, w) = ws();
     let reg = hatch_tools::builtin::add_general_tools(
-        default_registry(),
+        office_registry(),
         &hatch_tools::builtin::GeneralTools {
             workspace: Some(w.clone()),
             web_fetch: false,

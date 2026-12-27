@@ -2,13 +2,11 @@
 //!
 //! | Kind | What it does | Model |
 //! |---|---|---|
-//! | [`brief::KIND`] `daily_brief` | today's and tomorrow's mail, calendar, conflicts, approvals, reminders | Brief (phrasing only; every item cites a fact) |
-//! | [`triage_sync::KIND`] `triage_sync` | runs mail triage on a schedule | Triage / Draft |
+//! | [`brief::KIND`] `daily_brief` | approvals, reminders and what the host's fact sources add | Brief (phrasing only; every item cites a fact) |
 //! | [`memory_flush::KIND`] `memory_flush` | merges near-duplicate claims, reports expired ones, proposes the rest | MemoryFlush (proposals only) |
 //! | [`memory_extract::KIND`] `memory_extract` | extracts durable facts from new session turns into memory | MemoryFlush (extraction; conflicts only proposed) |
 //! | [`memory_synthesis::KIND`] `memory_synthesis` | summarises the claim bank into one "current understanding" document | MemoryFlush (summary; read-only, never writes claims) |
 //! | [`prompt_job::KIND`] `agent_prompt` | runs a user-scheduled prompt as one unattended agent turn, under the job's scope | Main (full chat tool surface) |
-//! | [`weekly_report::KIND`] `weekly_report` | the past week's mail, calendar and finished tasks as a Markdown report | Brief (summary only; facts are rendered by code) |
 //!
 //! Workers never widen permissions: external actions go through a scoped
 //! gatekeeper and the approval queue. Their output is stored for the next
@@ -20,9 +18,6 @@ pub mod memory_flush;
 pub mod memory_synthesis;
 pub mod outputs;
 pub mod prompt_job;
-pub mod seed;
-pub mod triage_sync;
-pub mod weekly_report;
 
 pub use brief::{BriefStore, BriefWorker, StoredBrief};
 pub use memory_extract::MemoryExtractWorker;
@@ -30,11 +25,10 @@ pub use memory_flush::MemoryFlushWorker;
 pub use memory_synthesis::MemorySynthesisWorker;
 pub use outputs::{deliver, handoff_lines, WorkerOutput, WorkerOutputs};
 pub use prompt_job::PromptWorker;
-pub use triage_sync::TriageSyncWorker;
-pub use weekly_report::WeeklyReportWorker;
 
 use hatch_core::time::{to_rfc3339, Timestamp};
 use hatch_llm::Router;
+use hatch_policy::ActionClass;
 use hatch_store::{params, Db, DbResultExt};
 use std::sync::Arc;
 
@@ -69,5 +63,10 @@ pub fn record_usage(db: &Db, router: &Router, now: &Timestamp) -> hatch_core::Re
     Ok(())
 }
 
+/// Parse a job's scope into action classes (unknown names are an error).
+pub fn scope_classes(scope: &[String]) -> hatch_core::Result<Vec<ActionClass>> {
+    scope.iter().map(|s| ActionClass::parse(s)).collect()
+}
+
 /// All built-in job kinds.
-pub const KINDS: [&str; 5] = [brief::KIND, triage_sync::KIND, memory_flush::KIND, memory_extract::KIND, memory_synthesis::KIND];
+pub const KINDS: [&str; 4] = [brief::KIND, memory_flush::KIND, memory_extract::KIND, memory_synthesis::KIND];

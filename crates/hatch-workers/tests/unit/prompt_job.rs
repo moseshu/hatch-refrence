@@ -3,7 +3,7 @@ use hatch_core::{time::parse_rfc3339, CancelToken};
 use hatch_llm::{scripted::ScriptedModel, ChatResponse, Role, Router};
 use hatch_scheduler::{Engine, JobStore, NewJob, RunStatus};
 use hatch_store::Db;
-use hatch_tools::builtin::default_registry;
+use hatch_office::office_registry;
 
 #[test]
 fn each_trigger_anchors_its_own_turn_in_local_time() {
@@ -15,7 +15,7 @@ fn each_trigger_anchors_its_own_turn_in_local_time() {
         router: Some(Arc::new(move || Ok(Router::single(client.clone())))),
         policy: PolicyConfig::default(),
         executors: Arc::new(ExecutorRegistry::new()),
-        tools: default_registry(),
+        tools: office_registry(),
         attention: AttentionPolicy {
             tz,
             ..Default::default()
@@ -88,7 +88,7 @@ fn the_trigger_time_line_is_not_a_date_the_user_asked_for() {
         router: Some(Arc::new(move || Ok(Router::single(client.clone())))),
         policy: PolicyConfig::default(),
         executors: Arc::new(ExecutorRegistry::new()),
-        tools: default_registry(),
+        tools: office_registry(),
         attention: AttentionPolicy {
             tz,
             ..Default::default()
@@ -165,7 +165,7 @@ fn a_rerun_is_told_how_it_started_and_what_the_previous_run_did() {
         router: Some(Arc::new(move || Ok(Router::single(client.clone())))),
         policy: PolicyConfig::default(),
         executors: Arc::new(ExecutorRegistry::new()),
-        tools: default_registry(),
+        tools: office_registry(),
         attention: AttentionPolicy {
             tz,
             ..Default::default()

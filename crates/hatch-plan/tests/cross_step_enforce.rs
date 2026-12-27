@@ -18,11 +18,9 @@ use hatch_plan::{
 use hatch_policy::{ApprovalQueue, ApprovalStatus, Gatekeeper, PolicyConfig};
 use hatch_store::Db;
 use hatch_tools::verification::{Layer, Verdict};
-use hatch_tools::{
-    builtin::{add_general_tools, default_registry, GeneralTools},
-    execute_approved, CreateEventExecutor, ExecutorRegistry, SendEmailExecutor, Workspace,
-    WriteFileExecutor,
-};
+use hatch_office::{CreateEventExecutor, SendEmailExecutor, office_registry};
+use hatch_tools::builtin::{add_general_tools, GeneralTools};
+use hatch_tools::{execute_approved, ExecutorRegistry, Workspace, WriteFileExecutor};
 use serde_json::json;
 use std::sync::Arc;
 use tempfile::TempDir;
@@ -145,7 +143,7 @@ fn fixture() -> Fixture {
         .with(Arc::new(SendEmailExecutor::new(outbox, account)))
         .with(Arc::new(WriteFileExecutor));
     let registry = add_general_tools(
-        default_registry(),
+        office_registry(),
         &GeneralTools {
             workspace: Some(Workspace::new(ws.path()).unwrap()),
             web_fetch: false,

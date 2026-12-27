@@ -11,7 +11,7 @@ use hatch_agent::{
 };
 use hatch_llm::ChatResponse;
 use hatch_policy::{ActionClass, ApprovalQueue, GrantStore, NewGrant};
-use hatch_tools::builtin::default_registry;
+use hatch_office::office_registry;
 use serde_json::json;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixListener;
@@ -42,7 +42,7 @@ fn spawn_failure_falls_back_to_in_process() {
     });
     let mut cfg = proc_config(&e, 60);
     cfg.delegation.as_mut().unwrap().binary = Some(PathBuf::from("/nonexistent/hatch"));
-    let tools = default_registry();
+    let tools = office_registry();
     let agent = Agent {
         db: &e.db,
         router: &router,
@@ -204,7 +204,7 @@ fn child_grant_is_consumed_once(max_uses: Option<i64>) {
             ChatResponse::text("回信已处理。")
         }
     });
-    let tools = default_registry();
+    let tools = office_registry();
     let agent = Agent {
         db: &e.db,
         router: &router,

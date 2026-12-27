@@ -68,7 +68,7 @@ pub fn render(text: &str, base: NaiveDate) -> Result<String> {
     }
     out.push_str(&text[last..]);
     if out.contains("{{") {
-        return Err(Error::Invalid(format!("unresolved date template near: {}", &out[out.find("{{").unwrap_or(0)..].chars().take(40).collect::<String>())));
+        return Err(Error::Invalid(format!("unresolved date template near: {}", out[out.find("{{").unwrap_or(0)..].chars().take(40).collect::<String>())));
     }
     Ok(out)
 }

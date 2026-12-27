@@ -42,10 +42,6 @@ impl Identity {
         &self.connector
     }
 
-    pub(crate) fn subject(&self) -> Option<&str> {
-        Some(self.subject.as_str()).filter(|subject| !subject.is_empty())
-    }
-
     /// Whether work begun as `self` may go on as `run`. A record without a
     /// subject is completed by the run that names one; a run that cannot
     /// name its own never passes for one that is known.

@@ -96,7 +96,13 @@ pub struct TaskDetail {
     pub retries: u32,
     pub max_retries: u32,
     pub max_model_calls: u64,
+    /// Calls made to a model, which the budget is for.
     pub model_calls: u64,
+    /// Calls the offline script answered: no model, no budget.
+    pub simulated_calls: u64,
+    /// The part of `model_calls` from before the two were kept apart whose
+    /// origin nobody can tell: not proof that a model was called.
+    pub undetermined_calls: u64,
     pub lease_owner: String,
     pub lease_generation: u64,
     pub lease_expires_at: String,
@@ -231,6 +237,7 @@ pub fn detail(db: &Db, task_id: &str) -> Result<TaskDetail> {
         })
         .collect();
     let model_calls = units.total_model_calls(task_id)?;
+    let simulated_calls = units.total_simulated_calls(task_id)?;
     let context_store = TaskContextStore::new(db);
     let context = match context_store.load(task_id)? {
         Some(ctx) => {
@@ -278,6 +285,8 @@ pub fn detail(db: &Db, task_id: &str) -> Result<TaskDetail> {
         max_retries: task.max_retries,
         max_model_calls: task.max_model_calls,
         model_calls,
+        simulated_calls,
+        undetermined_calls: units.total_undetermined_calls(task_id)?,
         lease_owner: task.lease_owner.clone(),
         lease_generation: task.lease_generation,
         lease_expires_at: task.lease_expires_at.clone(),
@@ -417,6 +426,15 @@ pub fn render_detail(d: &TaskDetail) -> String {
         out.push_str(&format!("blocked: {}\n", d.blocked_kind));
     }
     out.push_str(&format!("模型调用：{} 次\n", d.model_calls));
+    if d.undetermined_calls > 0 {
+        out.push_str(&format!(
+            "  其中 {} 次是升级前的历史记录，无法判定是真实模型还是离线脚本，不能当作供应商调用\n",
+            d.undetermined_calls
+        ));
+    }
+    if d.simulated_calls > 0 {
+        out.push_str(&format!("离线模拟调用：{} 次（不调用模型，不计入预算）\n", d.simulated_calls));
+    }
     // Task 6: the long-task context, when one was saved — hard
     // constraints, open items and the remaining budget survive
     // compression, so they are shown from the ledger, not the summary.

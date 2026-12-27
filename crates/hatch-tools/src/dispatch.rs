@@ -315,7 +315,7 @@ pub fn route_action_with(
 #[derive(Debug)]
 enum RoutingError {
     Policy(Error),
-    Intent(DispatchResult),
+    Intent(Box<DispatchResult>),
     /// The action is already held by another operation of the same origin
     /// (see [`same_operation`]); nothing was queued or run.
     Unclear(Box<hatch_policy::Approval>),
@@ -878,7 +878,7 @@ fn route_operation(
             // Check the actual dispatch decision after reviewing. A grant
             // removed in the meantime takes the ordinary approval route.
             if let (Some(_), Some(blocked)) = (&grant, auto_send_block) {
-                return Err(RoutingError::Intent(blocked));
+                return Err(RoutingError::Intent(Box::new(blocked)));
             }
             // Use the grant atomically before anything is approved: if it
             // was used up, revoked or bound to another version meanwhile,
@@ -1399,9 +1399,21 @@ pub fn dispatch_operation(
                 // failure; the approval and its ledger entry tell them
                 // apart, with the same rule every consumer uses.
                 let facts = approval_facts(ctx.db, class, &id, "");
-                (err_kind("error", format!("执行失败（{id}）：{error}")), facts)
+                // One nobody knows the end of must not read as a failure:
+                // that invites doing it again.
+                let told = if facts.outcome == DispatchOutcome::Unknown {
+                    err_kind("unknown_outcome", format!("审批 {id} 已尝试执行，可能已经生效：{error}"))
+                } else {
+                    err_kind("error", format!("执行失败（{id}）：{error}"))
+                };
+                // The reason can quote the other side, so it is trusted no
+                // more than a reply.
+                (
+                    DispatchResult { trust: result_trust, ..told },
+                    facts,
+                )
             }
-            Err(RoutingError::Intent(blocked)) => refused(Some(class), blocked),
+            Err(RoutingError::Intent(blocked)) => refused(Some(class), *blocked),
             Err(RoutingError::Unclear(existing)) => {
                 let effect = hatch_policy::action_effect(ctx.db, &existing)
                     .unwrap_or(hatch_policy::ActionEffect::Uncertain);

@@ -61,6 +61,8 @@ fn unanswered_approval_is_annotated_for_the_next_round() {
     assert_eq!(r.stop, hatch_agent::StopReason::Answered);
     assert!(r.answer.as_deref().unwrap().contains("等待审批"));
     assert!(!r.answer.as_deref().unwrap().contains(MARKER));
+    // What the model wrote is kept, apart from the notice.
+    assert_eq!(r.withheld.as_deref(), Some("好的。"));
     // The tool result already said "not yet executed".
     assert!(h.tool_result(&s, "1").contains("尚未执行"), "{}", h.tool_result(&s, "1"));
     // The approval is still pending at turn end.
@@ -119,6 +121,7 @@ fn old_approval_does_not_replace_unrelated_answers_or_its_status_lookup() {
     );
     assert!(h.tool_result(&session, "status").contains("status pending"));
     assert_eq!(followup.answer.as_deref(), Some(status_answer.as_str()));
+    assert_eq!(followup.withheld, None);
 
     for expected_status in [ApprovalStatus::Pending, ApprovalStatus::Approved] {
         if expected_status == ApprovalStatus::Approved {

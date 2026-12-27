@@ -1,7 +1,7 @@
 //! Control-plane drills for M1 (task 2/3 close-out + §10.2 cancel):
 //! budget stops keep completed steps visible and resume after a
 //! raise, and cancel stops the worker and invalidates its approvals.
-//! All scripted; no model, no sends. The `--background` spawn is
+//! All scripted or with injected models, no sends. The `--background` spawn is
 //! covered by the real-process test in `tests/background_task_run.rs`
 //! (`CARGO_BIN_EXE_hatch` is only available to integration tests).
 
@@ -10,7 +10,10 @@
 use super::task_control::{apply_command, cancel_task};
 use super::task_worker::{run_worker, KillPoint, WorkerOpts, WorkerReport};
 use hatch_core::time::{parse_rfc3339, Timestamp};
+use hatch_eval::oracle::oracle_model;
 use hatch_eval::World;
+use hatch_llm::scripted::FnModel;
+use hatch_llm::{ChatModel, ChatResponse, Router};
 use hatch_plan::{latest_plan_approval, PlanApproveExecutor, PlanStore};
 use hatch_policy::{ApprovalQueue, ApprovalStatus};
 use hatch_store::Db;
@@ -34,7 +37,7 @@ fn setup() -> (Arc<Db>, PathBuf, TempDir, Timestamp) {
 fn opts(task_id: Option<String>, now: Timestamp, max_model_calls: Option<u64>) -> WorkerOpts {
     WorkerOpts {
         task_id,
-        kind: None,
+        kind: Some("meeting-brief".into()),
         lease_ttl_secs: 1,
         now_override: Some(now),
         kill: KillPoint::None,
@@ -97,18 +100,44 @@ fn outbox_mails(out: &TempDir) -> Vec<String> {
         .collect()
 }
 
+/// A model that sorts the mail as the world expects and answers the rest
+/// in text.
+fn live_model(dir: &Path) -> Arc<Router> {
+    let oracle = oracle_model(&World::load(dir).unwrap());
+    Arc::new(Router::single(Arc::new(FnModel::new("live-stub", move |req| {
+        if req.messages[0].text_content().contains("mail triage classifier") {
+            oracle.chat(req)
+        } else {
+            Ok(ChatResponse::text("结论：方案 B 通过。"))
+        }
+    }))))
+}
+
+/// The calls sorting this world's mail takes.
+fn triage_calls(dir: &Path, now: Timestamp) -> u64 {
+    let (db, out) = (Arc::new(Db::open_in_memory().unwrap()), TempDir::new().unwrap());
+    let run = run_worker(&db, dir, out.path(), opts(None, now, None)).unwrap();
+    let unit = UnitStore::new(&db).latest_unit(&run.task_id, "triage").unwrap().unwrap();
+    unit.simulated_calls
+}
+
 #[test]
 fn budget_stop_keeps_completed_steps_visible_then_resumes() {
     let (db, dir, out, now) = setup();
-    // A budget of 1 call: triage runs (its calls land in one step),
-    // then the worker stops at the gather boundary instead of
-    // running on — the completed step stays readable.
-    let first = run_worker(&db, &dir, out.path(), opts(None, now, Some(1))).unwrap();
+    // A budget that sorting the mail uses up: triage finishes, then the
+    // worker stops at the gather boundary instead of running on — the
+    // completed step stays readable.
+    let budget = triage_calls(&dir, now);
+    let live = |task_id, max| WorkerOpts {
+        router: Some(live_model(&dir)),
+        ..opts(task_id, now, max)
+    };
+    let first = run_worker(&db, &dir, out.path(), live(None, Some(budget))).unwrap();
     assert!(first.budget_stopped, "预算耗尽时应暂停");
     assert_eq!(first.steps_done, 1, "triage 已完成，gather 不应开始");
     let task = TaskStore::new(&db).get(&first.task_id).unwrap().unwrap();
     assert_eq!(task.status, TaskStatus::Waiting);
-    assert_eq!(task.max_model_calls, 1);
+    assert_eq!(task.max_model_calls, budget);
     let units = UnitStore::new(&db);
     assert_eq!(
         units
@@ -135,7 +164,7 @@ fn budget_stop_keeps_completed_steps_visible_then_resumes() {
         &db,
         &dir,
         out.path(),
-        opts(Some(first.task_id.clone()), now, None),
+        live(Some(first.task_id.clone()), None),
     )
     .unwrap();
     assert!(!second.budget_stopped, "提额后不应再因预算暂停");
@@ -146,7 +175,7 @@ fn budget_stop_keeps_completed_steps_visible_then_resumes() {
     // The report is per-run (the final run calls no model); the
     // cumulative total lives in the ledger and keeps growing.
     assert!(
-        units.total_model_calls(&first.task_id).unwrap() > 1,
+        units.total_model_calls(&first.task_id).unwrap() > budget,
         "提额后模型调用应继续累计"
     );
 }

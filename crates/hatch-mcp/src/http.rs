@@ -22,7 +22,7 @@
 //! single time; a second 401, or a failed refresh, is a clear error —
 //! the dead token is never silently reused.
 
-use crate::client::{check_rpc_response, field, items};
+use crate::client::{call_result, check_rpc_response, field, items, Exchange, RequestError};
 use crate::oauth::OAuthSession;
 use crate::types::{McpServerConfig, PromptInfo, ResourceInfo, ToolInfo};
 use hatch_core::{Error, Result};
@@ -162,8 +162,11 @@ impl HttpClient {
         })
     }
 
+    /// Call a tool; its errors read as those of
+    /// [`Client::call_tool`](crate::Client::call_tool).
     pub fn call_tool(&mut self, name: &str, args: Value) -> Result<Value> {
-        self.request("tools/call", Some(json!({"name": name, "arguments": args})))
+        let reply = self.exchange("tools/call", Some(json!({"name": name, "arguments": args})));
+        call_result(reply, &self.name)
     }
 
     pub fn list_resources(&mut self) -> Result<Vec<ResourceInfo>> {
@@ -197,11 +200,15 @@ impl HttpClient {
             .collect())
     }
 
+    fn request(&mut self, method: &str, params: Option<Value>) -> Result<Value> {
+        self.exchange(method, params).map_err(RequestError::into_error)
+    }
+
     /// POST one JSON-RPC request and wait for its reply (up to `timeout`).
     /// With an OAuth session, a 401 refreshes the token once and retries
     /// the request a single time; a second 401, or a failed refresh, is
     /// an error — the dead token is never silently reused.
-    fn request(&mut self, method: &str, params: Option<Value>) -> Result<Value> {
+    fn exchange(&mut self, method: &str, params: Option<Value>) -> Exchange<Value> {
         let id = self.next_id;
         self.next_id += 1;
         let mut req = json!({"jsonrpc": "2.0", "id": id, "method": method});
@@ -216,7 +223,9 @@ impl HttpClient {
                     return Err(self.http_error(401, method));
                 };
                 let stale = self.token.clone().unwrap_or_default();
-                let fresh = session.refresh_after_401(&stale)?;
+                // The server turned the request away; without a new token it
+                // is not sent again.
+                let fresh = session.refresh_after_401(&stale).map_err(RequestError::NotSent)?;
                 self.token = Some(fresh.clone());
                 match self.post_once(&body, Some(&fresh))? {
                     PostOutcome::Ok(r) => r,
@@ -230,16 +239,16 @@ impl HttpClient {
             self.read_sse(resp.into_reader(), id, method)
         } else {
             let text = resp.into_string().map_err(|e| {
-                Error::Connector(format!(
+                RequestError::NoReply(Error::Connector(format!(
                     "mcp server {}: could not read `{method}` reply: {e}",
                     self.name
-                ))
+                )))
             })?;
             let value: Value = serde_json::from_str(&text).map_err(|e| {
-                Error::Invalid(format!(
+                RequestError::NoReply(Error::Invalid(format!(
                     "mcp server {}: malformed JSON-RPC reply to `{method}`: {e}",
                     self.name
-                ))
+                )))
             })?;
             check_rpc_response(&value, id, method, &self.name)
         }
@@ -248,7 +257,7 @@ impl HttpClient {
     /// One POST attempt. A transport failure is `Err`; an HTTP error
     /// status is `PostOutcome::Status` so the caller can decide whether
     /// a 401 is worth one refresh + retry.
-    fn post_once(&self, body: &str, token: Option<&str>) -> Result<PostOutcome> {
+    fn post_once(&self, body: &str, token: Option<&str>) -> Exchange<PostOutcome> {
         let mut call = self
             .agent
             .post(&self.url)
@@ -264,36 +273,58 @@ impl HttpClient {
         match call.send_string(body) {
             Ok(r) => Ok(PostOutcome::Ok(Box::new(r))),
             Err(ureq::Error::Status(code, _)) => Ok(PostOutcome::Status(code)),
-            Err(ureq::Error::Transport(e)) => Err(Error::Connector(format!(
-                "mcp server {}: HTTP transport error after {}s: {e}",
-                self.name,
-                self.timeout.as_secs()
-            ))),
+            Err(ureq::Error::Transport(e)) => {
+                use ureq::ErrorKind::*;
+                // These end before a byte of the request is written.
+                let unsent = matches!(
+                    e.kind(),
+                    InvalidUrl
+                        | UnknownScheme
+                        | Dns
+                        | InsecureRequestHttpsOnly
+                        | ConnectionFailed
+                        | InvalidProxyUrl
+                        | ProxyConnect
+                        | ProxyUnauthorized
+                );
+                let error = Error::Connector(format!(
+                    "mcp server {}: HTTP transport error after {}s: {e}",
+                    self.name,
+                    self.timeout.as_secs()
+                ));
+                Err(if unsent { RequestError::NotSent(error) } else { RequestError::NoReply(error) })
+            }
         }
     }
 
     /// The error for an HTTP status answer. The error body is not
     /// included: it is server output and could contain anything; the
-    /// status code is enough.
-    fn http_error(&self, code: u16, method: &str) -> Error {
-        Error::Connector(format!(
+    /// status code is enough. A 4xx turned the request down; after a 5xx
+    /// (or a 408) it may have been handled all the same.
+    fn http_error(&self, code: u16, method: &str) -> RequestError {
+        let error = Error::Connector(format!(
             "mcp server {}: HTTP {code} from {} for `{method}`",
             self.name, self.url
-        ))
+        ));
+        if (400..500).contains(&code) && code != 408 {
+            RequestError::Refused(error)
+        } else {
+            RequestError::NoReply(error)
+        }
     }
 
     /// Read an SSE stream until the event whose JSON-RPC `id` matches ours
     /// arrives. Comments, `event:` lines and events for other ids (server
     /// notifications) are skipped; a stream that ends without our reply is
     /// an error, not a silent empty result.
-    fn read_sse(&self, reader: impl std::io::Read, id: u64, method: &str) -> Result<Value> {
+    fn read_sse(&self, reader: impl std::io::Read, id: u64, method: &str) -> Exchange<Value> {
         let mut data = String::new();
         for line in std::io::BufReader::new(reader).lines() {
             let line = line.map_err(|e| {
-                Error::Connector(format!(
+                RequestError::NoReply(Error::Connector(format!(
                     "mcp server {}: SSE read failed for `{method}`: {e}",
                     self.name
-                ))
+                )))
             })?;
             if line.starts_with(':') {
                 continue; // SSE comment (e.g. `: ping`)
@@ -323,20 +354,20 @@ impl HttpClient {
                 return Ok(v);
             }
         }
-        Err(Error::Connector(format!(
+        Err(RequestError::NoReply(Error::Connector(format!(
             "mcp server {}: SSE stream ended without a reply to `{method}`",
             self.name
-        )))
+        ))))
     }
 
     /// Parse one SSE `data:` payload. `Ok(None)` = not our reply (a server
     /// notification or an event for another request); keep reading.
-    fn try_sse_event(&self, data: &str, id: u64, method: &str) -> Result<Option<Value>> {
+    fn try_sse_event(&self, data: &str, id: u64, method: &str) -> Exchange<Option<Value>> {
         let value: Value = serde_json::from_str(data).map_err(|e| {
-            Error::Invalid(format!(
+            RequestError::NoReply(Error::Invalid(format!(
                 "mcp server {}: malformed SSE JSON-RPC event for `{method}`: {e}",
                 self.name
-            ))
+            )))
         })?;
         if value.get("id").and_then(Value::as_u64) != Some(id) {
             return Ok(None);

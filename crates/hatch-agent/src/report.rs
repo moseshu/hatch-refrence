@@ -33,6 +33,12 @@ pub enum StopReason {
 #[derive(Clone, Debug)]
 pub struct TurnReport {
     pub answer: Option<String>,
+    /// What the model wrote, when `answer` is the notice of actions still
+    /// awaiting approval instead. Set only if nothing else is left to
+    /// verify, for a caller that delivers a text of its own (a report).
+    /// The model may claim in it that such an action was done: whoever
+    /// delivers it must say that it was not.
+    pub withheld: Option<String>,
     pub verification: Vec<hatch_plan::verification::VerificationReport>,
     pub stop: StopReason,
     pub steps: usize,
@@ -71,6 +77,7 @@ impl Default for TurnReport {
     fn default() -> Self {
         TurnReport {
             answer: None,
+            withheld: None,
             verification: Vec::new(),
             stop: StopReason::StepLimit,
             steps: 0,

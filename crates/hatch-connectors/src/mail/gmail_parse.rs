@@ -139,35 +139,28 @@ pub(crate) fn parse_read_message(text: &str, fallback_id: &str) -> Result<Parsed
 }
 
 /// Ids from a `users messages list` response
-/// (`{"messages": [{"id": ...}, ...]}`). A response with no
-/// `messages` array (empty result) yields no ids.
-pub(crate) fn parse_message_list_ids(text: &str) -> Vec<String> {
-    let Ok(v) = serde_json::from_str::<Value>(text) else {
-        return Vec::new();
-    };
-    let Some(items) = v.get("messages").and_then(Value::as_array) else {
-        return Vec::new();
+/// (`{"messages": [{"id": ...}, ...]}`). An empty result has no `messages`;
+/// anything else that cannot be read is an error, not "no mail".
+pub(crate) fn parse_message_list_ids(text: &str) -> Result<Vec<String>> {
+    let unreadable = || Error::Connector("无法读懂邮件列表".into());
+    let reply: Value = serde_json::from_str(text).map_err(|_| unreadable())?;
+    let items = match reply.as_object().ok_or_else(unreadable)?.get("messages") {
+        None => return Ok(Vec::new()),
+        Some(items) => items.as_array().ok_or_else(unreadable)?,
     };
     items
         .iter()
-        .filter_map(|item| get_string(item, &["id"]))
-        .filter(|id| !id.is_empty())
+        .map(|item| get_string(item, &["id"]).filter(|id| !id.is_empty()).ok_or_else(unreadable))
         .collect()
 }
 
-pub(crate) fn parse_send_id(text: &str) -> String {
-    if let Ok(v) = serde_json::from_str::<Value>(text) {
-        if let Some(id) = get_string(&v, &["id", "message_id", "messageId"]) {
-            if !id.is_empty() {
-                return id;
-            }
-        }
-    }
-    text.lines()
-        .map(str::trim)
-        .find(|l| !l.is_empty())
-        .map(|l| l.chars().take(120).collect())
-        .unwrap_or_else(|| "gmail-sent".to_string())
+/// The id Gmail gave the sent mail. Only an id is a receipt: any other output
+/// says nothing about whether the mail went out.
+pub(crate) fn parse_send_id(text: &str) -> Option<String> {
+    let reply = serde_json::from_str::<Value>(text).ok()?;
+    get_string(&reply, &["id", "message_id", "messageId"])
+        .map(|id| id.trim().to_string())
+        .filter(|id| !id.is_empty())
 }
 
 #[cfg(test)]

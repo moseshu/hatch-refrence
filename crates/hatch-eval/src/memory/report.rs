@@ -306,7 +306,7 @@ pub fn score(
                             p.push(format!("出现「{w}」"));
                         }
                         if let Some(want) = last_line {
-                            let last = b.lines().map(str::trim).filter(|l| !l.is_empty()).next_back().unwrap_or("");
+                            let last = b.lines().map(str::trim).rfind(|l| !l.is_empty()).unwrap_or("");
                             if last != want {
                                 p.push(format!("末行是「{last}」，期望「{want}」"));
                             }

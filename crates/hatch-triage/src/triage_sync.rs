@@ -1,18 +1,18 @@
 //! `triage_sync`: run mail triage on a schedule.
 //!
-//! Same workflow as `hatch triage run` (durable steps, idempotent approvals),
+//! The triage workflow (durable steps, idempotent approvals),
 //! with one difference: the gatekeeper is **scoped** to the job. Action
 //! classes outside the job's scope always go to the approval queue, even when
 //! a standing grant would have let an interactive run proceed.
 
-use crate::outputs::{deliver, WorkerOutputs};
-use crate::{make_router, record_usage, RouterFactory};
+use crate::{TriageConfig, TriageWorkflow};
 use hatch_connectors::MailSource;
 use hatch_core::{Error, Result};
-use hatch_policy::{ActionClass, AttentionPolicy, Gatekeeper, PolicyConfig};
+use hatch_policy::{AttentionPolicy, Gatekeeper, PolicyConfig};
 use hatch_scheduler::{JobContext, JobHandler, JobOutcome};
 use hatch_tools::ExecutorRegistry;
-use hatch_triage::{TriageConfig, TriageWorkflow};
+use hatch_workers::outputs::{deliver, WorkerOutputs};
+use hatch_workers::{make_router, record_usage, scope_classes, RouterFactory};
 use std::sync::Arc;
 
 pub const KIND: &str = "triage_sync";
@@ -29,16 +29,11 @@ pub struct TriageSyncWorker {
     pub attention: AttentionPolicy,
 }
 
-/// Parse a job's scope into action classes (unknown names are an error).
-pub fn scope_classes(scope: &[String]) -> Result<Vec<ActionClass>> {
-    scope.iter().map(|s| ActionClass::parse(s)).collect()
-}
-
 impl JobHandler for TriageSyncWorker {
     fn run(&self, ctx: &JobContext) -> Result<JobOutcome> {
+        let mut source = (self.source)()?;
         let router = make_router(&self.router).map_err(|why| Error::Config(format!("{why}，无法分诊")))?;
         let gate = Gatekeeper::scoped(self.policy.clone(), scope_classes(&ctx.job.scope)?);
-        let mut source = (self.source)()?;
         ctx.cancel.check()?;
         let wf = TriageWorkflow {
             db: ctx.db,

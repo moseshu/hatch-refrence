@@ -475,3 +475,104 @@ fn a_task_from_before_identities_were_recorded_has_none() {
         .unwrap();
     assert_eq!(identity, "");
 }
+
+#[test]
+fn calls_from_before_the_split_move_only_where_the_records_prove_the_script() {
+    let db = Db::open_in_memory().unwrap();
+    db.conn()
+        .execute_batch("ALTER TABLE task_units DROP COLUMN simulated_calls; ALTER TABLE task_units DROP COLUMN undetermined_calls;")
+        .unwrap();
+    let script = r#"[{"id":"c-cal","name":"calendar_list","arguments":{}},{"id":"c-mail","name":"mail_search","arguments":{}}]"#;
+    let world = r#"{"kind":"meeting-brief","world":"/w"}"#;
+    // Task, its parameters, and its units: step, recorded calls.
+    let none: Option<&str> = None;
+    let units = [
+        ("offline", Some(r#"{"driver":"scripted"}"#), "triage", "[]"),
+        // Scripted on record, but run on a model since.
+        ("switched", Some(r#"{"driver":"scripted"}"#), "usage", "[]"),
+        ("switched", Some(r#"{"driver":"scripted"}"#), "gather", script),
+        ("live", Some(r#"{"driver":"live","prompt":"\"driver\":\"scripted\""}"#), "triage", "[]"),
+        // Fixtures from before the driver was recorded: the script's own
+        // batch is known by its call ids, the rest could have been --live.
+        ("fixture", Some(world), "triage", "[]"),
+        ("fixture", Some(world), "gather", script),
+        ("cli", none, "gather", r#"[{"id":"call_1","name":"mail_search","arguments":{}}]"#),
+    ];
+    for (seq, (id, params, step, calls)) in units.iter().enumerate() {
+        if let Some(params) = params {
+            db.conn()
+                .execute(
+                    "INSERT OR IGNORE INTO task_run_params(task_id, params_json, created_at, updated_at) VALUES(?1, ?2, 't', 't')",
+                    [id, params],
+                )
+                .unwrap();
+        }
+        db.conn()
+            .execute(
+                "INSERT INTO task_units(task_id, unit_seq, step_id, calls_json, model_calls, created_at, updated_at) VALUES(?1, ?2, ?3, ?4, 9, 't', 't')",
+                params![id, seq as i64, step, calls],
+            )
+            .unwrap();
+    }
+    db.migrate().unwrap();
+    db.migrate().unwrap();
+    let calls = |id: &str, step: &str| -> (i64, i64, i64) {
+        db.conn()
+            .query_row(
+                "SELECT model_calls, simulated_calls, undetermined_calls FROM task_units WHERE task_id = ?1 AND step_id = ?2",
+                [id, step],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap()
+    };
+    assert_eq!(calls("offline", "triage"), (0, 9, 0));
+    assert_eq!(calls("switched", "usage"), (9, 0, 0), "预留的都是真实调用");
+    assert_eq!(calls("switched", "gather"), (9, 0, 9));
+    assert_eq!(calls("live", "triage"), (9, 0, 0));
+    assert_eq!(calls("fixture", "gather"), (0, 9, 0));
+    assert_eq!(calls("fixture", "triage"), (9, 0, 9));
+    assert_eq!(calls("cli", "gather"), (9, 0, 9));
+}
+
+/// A sandbox is another database: the same one for the same name, after a
+/// restart too, and nothing in it is found in the one it came from.
+#[test]
+fn a_sandbox_shares_nothing_with_its_database() {
+    let dir = std::env::temp_dir().join(format!("hatch-sandbox-{}", std::process::id()));
+    let path = dir.join("hatch.db");
+    for db in [Db::open(&path).unwrap(), Db::open_in_memory().unwrap()] {
+        db.sandbox("a").unwrap().set_meta("k", "made up").unwrap();
+        assert_eq!(db.meta("k").unwrap(), None);
+        assert_eq!(db.sandbox("a").unwrap().meta("k").unwrap().as_deref(), Some("made up"));
+        assert_eq!(db.sandbox("b").unwrap().meta("k").unwrap(), None);
+        for name in ["", "../x", "a/b", "a.b"] {
+            assert!(db.sandbox(name).is_err(), "{name:?}");
+        }
+    }
+    let again = Db::open(&path).unwrap().sandbox("a").unwrap();
+    assert_eq!(again.meta("k").unwrap().as_deref(), Some("made up"));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// v35: a triage run is attributed to the mailbox its receipt names.
+#[test]
+fn triage_runs_from_before_accounts_take_theirs_from_the_receipt() {
+    let db = Db::open_in_memory().unwrap();
+    db.conn()
+        .execute_batch(
+            r#"ALTER TABLE workflow_runs DROP COLUMN account;
+            INSERT INTO workflow_runs(run_id, workflow, started_at, status, receipt) VALUES
+                ('named', 'mail_triage', 't', 'ok', '{"source":"alex@corp.example"}'),
+                ('cut', 'mail_triage', 't', 'running', ''),
+                ('odd', 'mail_triage', 't', 'ok', 'not json');"#,
+        )
+        .unwrap();
+    db.migrate().unwrap();
+    db.migrate().unwrap();
+    let account = |id: &str| -> String {
+        db.conn()
+            .query_row("SELECT account FROM workflow_runs WHERE run_id = ?1", [id], |r| r.get(0))
+            .unwrap()
+    };
+    assert_eq!([account("named"), account("cut"), account("odd")], ["alex@corp.example", "", ""]);
+}

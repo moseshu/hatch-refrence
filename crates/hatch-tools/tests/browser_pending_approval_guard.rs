@@ -13,7 +13,7 @@ use hatch_policy::{ActionClass, ApprovalQueue, ApprovalStatus, Gatekeeper, NewAp
 use hatch_store::Db;
 use hatch_tools::browser_exec::ClickPayload;
 use hatch_tools::builtin::browser::add_browser_tools;
-use hatch_tools::builtin::default_registry;
+use hatch_office::office_registry;
 use hatch_tools::{
     dispatch_call, execute_approved, BrowserClickExecutor, BrowserOpenExecutor, ExecOutcome,
     ExecutorRegistry, ToolContext,
@@ -46,7 +46,7 @@ fn env() -> Option<Env> {
     let broker = Arc::new(Broker::new(cfg));
     Some(Env {
         db: Db::open_in_memory().unwrap(),
-        reg: add_browser_tools(default_registry(), broker.clone()),
+        reg: add_browser_tools(office_registry(), broker.clone()),
         exec: ExecutorRegistry::new()
             .with(Arc::new(BrowserOpenExecutor {
                 broker: broker.clone(),

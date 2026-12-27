@@ -21,7 +21,8 @@ use super::task_routing::{
     route_goal, validate_mode, ExecutionMode, GoalFeatures,
 };
 use super::task_driver::Driver;
-use super::task_run_params::RunParams;
+use super::task_kinds::{DEFAULT_KIND, OFFICE_FLOWS};
+use super::task_run_params::{short_title, RunParams};
 use hatch_core::time::Timestamp;
 use hatch_core::{Error, Result};
 use hatch_plan::acceptance::{nl_items, validate as validate_acceptance, AcceptanceItem};
@@ -69,9 +70,8 @@ pub struct SubmitRequest {
     /// Execution driver (T02); `None` = live. Not advertised to the
     /// model: `scripted` only exists for fixture worlds.
     pub driver: Option<String>,
-    pub gmail_user: Option<String>,
-    pub gmail_name: Option<String>,
-    pub invite: Option<Value>,
+    /// What the user asked a report to propose as well (`email`, `event`).
+    pub may_propose: Option<Value>,
     pub max_model_calls: u64,
 }
 
@@ -99,7 +99,7 @@ impl SubmitRequest {
                     let kind = v
                         .get("kind")
                         .and_then(|k| k.as_str())
-                        .unwrap_or("meeting-brief")
+                        .unwrap_or(DEFAULT_KIND)
                         .to_string();
                     let budget = v.get("budget").and_then(Value::as_u64).unwrap_or(10);
                     out.push(SubtaskRequest { title, kind, budget });
@@ -144,9 +144,7 @@ impl SubmitRequest {
                 .unwrap_or("fixture")
                 .to_string(),
             driver: args.get("driver").and_then(Value::as_str).map(str::to_string),
-            gmail_user: args.get("gmail_user").and_then(Value::as_str).map(str::to_string),
-            gmail_name: args.get("gmail_name").and_then(Value::as_str).map(str::to_string),
-            invite: args.get("invite").cloned(),
+            may_propose: args.get("may_propose").cloned(),
             max_model_calls: args.get("max_model_calls").and_then(Value::as_u64).unwrap_or(0),
         })
     }
@@ -161,18 +159,21 @@ pub struct SubmitOutcome {
 }
 
 /// Build the router's features from the request's structure — never
-/// from free text alone. A known kind means known steps; a plan
+/// from free text alone. A fixed-flow kind means known steps; a plan
 /// draft or subtasks mean multi-stage; subtasks mean parallelizable;
-/// `observe` or a URL in the goal means observation-driven.
+/// `observe`, the open kind or a URL in the goal means observation-driven.
 pub fn features_for(req: &SubmitRequest) -> GoalFeatures {
     let steps_known = req
         .kind
         .as_deref()
-        .is_some_and(crate::commands::task_kinds::is_known_kind);
+        .is_some_and(|k| OFFICE_FLOWS.contains(&k));
     let has_plan_draft = req.steps.is_some();
     let has_subtasks = !req.subtasks.is_empty();
     let single_observation_driven =
-        req.observe || req.goal.contains("http://") || req.goal.contains("https://");
+        req.observe
+            || req.kind.as_deref() == Some(DEFAULT_KIND)
+            || req.goal.contains("http://")
+            || req.goal.contains("https://");
     GoalFeatures {
         has_external_side_effect: false,
         multi_stage: has_plan_draft || has_subtasks,
@@ -306,9 +307,9 @@ pub fn submit_goal(db: &Db, req: &SubmitRequest, now: &Timestamp) -> Result<Subm
     }
     let kind = match proposed {
         ExecutionMode::FixedFlow => req.kind.clone().ok_or_else(|| {
-            Error::Invalid("固定流程需要 kind（meeting-brief / meeting-invite / weekly-report）".into())
+            Error::Invalid(format!("固定流程需要 kind（{}）", OFFICE_FLOWS.join(" / ")))
         })?,
-        ExecutionMode::BoundedReact => "react".to_string(),
+        ExecutionMode::BoundedReact => DEFAULT_KIND.to_string(),
         ExecutionMode::PlanAndExecute => "plan".to_string(),
         ExecutionMode::DurableSubtasks => "delegate-join".to_string(),
         ExecutionMode::DirectAnswer => unreachable!(),
@@ -349,10 +350,7 @@ pub fn submit_goal(db: &Db, req: &SubmitRequest, now: &Timestamp) -> Result<Subm
     // react/plan task is not filed under the brief's default title.
     let title = match &req.title {
         Some(t) => t.clone(),
-        None => {
-            let t: String = req.goal.chars().take(30).collect();
-            t
-        }
+        None => short_title(&req.goal),
     };
     body["title"] = json!(title);
     if let Some(w) = &req.world {
@@ -365,19 +363,12 @@ pub fn submit_goal(db: &Db, req: &SubmitRequest, now: &Timestamp) -> Result<Subm
         body["prompt"] = json!(p);
     }
     // A ReAct task with no explicit prompt runs on the goal itself:
-    // the default "调研：<title>" would inherit the 30-char title
-    // truncation and could cut a URL the goal named in half.
-    if kind == "react" && req.prompt.is_none() {
+    // the title alone would carry the 30-char truncation and could cut a URL the goal named in half.
+    if kind == DEFAULT_KIND && req.prompt.is_none() {
         body["prompt"] = json!(req.goal.clone());
     }
-    if let Some(u) = &req.gmail_user {
-        body["gmail_user"] = json!(u);
-    }
-    if let Some(n) = &req.gmail_name {
-        body["gmail_name"] = json!(n);
-    }
-    if let Some(inv) = &req.invite {
-        body["invite"] = inv.clone();
+    if let Some(may) = &req.may_propose {
+        body["may_propose"] = may.clone();
     }
     let params = RunParams::from_create_body(&body)?;
     let work = submitted_work(req, draft.as_deref(), &acceptance_items)?;

@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Protocol version this client negotiates.
 pub const PROTOCOL_VERSION: &str = "2024-11-05";
@@ -33,21 +33,116 @@ pub struct Client {
     timeout: Duration,
 }
 
-/// Validate one JSON-RPC 2.0 response object: it must carry the request
-/// `id`, must not carry an `error`, and its `result` is returned.
-/// Shared by the stdio and HTTP clients.
-pub(crate) fn check_rpc_response(resp: &Value, id: u64, method: &str, name: &str) -> Result<Value> {
-    if let Some(err) = resp.get("error") {
-        let code = err.get("code").and_then(Value::as_i64).unwrap_or(0);
-        let msg = err.get("message").and_then(Value::as_str).unwrap_or("?");
-        return Err(Error::Connector(format!(
-            "mcp server {name}: `{method}` failed ({code}): {msg}"
-        )));
+/// How far a request got before it failed. For a tool call that is the
+/// difference between "did not run", "failed" and "nobody knows".
+#[derive(Debug)]
+pub(crate) enum RequestError {
+    /// It never reached the server.
+    NotSent(Error),
+    /// The server answered that it refused or failed.
+    Refused(Error),
+    /// It may have reached the server, and there is no usable answer.
+    NoReply(Error),
+}
+
+pub(crate) type Exchange<T> = std::result::Result<T, RequestError>;
+
+impl RequestError {
+    /// For a request that changes nothing: only the message matters.
+    pub(crate) fn into_error(self) -> Error {
+        match self {
+            RequestError::NotSent(e) | RequestError::Refused(e) | RequestError::NoReply(e) => e,
+        }
     }
-    if resp.get("id").and_then(Value::as_u64) != Some(id) {
-        return Err(Error::Invalid(format!(
+
+    /// For a tool call, which may change something.
+    fn into_call_error(self) -> Error {
+        match self {
+            RequestError::NotSent(e) => Error::not_attempted(e.to_string()),
+            RequestError::Refused(e) => e,
+            RequestError::NoReply(e) => {
+                Error::UnknownOutcome(format!("the call was sent, but no reliable reply came back: {e}"))
+            }
+        }
+    }
+}
+
+/// What a `tools/call` request came to. A reply whose result is not a tool
+/// result says nothing about the call.
+pub(crate) fn call_result(reply: Exchange<Value>, name: &str) -> Result<Value> {
+    let result = reply.map_err(RequestError::into_call_error)?;
+    match tool_result_defect(&result) {
+        None => Ok(result),
+        Some(defect) => Err(Error::UnknownOutcome(format!(
+            "mcp server {name}: the call was sent, but its result is damaged: {defect}"
+        ))),
+    }
+}
+
+/// What is wrong with `result` as a tool result. The protocol requires
+/// `content`, a list of typed blocks. The other fields may be left out, but
+/// not be `null`: a flag that says neither yes nor no cannot be relied on.
+fn tool_result_defect(result: &Value) -> Option<&'static str> {
+    if !result.is_object() {
+        return Some("it is not an object");
+    }
+    let Some(content) = result["content"].as_array() else {
+        return Some("`content` is missing or not a list");
+    };
+    if !content.iter().all(whole_block) {
+        return Some("a `content` block is incomplete or of an unknown type");
+    }
+    if result.get("isError").is_some_and(|v| !v.is_boolean()) {
+        return Some("`isError` is not a boolean");
+    }
+    if result.get("structuredContent").is_some_and(|v| !v.is_object()) {
+        return Some("`structuredContent` is not an object");
+    }
+    None
+}
+
+/// Whether a content block has the fields its type requires. A type the
+/// protocol does not have cannot be read, so it is not whole either.
+fn whole_block(block: &Value) -> bool {
+    let texts = |of: &Value, keys: &[&str]| keys.iter().all(|k| of[*k].is_string());
+    match block["type"].as_str() {
+        Some("text") => texts(block, &["text"]),
+        Some("image" | "audio") => texts(block, &["data", "mimeType"]),
+        Some("resource_link") => texts(block, &["uri", "name"]),
+        Some("resource") => {
+            let resource = &block["resource"];
+            texts(resource, &["uri"]) && (texts(resource, &["text"]) || texts(resource, &["blob"]))
+        }
+        _ => false,
+    }
+}
+
+/// Validate one JSON-RPC 2.0 response object: it must carry the request
+/// `id`, must not carry an `error`, and its `result` is returned. An error
+/// without an id is no answer to this request in particular: it may be a late
+/// one to an earlier request. Only a whole error object is a refusal; a
+/// damaged one, `null` included, or one next to a result, is no usable
+/// answer.
+/// Shared by the stdio and HTTP clients.
+pub(crate) fn check_rpc_response(resp: &Value, id: u64, method: &str, name: &str) -> Exchange<Value> {
+    let theirs = resp.get("id").unwrap_or(&Value::Null);
+    let ours = theirs.as_u64() == Some(id);
+    if let Some(err) = resp.get("error").filter(|_| ours || theirs.is_null()) {
+        let (code, msg) = (err["code"].as_i64(), err["message"].as_str());
+        return Err(match (code, msg, resp.get("result")) {
+            (Some(code), Some(msg), None) => {
+                let error = Error::Connector(format!("mcp server {name}: `{method}` failed ({code}): {msg}"));
+                if ours { RequestError::Refused(error) } else { RequestError::NoReply(error) }
+            }
+            _ => RequestError::NoReply(Error::Invalid(format!(
+                "mcp server {name}: the error reply to `{method}` is damaged"
+            ))),
+        });
+    }
+    if !ours {
+        return Err(RequestError::NoReply(Error::Invalid(format!(
             "mcp server {name}: reply id mismatch for `{method}`"
-        )));
+        ))));
     }
     Ok(resp.get("result").cloned().unwrap_or(Value::Null))
 }
@@ -184,8 +279,13 @@ impl Client {
         })
     }
 
+    /// Call a tool. The error says whether it ran: [`Error::NotAttempted`]
+    /// when the call never left, [`Error::UnknownOutcome`] when it may have
+    /// run but no reliable reply came back, anything else when the server
+    /// answered with an error.
     pub fn call_tool(&mut self, name: &str, args: Value) -> Result<Value> {
-        self.request("tools/call", Some(json!({"name": name, "arguments": args})))
+        let reply = self.exchange("tools/call", Some(json!({"name": name, "arguments": args})));
+        call_result(reply, &self.name)
     }
 
     pub fn list_resources(&mut self) -> Result<Vec<ResourceInfo>> {
@@ -219,28 +319,50 @@ impl Client {
             .collect())
     }
 
-    /// Send one request and wait for its reply (up to `timeout`).
     fn request(&mut self, method: &str, params: Option<Value>) -> Result<Value> {
+        self.exchange(method, params).map_err(RequestError::into_error)
+    }
+
+    /// Send one request and wait for its reply (up to `timeout`). Messages
+    /// that are not a reply, and replies to earlier requests that came too
+    /// late, are skipped.
+    fn exchange(&mut self, method: &str, params: Option<Value>) -> Exchange<Value> {
         let id = self.next_id;
         self.next_id += 1;
         let mut req = json!({"jsonrpc": "2.0", "id": id, "method": method});
         if let Some(p) = params {
             req["params"] = p;
         }
-        self.write_line(&req.to_string())?;
-        let line = self.recv_line(method)?;
-        let resp: Value = serde_json::from_str(&line).map_err(|e| {
-            Error::Invalid(format!(
-                "mcp server {}: malformed JSON-RPC reply to `{method}`: {e}",
+        if let Ok(Some(status)) = self.child.try_wait() {
+            return Err(RequestError::NotSent(Error::Connector(format!(
+                "mcp server {}: the process has exited ({status}); `{method}` was not sent",
                 self.name
-            ))
-        })?;
-        check_rpc_response(&resp, id, method, &self.name)
+            ))));
+        }
+        self.write_line(&req.to_string()).map_err(RequestError::NoReply)?;
+        let deadline = Instant::now() + self.timeout;
+        loop {
+            let line = self.recv_line(method, deadline).map_err(RequestError::NoReply)?;
+            if line.is_empty() {
+                continue;
+            }
+            let resp: Value = serde_json::from_str(&line).map_err(|e| {
+                RequestError::NoReply(Error::Invalid(format!(
+                    "mcp server {}: malformed JSON-RPC reply to `{method}`: {e}",
+                    self.name
+                )))
+            })?;
+            let late = resp.get("id").and_then(Value::as_u64).is_some_and(|theirs| theirs < id);
+            if late || resp.get("method").is_some() {
+                continue;
+            }
+            return check_rpc_response(&resp, id, method, &self.name);
+        }
     }
 
-    /// Read one reply line, timing out per the configured timeout.
-    fn recv_line(&self, method: &str) -> Result<String> {
-        match self.rx.recv_timeout(self.timeout) {
+    /// Read one line, waiting until `deadline` at most.
+    fn recv_line(&self, method: &str, deadline: Instant) -> Result<String> {
+        match self.rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
             Ok(l) => Ok(l),
             Err(mpsc::RecvTimeoutError::Timeout) => Err(Error::Connector(format!(
                 "mcp server {}: timed out after {}s waiting for `{method}` reply",

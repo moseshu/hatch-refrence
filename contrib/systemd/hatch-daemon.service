@@ -3,7 +3,7 @@
 #   mkdir -p ~/.config/systemd/user
 #   cp contrib/systemd/hatch-daemon.service ~/.config/systemd/user/
 #   # put secrets in ~/.config/hatch/env (chmod 600), e.g.
-#   #   HATCH_LLM_BASE_URL=...  HATCH_LLM_MODEL=...  HATCH_LLM_API_KEY=...  HATCH_MAIL_PASSWORD=...
+#   #   HATCH_LLM_BASE_URL=...  HATCH_LLM_MODEL=...  HATCH_LLM_API_KEY=...
 #   systemctl --user daemon-reload
 #   systemctl --user enable --now hatch-daemon
 #   journalctl --user -u hatch-daemon -f

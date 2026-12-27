@@ -13,7 +13,8 @@ use hatch_llm::{Router, Workload};
 use hatch_policy::{Approval, ApprovalQueue, ApprovalStatus, Gatekeeper, PolicyConfig};
 use hatch_store::Db;
 use hatch_tools::builtin::ask_user::ASK_KIND;
-use hatch_tools::builtin::{add_general_tools, default_registry, GeneralTools};
+use hatch_office::office_registry;
+use hatch_tools::builtin::{add_general_tools, GeneralTools};
 use hatch_tools::ws_exec::WritePayload;
 use hatch_tools::{
     execute_approved, AskUserExecutor, ExecOutcome, ExecutorRegistry, Registry, WriteFileExecutor,
@@ -150,7 +151,7 @@ pub fn run_faults_eval(world: &FaultsWorld, mode: FtMode) -> Result<FaultsReport
         .with(Arc::new(AskUserExecutor));
     let tools = wrapped_tools(
         add_general_tools(
-            default_registry(),
+            office_registry(),
             &GeneralTools {
                 workspace: Some(crate::isolation::workspace(&project, None)?),
                 web_fetch: false,

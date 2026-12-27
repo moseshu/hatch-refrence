@@ -8,13 +8,15 @@ mod schema;
 
 use hatch_core::time::{now, to_rfc3339};
 use hatch_core::{Error, Result};
-use parking_lot::{ReentrantMutex, ReentrantMutexGuard};
+use parking_lot::{Mutex, ReentrantMutex, ReentrantMutexGuard};
 pub use rusqlite;
 pub use rusqlite::{params, Connection, OptionalExtension, Row};
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// Current schema version written to `meta`.
-pub const SCHEMA_VERSION: i64 = 32;
+pub const SCHEMA_VERSION: i64 = 35;
 
 /// Map rusqlite errors into the workspace error type.
 pub trait DbResultExt<T> {
@@ -34,6 +36,14 @@ impl<T> DbResultExt<T> for rusqlite::Result<T> {
 /// repository method called inside [`Db::transaction`] — never self-deadlock.
 pub struct Db {
     conn: ReentrantMutex<Connection>,
+    /// The sandboxes of an in-memory database, which live as long as it does.
+    sandboxes: Mutex<HashMap<String, Arc<Db>>>,
+}
+
+impl std::fmt::Debug for Db {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Db")
+    }
 }
 
 /// Locked connection handle returned by [`Db::conn`].
@@ -65,11 +75,34 @@ impl Db {
         Self::init(Connection::open_in_memory().db()?)
     }
 
+    /// A separate database for made-up data (a fixture world's mail,
+    /// calendar, contacts and memory), so that none of it is ever found in
+    /// this one, which holds the user's. The same name is the same database,
+    /// also after a restart: a file under `fixtures/` next to this one.
+    pub fn sandbox(&self, name: &str) -> Result<Arc<Db>> {
+        if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')) {
+            return Err(Error::Invalid(format!("sandbox name {name:?}")));
+        }
+        let file = self.conn().path().filter(|p| !p.is_empty()).map(PathBuf::from);
+        if let Some(file) = file {
+            let dir = file.with_file_name("fixtures");
+            return Ok(Arc::new(Db::open(&dir.join(format!("{name}.db")))?));
+        }
+        let mut kept = self.sandboxes.lock();
+        if let Some(db) = kept.get(name) {
+            return Ok(Arc::clone(db));
+        }
+        let db = Arc::new(Db::open_in_memory()?);
+        kept.insert(name.to_string(), Arc::clone(&db));
+        Ok(db)
+    }
+
     fn init(conn: Connection) -> Result<Db> {
         conn.pragma_update(None, "foreign_keys", "ON").db()?;
         conn.busy_timeout(std::time::Duration::from_secs(5)).db()?;
         let db = Db {
             conn: ReentrantMutex::new(conn),
+            sandboxes: Mutex::new(HashMap::new()),
         };
         db.migrate()?;
         Ok(db)
@@ -551,6 +584,53 @@ impl Db {
             c.execute(
                 "ALTER TABLE task_units ADD COLUMN origin TEXT NOT NULL DEFAULT ''",
                 [],
+            )
+            .db()?;
+        }
+        // v33: calls answered by the offline script, apart from the calls to
+        // a model that the budget is for. Only what the records prove moves:
+        // tasks on record as scripted, and batches carrying the script's own
+        // call ids, unless a run reserved a real call ('usage'). A task whose
+        // driver was never recorded may have run either way, so its count
+        // stays and is marked as undetermined. A fixture world proves
+        // nothing: `task run --live` used one too.
+        let unit_columns = {
+            let mut st = c.prepare("PRAGMA table_info(task_units)").db()?;
+            let columns = st.query_map([], |r| r.get::<_, String>(1)).db()?;
+            columns.collect::<rusqlite::Result<Vec<_>>>().db()?
+        };
+        if !unit_columns.iter().any(|n| n == "simulated_calls") {
+            c.execute_batch(
+                r#"ALTER TABLE task_units ADD COLUMN simulated_calls INTEGER NOT NULL DEFAULT 0;
+                UPDATE task_units SET simulated_calls = model_calls, model_calls = 0
+                 WHERE (task_id IN (SELECT task_id FROM task_run_params WHERE params_json LIKE '%"driver":"scripted"%')
+                        OR (step_id = 'gather' AND calls_json LIKE '%"id":"c-cal"%' AND calls_json LIKE '%"id":"c-mail"%'))
+                   AND task_id NOT IN (SELECT task_id FROM task_units WHERE step_id = 'usage')
+                   AND task_id NOT IN (SELECT task_id FROM task_run_params WHERE params_json LIKE '%"driver":"live"%');"#,
+            )
+            .db()?;
+        }
+        if !unit_columns.iter().any(|n| n == "undetermined_calls") {
+            c.execute_batch(
+                r#"ALTER TABLE task_units ADD COLUMN undetermined_calls INTEGER NOT NULL DEFAULT 0;
+                UPDATE task_units SET undetermined_calls = model_calls
+                 WHERE step_id != 'usage'
+                   AND task_id NOT IN (SELECT task_id FROM task_run_params WHERE params_json LIKE '%"driver":"live"%');"#,
+            )
+            .db()?;
+        }
+        // v35: whose mail a triage run sorted. The receipts of runs from
+        // before say so; a run that never finished has none and keeps ''.
+        let has_run_account = {
+            let mut st = c.prepare("PRAGMA table_info(workflow_runs)").db()?;
+            let columns = st.query_map([], |r| r.get::<_, String>(1)).db()?;
+            columns.collect::<rusqlite::Result<Vec<_>>>().db()?.iter().any(|n| n == "account")
+        };
+        if !has_run_account {
+            c.execute_batch(
+                "ALTER TABLE workflow_runs ADD COLUMN account TEXT NOT NULL DEFAULT '';
+                UPDATE workflow_runs SET account =
+                    COALESCE(json_extract(CASE WHEN json_valid(receipt) THEN receipt END, '$.source'), '');",
             )
             .db()?;
         }

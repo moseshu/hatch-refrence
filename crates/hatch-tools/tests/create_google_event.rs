@@ -13,9 +13,8 @@ use hatch_core::time::Timestamp;
 use hatch_core::Result;
 use hatch_policy::{ActionClass, ApprovalQueue, NewApproval};
 use hatch_store::Db;
-use hatch_tools::{
-    execute_approved, CreateGoogleEventExecutor, EventPayload, ExecOutcome, ExecutorRegistry,
-};
+use hatch_office::{CreateGoogleEventExecutor, EventPayload};
+use hatch_tools::{execute_approved, ExecOutcome, ExecutorRegistry};
 use std::sync::{Arc, Mutex};
 
 /// Canned Google writer: canned list/get answers, records inserts.

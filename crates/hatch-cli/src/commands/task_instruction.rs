@@ -8,10 +8,8 @@ use hatch_store::Db;
 use hatch_tasks::{TaskContext, TaskContextStore};
 
 /// The form of a brief, whatever it is about.
-const BRIEF_FORM: &str = "结果整理成简报，每条注明来源邮件。";
-
-/// A brief over a real mailbox when nobody said what it is about.
-const RECENT_MAIL: &str = "把最近邮件里的决定整理成简报，每条注明来源邮件";
+const BRIEF_FORM: &str =
+    "结果整理成简报，每条注明来源邮件。只交付简报：除非上面明确要求，不要另外提议邮件、日程或其他操作。";
 
 /// The goal the user submitted, with the instruction `given` for carrying
 /// it out: neither stands in for the other. `None` when there is neither.
@@ -22,15 +20,10 @@ pub(crate) fn of_task(db: &Db, task_id: &str, given: Option<&str>) -> Result<Opt
 /// The same for a brief, which also has a form, and whose turn has no
 /// other way to learn the acceptance criteria. `None` leaves a fixture
 /// world its own question.
-pub(crate) fn of_brief(
-    db: &Db,
-    task_id: &str,
-    given: Option<&str>,
-    source: &str,
-) -> Result<Option<String>> {
+pub(crate) fn of_brief(db: &Db, task_id: &str, given: Option<&str>) -> Result<Option<String>> {
     let context = context(db, task_id)?;
     let Some(mut text) = combine(&context, given) else {
-        return Ok((source == "gmail").then(|| RECENT_MAIL.to_string()));
+        return Ok(None);
     };
     if !context.goal.trim().is_empty() {
         text.push_str(&format!("\n\n{BRIEF_FORM}"));

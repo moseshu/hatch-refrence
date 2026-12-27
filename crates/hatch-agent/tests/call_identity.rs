@@ -11,7 +11,7 @@ use hatch_llm::scripted::ScriptedModel;
 use hatch_llm::{ChatRequest, ChatResponse, Router, ToolCall, ToolSpec};
 use hatch_policy::ActionClass;
 use hatch_test_support::agent::{call, Harness};
-use hatch_tools::builtin::default_registry;
+use hatch_office::office_registry;
 use hatch_tools::{DispatchOutcome, Tool, ToolContext, ToolOutput};
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -47,7 +47,7 @@ impl Tool for VaultRead {
 
 fn harness() -> Harness {
     let mut h = Harness::new();
-    h.tools = default_registry().with(Arc::new(VaultRead));
+    h.tools = office_registry().with(Arc::new(VaultRead));
     h
 }
 

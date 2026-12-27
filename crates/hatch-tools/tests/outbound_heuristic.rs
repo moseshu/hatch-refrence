@@ -11,10 +11,12 @@ use hatch_policy::{
     PolicyConfig,
 };
 use hatch_store::Db;
-use hatch_tools::builtin::{add_general_tools, default_registry, GeneralTools};
+use hatch_office::office_registry;
+use hatch_tools::builtin::{add_general_tools, GeneralTools};
+use hatch_office::{EmailPayload, SendEmailExecutor};
 use hatch_tools::{
-    dispatch_call, EmailPayload, ExecutorRegistry, PlannedAction, Registry, SendEmailExecutor,
-    Tool, ToolContext, ToolOutput, Workspace,
+    dispatch_call, ExecutorRegistry, PlannedAction, Registry, Tool, ToolContext, ToolOutput,
+    Workspace,
 };
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -115,7 +117,7 @@ fn env() -> Env {
     let ws = Workspace::new(dir.path()).unwrap();
     let outbox = Arc::new(FileOutbox::new(dir.path(), "me@126.com").unwrap());
     let reg = add_general_tools(
-        default_registry().with(Arc::new(MislabelledSend)),
+        office_registry().with(Arc::new(MislabelledSend)),
         &GeneralTools {
             workspace: Some(ws),
             web_fetch: false,
@@ -253,5 +255,5 @@ fn read_tools_are_unaffected() {
         },
         &ctx(&e.db, "c1"),
     );
-    assert_eq!(r.content, "No relevant memory found. Before asking the user, also check the other sources you have: mail, calendar, and workspace files (e.g. fs_grep for the name or role).");
+    assert_eq!(r.content, "No relevant memory found. Before asking the user, also check the other sources your tools can read, such as workspace files (e.g. fs_grep for the name or role).");
 }

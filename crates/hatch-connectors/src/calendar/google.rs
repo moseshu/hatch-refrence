@@ -7,25 +7,30 @@
 //! and parses its JSON output. The helper path comes from
 //! `HATCH_GWS_CLI` (see `crate::gws_cli`).
 //!
-//! Writes go to the `primary` calendar. An event with attendees
+//! Everything happens on the primary calendar of one configured account,
+//! addressed by that account and never as `primary`, which would mean
+//! whoever the helper is signed in as. An event with attendees
 //! notifies them (`sendUpdates: all`); every insert is followed by
 //! an `events get` that reads the event back, and the Google event
 //! id is the receipt — never a locally generated id.
 
 use super::google_parse::{parse_event, parse_event_list};
-use crate::gws_cli::{CliRunner, ProcessRunner};
+use crate::gws_cli::{read, CliRunner, GoogleAccount, GoogleService, ProcessRunner};
 use hatch_core::time::{to_rfc3339, Timestamp};
 use hatch_core::{Error, Result};
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// The calendar every write targets (the user's primary calendar).
-pub const PRIMARY_CALENDAR_ID: &str = "primary";
 /// A single helper call may run this long before it is killed.
 const INSERT_TIMEOUT: Duration = Duration::from_secs(120);
 const GET_TIMEOUT: Duration = Duration::from_secs(60);
 const LIST_TIMEOUT: Duration = Duration::from_secs(60);
+/// Most events asked for at a time (Google's own maximum) and most pages one
+/// list may take.
+const PAGE_SIZE: usize = 2500;
+const MAX_PAGES: usize = 10;
 
 /// A new event to create on Google Calendar. Times are UTC; the
 /// helper sends them as RFC3339 `dateTime` values.
@@ -63,25 +68,25 @@ pub trait GoogleCalendarWriter: Send + Sync {
     fn insert(&self, event: &NewGoogleEvent) -> Result<GoogleEvent>;
     /// Read one event back by its Google id.
     fn get(&self, event_id: &str) -> Result<GoogleEvent>;
-    /// Events overlapping `[start, end)` on the primary calendar.
+    /// All events overlapping `[start, end)` on the primary calendar, or an
+    /// error: never a part of them that passes for all.
     fn list(&self, start: Timestamp, end: Timestamp) -> Result<Vec<GoogleEvent>>;
 }
 
 /// The real writer: `calendar events insert` / `events get` /
 /// `events list` through the helper binary.
 pub struct GoogleCalendar {
+    account: GoogleAccount,
     runner: Arc<dyn CliRunner>,
 }
 
 impl GoogleCalendar {
-    pub fn new(cli: PathBuf) -> Self {
-        GoogleCalendar {
-            runner: Arc::new(ProcessRunner::new(cli)),
-        }
+    pub fn new(cli: PathBuf, account: &str) -> Self {
+        Self::with_runner(account, Arc::new(ProcessRunner::new(cli)))
     }
 
-    pub fn with_runner(runner: Arc<dyn CliRunner>) -> Self {
-        GoogleCalendar { runner }
+    pub fn with_runner(account: &str, runner: Arc<dyn CliRunner>) -> Self {
+        GoogleCalendar { account: GoogleAccount::new(account, GoogleService::Calendar, runner.clone()), runner }
     }
 }
 
@@ -110,10 +115,11 @@ impl GoogleCalendarWriter for GoogleCalendar {
             "events".into(),
             "insert".into(),
             "--params".into(),
-            params_json(PRIMARY_CALENDAR_ID, !event.attendees.is_empty()),
+            params_json(self.account.address(), !event.attendees.is_empty()),
             "--json".into(),
             body.to_string(),
         ];
+        self.account.verify()?;
         let out = self.runner.run(&argv, INSERT_TIMEOUT)?;
         parse_event(&out)
     }
@@ -124,29 +130,47 @@ impl GoogleCalendarWriter for GoogleCalendar {
             "events".into(),
             "get".into(),
             "--params".into(),
-            serde_json::json!({"calendarId": PRIMARY_CALENDAR_ID, "eventId": event_id}).to_string(),
+            serde_json::json!({"calendarId": self.account.address(), "eventId": event_id}).to_string(),
         ];
-        let out = self.runner.run(&argv, GET_TIMEOUT)?;
+        self.account.verify()?;
+        let out = read(&*self.runner, &argv, GET_TIMEOUT)?;
         parse_event(&out)
     }
 
     fn list(&self, start: Timestamp, end: Timestamp) -> Result<Vec<GoogleEvent>> {
-        let argv: Vec<String> = vec![
-            "calendar".into(),
-            "events".into(),
-            "list".into(),
-            "--params".into(),
-            serde_json::json!({
-                "calendarId": PRIMARY_CALENDAR_ID,
-                "timeMin": to_rfc3339(&start),
-                "timeMax": to_rfc3339(&end),
-                "singleEvents": true,
-                "orderBy": "startTime",
-            })
-            .to_string(),
-        ];
-        let out = self.runner.run(&argv, LIST_TIMEOUT)?;
-        parse_event_list(&out)
+        self.account.verify()?;
+        let mut params = serde_json::json!({
+            "calendarId": self.account.address(),
+            "timeMin": to_rfc3339(&start),
+            "timeMax": to_rfc3339(&end),
+            "singleEvents": true,
+            "orderBy": "startTime",
+            "maxResults": PAGE_SIZE,
+        });
+        let mut events = Vec::new();
+        let mut seen = HashSet::new();
+        for _ in 0..MAX_PAGES {
+            let argv: Vec<String> = vec![
+                "calendar".into(),
+                "events".into(),
+                "list".into(),
+                "--params".into(),
+                params.to_string(),
+            ];
+            let (page, next) = parse_event_list(&read(&*self.runner, &argv, LIST_TIMEOUT)?)?;
+            events.extend(page);
+            let Some(next) = next else {
+                return Ok(events);
+            };
+            if !seen.insert(next.clone()) {
+                break;
+            }
+            params["pageToken"] = next.into();
+        }
+        Err(Error::Connector(format!(
+            "Google 日历没有返回完整的日程（已读到 {} 个，后面还有），本次查询不完整，请缩小时间范围",
+            events.len()
+        )))
     }
 }
 

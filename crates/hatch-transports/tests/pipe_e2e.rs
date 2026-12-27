@@ -11,7 +11,7 @@ use hatch_core::Result;
 use hatch_llm::{ChatResponse, Router};
 use hatch_policy::{Gatekeeper, PolicyConfig};
 use hatch_store::Db;
-use hatch_tools::builtin::default_registry;
+use hatch_office::office_registry;
 use hatch_tools::{ExecutorRegistry, Registry};
 use hatch_transports::capability::CapabilityManifest;
 use hatch_transports::{
@@ -132,7 +132,7 @@ impl TurnRunner for StubRunner {
 }
 
 fn plain_tools(artifacts_root: &Path) -> (Registry, ExecutorRegistry, Gatekeeper) {
-    let tools = hatch_artifacts::tools::add_artifact_tools(default_registry(), artifacts_root);
+    let tools = hatch_artifacts::tools::add_artifact_tools(office_registry(), artifacts_root);
     let exec = ExecutorRegistry::new()
         .with(Arc::new(
             hatch_artifacts::executor::CreateArtifactExecutor::new(artifacts_root.to_path_buf()),

@@ -64,7 +64,7 @@ pub enum Admission {
     /// It may: with the step it now holds, if it needed one.
     Run(RunBasis),
     /// Every step that authorizes it is already held: the first one.
-    Held(StepClaim),
+    Held(Box<StepClaim>),
     /// The plan no longer authorizes actions at this version: why.
     Stale(String),
 }

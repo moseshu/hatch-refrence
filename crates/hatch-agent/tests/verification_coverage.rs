@@ -12,7 +12,7 @@ use hatch_policy::{
     ActionClass, ApprovalQueue, ApprovalStatus, Autonomy, GrantStore, NewApproval, NewGrant,
     PolicyConfig,
 };
-use hatch_tools::builtin::default_registry;
+use hatch_office::office_registry;
 use hatch_tools::verification::EvidenceCheck;
 use hatch_tools::{
     execute_approved, ActionExecutor, ExecContext, ExecOutcome, ExecutorRegistry, PlannedAction,
@@ -195,7 +195,7 @@ fn coverage_harness() -> Harness {
             &hatch_core::time::now(),
         )
         .unwrap();
-    h.tools = default_registry()
+    h.tools = office_registry()
         .with(Arc::new(DirectEvent))
         .with(Arc::new(StubBrowserSubmit))
         .with(Arc::new(StubBrowserOpen));
@@ -448,7 +448,7 @@ fn read_only_browser_open_approval_does_not_trigger_post_action_verification() {
     let mut policy = PolicyConfig::default();
     policy.set(ActionClass::FetchWeb, Autonomy::Draft);
     let mut h = Harness::with_policy(policy);
-    h.tools = default_registry().with(Arc::new(StubBrowserOpen));
+    h.tools = office_registry().with(Arc::new(StubBrowserOpen));
     h.exec = ExecutorRegistry::new().with(Arc::new(StubBrowserOpenExecutor));
 
     let model = Arc::new(ScriptedModel::ok(
@@ -2049,7 +2049,7 @@ fn model_error_after_approval_submit_persists_handoff_for_plain_run_turn() {
         .run_turn(&sid, "刚才的表单已批准执行，请继续核对两项详情。", &now)
         .unwrap();
     assert!(
-        seen.lock().unwrap().iter().any(|r| is_resume_classifier_request(r)),
+        seen.lock().unwrap().iter().any(is_resume_classifier_request),
         "the persisted task must be offered to the resume classifier"
     );
     assert!(

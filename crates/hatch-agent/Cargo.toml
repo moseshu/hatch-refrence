@@ -27,6 +27,7 @@ chrono-tz.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
+hatch-office.workspace = true
 hatch-test-support.workspace = true
 hatch-browser.workspace = true
 hatch-connectors.workspace = true

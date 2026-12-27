@@ -11,6 +11,7 @@ publish = false
 fixtures = []
 
 [dependencies]
+hatch-office.workspace = true
 hatch-agent.workspace = true
 hatch-browser.workspace = true
 hatch-connectors.workspace = true

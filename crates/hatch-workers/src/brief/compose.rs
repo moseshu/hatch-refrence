@@ -2,7 +2,7 @@
 //! that every item cites existing facts, lists whatever the model left out,
 //! and states coverage gaps itself.
 
-use super::facts::{Fact, FactKind, Gathered};
+use super::facts::{Fact, Gathered};
 use hatch_core::trust::wrap_untrusted;
 use hatch_core::{CancelToken, Error, Result};
 use hatch_llm::json_extract::extract_json;
@@ -40,7 +40,7 @@ pub struct Composed {
 
 fn prompt(user_name: &str, date: &str, facts: &[Fact]) -> ChatRequest {
     let system = TEMPLATE.replace("{user_name}", user_name).replace("{date}", date);
-    let list: Vec<String> = facts.iter().map(|f| format!("{} [{}] {}", f.id, f.kind.label(), f.text)).collect();
+    let list: Vec<String> = facts.iter().map(|f| format!("{} [{}] {}", f.id, f.label, f.text)).collect();
     let user = wrap_untrusted("brief_facts", &list.join("\n"));
     let mut req = ChatRequest::new(vec![ChatMessage::system(system), ChatMessage::user(user)]);
     req.json_mode = true;
@@ -109,16 +109,15 @@ pub fn render(date: &str, g: &Gathered, c: &Composed) -> String {
     if g.facts.is_empty() {
         s.push_str("无新事项。\n");
     } else {
-        let count = |k: FactKind| g.facts.iter().filter(|f| f.kind == k).count();
-        s.push_str(&format!(
-            "共 {} 条事实：邮件 {}，日程 {}，冲突 {}，待审批 {}，提醒 {}。\n",
-            g.facts.len(),
-            count(FactKind::Mail),
-            count(FactKind::Event),
-            count(FactKind::Conflict),
-            count(FactKind::Approval),
-            count(FactKind::Reminder)
-        ));
+        let mut counts: Vec<(&str, usize)> = Vec::new();
+        for f in &g.facts {
+            match counts.iter_mut().find(|(label, _)| *label == f.label) {
+                Some((_, n)) => *n += 1,
+                None => counts.push((&f.label, 1)),
+            }
+        }
+        let counts: Vec<String> = counts.iter().map(|(label, n)| format!("{label} {n}")).collect();
+        s.push_str(&format!("共 {} 条事实：{}。\n", g.facts.len(), counts.join("，")));
     }
     if let Some(why) = &c.fallback {
         if !g.facts.is_empty() {
@@ -137,7 +136,7 @@ pub fn render(date: &str, g: &Gathered, c: &Composed) -> String {
     if !rest.is_empty() {
         s.push_str(if c.sections.is_empty() { "\n## 事项\n" } else { "\n## 其他事项（简报正文未提及，原样列出）\n" });
         for f in rest {
-            s.push_str(&format!("- [{}] {} 〔{}〕\n", f.kind.label(), f.text, f.id));
+            s.push_str(&format!("- [{}] {} 〔{}〕\n", f.label, f.text, f.id));
         }
     }
     if !g.gaps.is_empty() {
@@ -149,7 +148,7 @@ pub fn render(date: &str, g: &Gathered, c: &Composed) -> String {
     if !c.sections.is_empty() {
         s.push_str("\n## 依据\n");
         for f in &g.facts {
-            s.push_str(&format!("- {} [{}] {}\n", f.id, f.kind.label(), f.text));
+            s.push_str(&format!("- {} [{}] {}\n", f.id, f.label, f.text));
         }
     }
     let by = if c.model.is_empty() { "程序（未使用模型）".to_string() } else { c.model.clone() };

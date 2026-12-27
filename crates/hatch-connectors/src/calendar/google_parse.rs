@@ -78,12 +78,15 @@ fn parse_attendees(v: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-pub(crate) fn parse_event_list(out: &str) -> Result<Vec<GoogleEvent>> {
+/// One page of a list, and the token of the next page if there is one.
+pub(crate) fn parse_event_list(out: &str) -> Result<(Vec<GoogleEvent>, Option<String>)> {
     let v: Value = serde_json::from_str(out)
         .map_err(|e| Error::Connector(format!("Google 日历返回的不是 JSON：{e}")))?;
     let items = v
         .get("items")
         .and_then(Value::as_array)
         .ok_or_else(|| Error::Connector("Google 日历返回的列表没有 items".into()))?;
-    items.iter().map(parse_event_value).collect()
+    let events = items.iter().map(parse_event_value).collect::<Result<_>>()?;
+    let next = v.get("nextPageToken").and_then(Value::as_str).filter(|t| !t.is_empty());
+    Ok((events, next.map(str::to_string)))
 }

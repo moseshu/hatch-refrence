@@ -1,6 +1,6 @@
 //! The Google Calendar event executor: the twin of
-//! [`CreateEventExecutor`](super::executors::CreateEventExecutor),
-//! kept in its own file so `executors.rs` stays under 400 lines.
+//! [`CreateEventExecutor`](crate::executors::CreateEventExecutor),
+//! for the primary calendar of a Google account.
 //!
 //! Same gate, same slot re-check, but the event goes to the real
 //! Google Calendar (primary) instead of the local store, and the
@@ -9,9 +9,10 @@
 //! `create_google_event` kind — an unapproved create never reaches
 //! the helper.
 
-use super::executors::{ActionExecutor, EventPayload, ExecContext};
+use crate::executors::EventPayload;
 use hatch_connectors::calendar::google::{GoogleCalendarWriter, NewGoogleEvent};
 use hatch_core::{Error, Result};
+use hatch_tools::{ActionExecutor, ExecContext};
 use serde_json::Value;
 use std::sync::Arc;
 
@@ -31,7 +32,7 @@ impl ActionExecutor for CreateGoogleEventExecutor {
         payload: &Value,
         receipt: &str,
         _ctx: &ExecContext,
-    ) -> Result<crate::verification::EvidenceCheck> {
+    ) -> Result<hatch_tools::verification::EvidenceCheck> {
         let p: EventPayload = serde_json::from_value(payload.clone())?;
         let id = receipt
             .strip_prefix("event ")
@@ -45,7 +46,7 @@ impl ActionExecutor for CreateGoogleEventExecutor {
             p.starts_at,
             p.ends_at,
             p.location,
-            crate::evidence_readers::addresses(p.attendees)
+            crate::readers::addresses(p.attendees)
         ]);
         let observed = serde_json::json!([
             e.id,
@@ -53,9 +54,9 @@ impl ActionExecutor for CreateGoogleEventExecutor {
             e.start,
             e.end,
             e.location,
-            crate::evidence_readers::addresses(e.attendees)
+            crate::readers::addresses(e.attendees)
         ]);
-        Ok(crate::verification::EvidenceCheck::compare(
+        Ok(hatch_tools::verification::EvidenceCheck::compare(
             "google-event-v1",
             "google_primary_get",
             id,
@@ -90,15 +91,14 @@ impl ActionExecutor for CreateGoogleEventExecutor {
         fields.insert("event.location".into(), serde_json::json!(e.location));
         fields.insert(
             "event.attendees".into(),
-            serde_json::json!(crate::evidence_readers::addresses(e.attendees)),
+            serde_json::json!(crate::readers::addresses(e.attendees)),
         );
         Ok(fields)
     }
 
-    // No `correction_target`: the event goes to the primary calendar of
-    // whatever account the helper is signed in to, and neither the payload
-    // nor the writer says which. Until one does, a pending event is
-    // cancelled and proposed again, not revised in place.
+    // No `correction_target`: the payload does not say whose calendar the
+    // event goes to. Until it does, a pending event is cancelled and
+    // proposed again, not revised in place.
     fn kind(&self) -> &'static str {
         "create_google_event"
     }
@@ -137,7 +137,7 @@ impl ActionExecutor for CreateGoogleEventExecutor {
                 attendees: p.attendees.clone(),
             })
             .map_err(|e| match e {
-                known @ Error::UnknownOutcome(_) => known,
+                known @ (Error::UnknownOutcome(_) | Error::NotAttempted { .. }) => known,
                 other => Error::UnknownOutcome(format!(
                     "Google insert 未获得可靠回执，必须对账：{other}"
                 )),

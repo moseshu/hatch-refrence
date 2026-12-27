@@ -11,7 +11,7 @@ use hatch_core::{Error, Result, Trust};
 use hatch_llm::scripted::{FnModel, ScriptedModel};
 use hatch_llm::{ChatMessage, ChatRequest, ChatResponse, LlmError, Role, Router, ToolCall};
 use hatch_policy::{ActionClass, PolicyConfig};
-use hatch_tools::builtin::default_registry;
+use hatch_office::office_registry;
 use serde_json::json;
 use std::sync::Arc;
 use hatch_test_support::suite::Suite;
@@ -198,7 +198,7 @@ fn long_context_failed_subagent_is_not_counted_as_success() {
         }
     }));
     let router = Router::single(model);
-    let tools = default_registry();
+    let tools = office_registry();
     let agent = Agent {
         db: &e.db,
         router: &router,

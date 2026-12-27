@@ -115,7 +115,7 @@ pub(crate) struct TurnSetup {
 /// scripted model.
 pub(crate) fn setup_turn(app: &App, workspace: Option<&Path>) -> Result<TurnSetup> {
     let gate = app.policy()?;
-    let executors = app.executors(false)?;
+    let executors = app.executors()?;
     // One registry construction, shared with the `hatch plan` commands
     // (see commands::tools): the planner validates against exactly the
     // registry the executor runs with.

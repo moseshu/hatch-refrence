@@ -9,12 +9,11 @@ use hatch_connectors::mail::fixture::FileOutbox;
 use hatch_llm::Router;
 use hatch_policy::{Gatekeeper, PolicyConfig};
 use hatch_store::Db;
-use hatch_tools::builtin::{add_general_tools, default_registry, GeneralTools};
+use hatch_office::office_registry;
+use hatch_tools::builtin::{add_general_tools, GeneralTools};
 use hatch_tools::workspace::Workspace;
-use hatch_tools::{
-    ActionExecutor, CreateEventExecutor, ExecutorRegistry, Registry, SendEmailExecutor,
-    WriteFileExecutor,
-};
+use hatch_office::{CreateEventExecutor, SendEmailExecutor};
+use hatch_tools::{ActionExecutor, ExecutorRegistry, Registry, WriteFileExecutor};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -61,7 +60,7 @@ impl Suite {
             .with(Arc::new(CreateEventExecutor))
             .with(Arc::new(WriteFileExecutor));
         let tools = add_general_tools(
-            default_registry(),
+            office_registry(),
             &GeneralTools {
                 workspace: Some(Workspace::new(&ws_root).unwrap()),
                 web_fetch: false,

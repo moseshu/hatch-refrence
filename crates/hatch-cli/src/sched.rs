@@ -4,14 +4,11 @@ use crate::app::{build_router, App, Limits};
 use anyhow::Result;
 use hatch_core::Error;
 use hatch_policy::{Notifier, Priority};
-use hatch_scheduler::{DaemonPaths, Engine, JobStore, NewJob};
-use hatch_tools::builtin::{add_general_tools, default_registry};
-use hatch_triage::TriageConfig;
-use hatch_workers::triage_sync::SourceFactory;
+use hatch_scheduler::{DaemonPaths, Engine, FnHandler, JobContext, JobOutcome, JobStore, NewJob};
+use hatch_tools::builtin::add_general_tools;
 use hatch_workers::{
-    brief, memory_extract, memory_flush, memory_synthesis, triage_sync, weekly_report,
-    BriefWorker, MemoryExtractWorker, MemoryFlushWorker, MemorySynthesisWorker, PromptWorker,
-    RouterFactory, TriageSyncWorker, WeeklyReportWorker,
+    brief, memory_extract, memory_flush, memory_synthesis, BriefWorker, MemoryExtractWorker,
+    MemoryFlushWorker, MemorySynthesisWorker, PromptWorker, RouterFactory,
 };
 use hatch_goals::FeedWorker;
 use std::sync::Arc;
@@ -22,14 +19,25 @@ use std::sync::Arc;
 /// job's purpose.
 pub const PROMPT_KIND: &str = hatch_tools::builtin::schedule::PROMPT_KIND;
 
-/// Every job kind the engine registers, in registration order. The
+/// Kinds an earlier version ran itself. A job of one stays the user's to
+/// remove; its runs are skipped with the reason, never failed.
+const RETIRED_KINDS: [&str; 2] = ["triage_sync", "weekly_report"];
+
+fn retired(ctx: &JobContext) -> hatch_core::Result<JobOutcome> {
+    Ok(JobOutcome::Skipped {
+        reason: format!(
+            "{} 已不再内置：请删除这个任务；需要同样的结果，可启用对应的 MCP 连接器后新建 {PROMPT_KIND} 任务",
+            ctx.job.kind
+        ),
+    })
+}
+
+/// Every job kind that can be created, in registration order. The
 /// `create_job` executor validates against this list, so an approved
 /// payload can never create a job nothing can run.
 pub fn job_kinds() -> Vec<String> {
     [
         brief::KIND,
-        weekly_report::KIND,
-        triage_sync::KIND,
         memory_flush::KIND,
         memory_extract::KIND,
         memory_synthesis::KIND,
@@ -59,11 +67,6 @@ pub fn router_factory(app: &App) -> Option<RouterFactory> {
     }))
 }
 
-pub fn mail_configured(app: &App) -> bool {
-    let m = &app.config.mail;
-    (m.source == "fixture" && !m.fixture_path.is_empty()) || !m.username.is_empty()
-}
-
 pub fn daemon_paths(app: &App) -> DaemonPaths {
     DaemonPaths::in_dir(&app.home)
 }
@@ -72,37 +75,11 @@ pub fn daemon_paths(app: &App) -> DaemonPaths {
 pub fn engine(app: &App) -> Result<Engine<'_>> {
     let router = router_factory(app);
     let attention = app.attention();
-    let home = app.home.clone();
-    let source: SourceFactory = Arc::new(move || {
-        let app = App::open(Some(&home)).map_err(|e| Error::Config(format!("{e:#}")))?;
-        app.source(None)
-            .map_err(|e| Error::Connector(format!("{e:#}")))
-    });
-    let triage = TriageSyncWorker {
-        router: router.clone(),
-        policy: app.policy()?.config,
-        executors: Arc::new(app.executors(false)?),
-        source,
-        config: TriageConfig {
-            user_name: app.config.user.name.clone(),
-            user_email: app.user_email(),
-            tz: app.tz,
-            fetch_limit: app.config.mail.fetch_limit,
-            approval_ttl_hours: 72,
-        },
-        attention: attention.clone(),
-    };
     let brief = BriefWorker {
         router: router.clone(),
         attention: attention.clone(),
         user_name: app.config.user.name.clone(),
-        mail_configured: mail_configured(app),
-    };
-    let weekly = WeeklyReportWorker {
-        router: router.clone(),
-        attention: attention.clone(),
-        user_name: app.config.user.name.clone(),
-        mail_configured: mail_configured(app),
+        sources: vec![],
     };
     let flush = MemoryFlushWorker {
         router,
@@ -122,13 +99,13 @@ pub fn engine(app: &App) -> Result<Engine<'_>> {
         router: router_factory(app),
         attention: attention.clone(),
         user_name: app.config.user.name.clone(),
-        mail_configured: mail_configured(app),
+        sources: vec![],
         prompt: app.config.feed.prompt.clone(),
     };
     // agent_prompt: the same tool surface as a chat turn (general +
     // artifact + skill tools, skill allowlist applied), no delegation.
     let general = app.general_tools(None)?;
-    let mut prompt_tools = add_general_tools(default_registry(), &general);
+    let mut prompt_tools = add_general_tools(app.base_tools(), &general);
     for t in app.artifact_tools() {
         prompt_tools = prompt_tools.with(t);
     }
@@ -160,7 +137,7 @@ pub fn engine(app: &App) -> Result<Engine<'_>> {
     let prompt_worker = PromptWorker {
         router: router_factory(app),
         policy: app.policy()?.config,
-        executors: Arc::new(app.executors(false)?),
+        executors: Arc::new(app.executors()?),
         tools: prompt_tools,
         attention: attention.clone(),
         user_name: app.config.user.name.clone(),
@@ -181,14 +158,12 @@ pub fn engine(app: &App) -> Result<Engine<'_>> {
     } else {
         app.config.tasks.heartbeat_secs
     };
-    Ok(Engine::new(&app.db, app.tz)
+    let engine = Engine::new(&app.db, app.tz)
         .with_grace(chrono::Duration::minutes(
             app.config.scheduler.grace_minutes.max(0),
         ))
         .with_heartbeat_secs(heartbeat_secs)
         .register(brief::KIND, Arc::new(brief))
-        .register(weekly_report::KIND, Arc::new(weekly))
-        .register(triage_sync::KIND, Arc::new(triage))
         .register(memory_flush::KIND, Arc::new(flush))
         .register(memory_extract::KIND, Arc::new(extract))
         .register(memory_synthesis::KIND, Arc::new(synthesis))
@@ -211,7 +186,8 @@ pub fn engine(app: &App) -> Result<Engine<'_>> {
                     &hatch_core::time::now(),
                 );
             }
-        })))
+        }));
+    Ok(RETIRED_KINDS.iter().fold(engine, |e, kind| e.register(kind, Arc::new(FnHandler(retired)))))
 }
 
 /// Default jobs created (disabled) by `hatch init`.
@@ -219,8 +195,6 @@ pub fn default_jobs() -> Vec<NewJob> {
     let mut brief = NewJob::new("daily-brief", brief::KIND, "daily 08:30");
     brief.catch_up = hatch_scheduler::CatchUp::Once;
     brief.done_condition = "当天的简报已生成（同一天只生成一次）".into();
-    let mut triage = NewJob::new("triage-sync", triage_sync::KIND, "every 30m");
-    triage.done_condition = "本次拉取的新邮件都已分诊；外发全部进入审批队列".into();
     let mut flush = NewJob::new("memory-flush", memory_flush::KIND, "daily 03:15");
     flush.delivery = hatch_scheduler::Delivery::Silent;
     flush.done_condition = "整理报告已生成；只合并近乎相同的记录，其余只提议".into();
@@ -232,21 +206,17 @@ pub fn default_jobs() -> Vec<NewJob> {
     synthesis.done_condition = "“当前理解”文档已更新；只读摘要，不写新记忆".into();
     let mut feed = NewJob::new("daily-feed", hatch_goals::FEED_KIND, "daily 07:30");
     feed.done_condition = "当天的动态已生成（同一天只生成一次），每条都标明来源事实".into();
-    let mut weekly = NewJob::new("weekly-report", weekly_report::KIND, "weekly MON 08:30");
-    weekly.done_condition = "本周周报已生成（同一周只生成一次）".into();
     for j in [
         &mut brief,
-        &mut triage,
         &mut flush,
         &mut extract,
         &mut synthesis,
         &mut feed,
-        &mut weekly,
     ] {
         j.enabled = false;
         j.owner = "system".into();
     }
-    vec![brief, triage, flush, extract, synthesis, feed, weekly]
+    vec![brief, flush, extract, synthesis, feed]
 }
 
 /// Create the default jobs that do not exist yet. Returns the names created.

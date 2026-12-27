@@ -175,16 +175,33 @@ impl ImapSource {
             None => format!("SINCE {}", (*now - Duration::days(7)).format("%d-%b-%Y")),
         };
         let mut uids: Vec<u32> = s.uid_search(&criteria)?.into_iter().filter(|u| after_uid.map(|a| *u > a).unwrap_or(true)).collect();
-        if uids.len() > limit {
-            uids = uids.split_off(uids.len() - limit);
-        }
+        // The caller moves its cursor to the last mail it gets, so whatever
+        // does not fit has to come after that one.
+        uids.truncate(limit);
         let mut out = Vec::new();
         for uid in uids {
             let raw = s.uid_fetch(uid)?;
-            out.push(parse_rfc822(&raw, Some(uid))?);
+            // One broken mail must not keep back every later one, nor
+            // disappear without a word.
+            out.push(parse_rfc822(&raw, Some(uid)).unwrap_or_else(|_| unreadable(uid, &raw)));
         }
         s.logout()?;
         Ok(out)
+    }
+}
+
+/// What stands in for a mail that cannot be parsed.
+fn unreadable(uid: u32, raw: &[u8]) -> ParsedMail {
+    let digest = hatch_core::ids::digest(&[&uid.to_string(), &String::from_utf8_lossy(raw)]);
+    ParsedMail {
+        uid: Some(uid),
+        message_id: format!("<{}@unreadable.hatch.generated>", &digest[..24]),
+        from_addr: String::new(),
+        from_name: String::new(),
+        to: vec![],
+        subject: "（无法解析的邮件）".into(),
+        sent_at: None,
+        body: format!("邮箱里 UID 为 {uid} 的邮件无法解析，请直接在邮箱中查看。"),
     }
 }
 

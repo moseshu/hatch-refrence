@@ -3,11 +3,10 @@
 //! task (`task_run_params`, schema v20) so a worker resuming after
 //! a daemon restart needs no CLI flags.
 //!
-//! The shape mirrors the CLI's `task run` flags: a fixture task
-//! names its eval world, a Gmail task names its account + scope +
-//! invite spec. The resident worker interprets the row back into
-//! `run_worker` / `run_worker_gmail` inputs; the API create handler
-//! validates it first, so a stored row is always runnable.
+//! The shape mirrors the CLI's `task run` flags; a fixture task names
+//! its eval world. The resident worker interprets the row back into
+//! `run_worker` inputs; the API create handler validates it first, so
+//! a stored row is always runnable.
 //!
 //! The payload hash is the sha256 of the canonical JSON (serde_json
 //! objects sort their keys, so the same content hashes the same way
@@ -15,13 +14,15 @@
 //! different hash is a conflict, not a silent duplicate.
 
 use super::task_driver::Driver;
-use super::task_run_params_gmail::{default_title, parse_invite, InviteParams};
-use crate::commands::task_kinds::is_known_kind;
+use super::task_may_propose::{self, Proposal};
+use crate::commands::task_kinds::{is_known_kind, DEFAULT_KIND, OFFICE_FLOWS};
 use hatch_core::{Error, Result};
 use hatch_store::Db;
 use hatch_tasks::{CreateOutcome, RunParamsRecord, TaskRunParams, TaskStore};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 /// One task's execution parameters, as created (API) or inherited
@@ -48,21 +49,18 @@ pub struct RunParams {
     pub prompt: Option<String>,
     #[serde(default = "default_timezone")]
     pub timezone: String,
-    /// Gmail search query (gmail source).
+    /// What a task over a mail account recorded, in an earlier version that
+    /// ran one. Kept so such a row still reads, and hashes, as it was.
     #[serde(default = "default_gmail_query")]
     pub gmail_query: String,
-    /// How many recent messages to sync, 1..=20 (gmail source).
     #[serde(default = "default_gmail_max")]
     pub gmail_max: u64,
-    /// The real account's address (gmail source, required).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gmail_user: Option<String>,
-    /// The account owner's display name (gmail source).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gmail_name: Option<String>,
-    /// Invite arguments (gmail + meeting-invite kind).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub invite: Option<InviteParams>,
+    pub invite: Option<Value>,
     /// Model-call budget (0 = unlimited).
     #[serde(default)]
     pub max_model_calls: u64,
@@ -88,6 +86,10 @@ pub struct RunParams {
     pub react_max_tool_calls: u64,
     #[serde(default)]
     pub react_timeout_secs: u64,
+    /// What the user asked this task to propose besides its report, see
+    /// `task_may_propose`. Empty = nothing.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub may_propose: BTreeSet<Proposal>,
 }
 
 fn default_version() -> u32 {
@@ -98,28 +100,28 @@ fn default_source() -> String {
     "fixture".to_string()
 }
 
-pub(crate) fn default_timezone() -> String {
+fn default_timezone() -> String {
     "Asia/Shanghai".to_string()
 }
 
-pub(crate) fn default_gmail_query() -> String {
+fn default_gmail_query() -> String {
     "is:unread".to_string()
 }
 
-pub(crate) fn default_gmail_max() -> u64 {
+fn default_gmail_max() -> u64 {
     10
 }
 
 impl RunParams {
-    /// Parse + validate a create body into parameters. Mirrors the
-    /// CLI's `task run` validation (`gmail_run_from_flags`): the
-    /// same flags, the same bounds, the same required fields.
+    /// Parse + validate a create body into parameters.
     pub fn from_create_body(body: &serde_json::Value) -> Result<RunParams> {
-        let kind = body
-            .get("kind")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| Error::Invalid("缺少字段 kind（字符串）".into()))?
-            .to_string();
+        let kind = match body.get("kind") {
+            None | Some(serde_json::Value::Null) => DEFAULT_KIND.to_string(),
+            Some(v) => v
+                .as_str()
+                .ok_or_else(|| Error::Invalid("kind 须为字符串".into()))?
+                .to_string(),
+        };
         if !is_known_kind(&kind) {
             return Err(Error::Invalid(format!(
                 "未知任务 kind {kind}（已知 kind：{}）",
@@ -130,16 +132,11 @@ impl RunParams {
             .get("source")
             .and_then(|v| v.as_str())
             .unwrap_or("fixture");
-        if source != "fixture" && source != "gmail" {
-            return Err(Error::Invalid(format!(
-                "未知来源 {source}（fixture/gmail）"
-            )));
+        if source != "fixture" {
+            return Err(Error::Invalid(super::task_source::no_such_source(source)));
         }
         let world = match body.get("world").and_then(|v| v.as_str()) {
             Some(w) => {
-                if source == "gmail" {
-                    return Err(Error::Invalid("world 与 source gmail 不能同时用".into()));
-                }
                 let p = absolutize(w)?;
                 if !p.is_dir() {
                     return Err(Error::Invalid(format!(
@@ -156,33 +153,10 @@ impl RunParams {
         // delegate-join tasks submitted from chat carry no world —
         // the resident worker runs them on a synthetic persona world
         // instead (see `run_ready_task`).
-        if source == "fixture"
-            && world.is_none()
-            && matches!(kind.as_str(), "meeting-brief" | "meeting-invite" | "weekly-report")
-        {
-            return Err(Error::Invalid("fixture 模式需要 world <dir>".into()));
-        }
-        let gmail_max = body.get("gmail_max").and_then(|v| v.as_u64()).unwrap_or(10);
-        if source == "gmail" && !(1..=20).contains(&gmail_max) {
-            return Err(Error::Invalid(
-                "gmail_max 须在 1..=20 之间（试点一次最多 20 封）".into(),
-            ));
-        }
-        let gmail_user = body
-            .get("gmail_user")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
-        if source == "gmail" && gmail_user.is_none() {
-            return Err(Error::Invalid("source gmail 需要 gmail_user <邮箱>".into()));
-        }
-        let invite = match body.get("invite") {
-            Some(v) if !v.is_null() => Some(parse_invite(v)?),
-            _ => None,
-        };
-        if kind == "meeting-invite" && source == "gmail" && invite.is_none() {
-            return Err(Error::Invalid(
-                "会议邀请需要 invite {event_title, event_start, attendee_email}".into(),
-            ));
+        if world.is_none() && OFFICE_FLOWS.contains(&kind.as_str()) {
+            return Err(Error::Invalid(format!(
+                "{kind} 只能在夹具世界上运行：用 world <dir> 指定"
+            )));
         }
         // P1: the routed execution mode + ReAct caps, persisted so
         // the worker can validate them against the kind before
@@ -196,11 +170,15 @@ impl RunParams {
             Some(v) => Driver::parse(v.as_str().unwrap_or_default())?,
         };
         driver.check(&kind, source, world.is_some())?;
-        let title = body
-            .get("title")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string())
-            .unwrap_or_else(|| default_title(&kind, invite.as_ref()));
+        let prompt = body.get("prompt").and_then(|v| v.as_str()).map(str::to_string);
+        let title = match body.get("title").and_then(|v| v.as_str()) {
+            Some(t) => t.to_string(),
+            None => default_title(&kind, prompt.as_deref()),
+        };
+        // An open task is carried out from what it says.
+        if kind == DEFAULT_KIND && title.trim().is_empty() {
+            return Err(Error::Invalid("缺少任务内容：请填写 title 或 prompt".into()));
+        }
         let out_dir = match body.get("out_dir").and_then(|v| v.as_str()) {
             Some(d) => Some(absolutize(d)?),
             None => None,
@@ -212,27 +190,17 @@ impl RunParams {
             world,
             out_dir,
             title,
-            prompt: body
-                .get("prompt")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string()),
+            prompt,
             timezone: body
                 .get("timezone")
                 .and_then(|v| v.as_str())
                 .unwrap_or("Asia/Shanghai")
                 .to_string(),
-            gmail_query: body
-                .get("gmail_query")
-                .and_then(|v| v.as_str())
-                .unwrap_or("is:unread")
-                .to_string(),
-            gmail_max,
-            gmail_user,
-            gmail_name: body
-                .get("gmail_name")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string()),
-            invite,
+            gmail_query: default_gmail_query(),
+            gmail_max: default_gmail_max(),
+            gmail_user: None,
+            gmail_name: None,
+            invite: None,
             max_model_calls: body
                 .get("max_model_calls")
                 .and_then(|v| v.as_u64())
@@ -246,6 +214,7 @@ impl RunParams {
             react_max_steps,
             react_max_tool_calls,
             react_timeout_secs,
+            may_propose: task_may_propose::parse(body)?,
         })
     }
 
@@ -348,6 +317,23 @@ impl RunParams {
         Ok(())
     }
 
+}
+
+/// The title when the client did not give one: kind-based, like the
+/// worker's own derivation for a fresh task.
+fn default_title(kind: &str, prompt: Option<&str>) -> String {
+    match kind {
+        "meeting-invite" => "会议邀请".to_string(),
+        "delegate-join" => "汇合：子任务结果".to_string(),
+        "weekly-report" => "周报".to_string(),
+        "meeting-brief" => "简报：最近邮件".to_string(),
+        _ => short_title(prompt.unwrap_or_default()),
+    }
+}
+
+/// A title made from what was asked.
+pub(crate) fn short_title(asked: &str) -> String {
+    asked.trim().chars().take(30).collect()
 }
 
 /// Resolve a path from a create body: absolute stays, relative is

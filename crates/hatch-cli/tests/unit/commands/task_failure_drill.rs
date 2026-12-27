@@ -16,7 +16,7 @@ use hatch_plan::{
 use hatch_policy::{ActionClass, ApprovalQueue, ApprovalStatus, Gatekeeper, PolicyConfig};
 use hatch_store::Db;
 use hatch_tasks::{StepSpec, TaskStore, UnitStore};
-use hatch_tools::builtin::default_registry;
+use hatch_office::office_registry;
 use hatch_tools::{execute_approved, ExecutorRegistry, Registry, Tool, ToolContext, ToolOutput};
 use serde_json::json;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -161,7 +161,7 @@ fn run_deps<'a>(
 fn failure_classification_and_routing() {
     // Transient: a flaky tool fails once with a timeout, then works.
     let db = Db::open_in_memory().unwrap();
-    let mut reg = default_registry();
+    let mut reg = office_registry();
     reg.register(Arc::new(FlakyTool {
         calls: AtomicUsize::new(0),
     }));

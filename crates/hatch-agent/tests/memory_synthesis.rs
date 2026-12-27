@@ -9,13 +9,13 @@ use hatch_llm::{ChatResponse, Router};
 use hatch_memory::{save_synthesis, MemoryStore, NewClaim, SynthesisDoc};
 use hatch_policy::{Gatekeeper, PolicyConfig};
 use hatch_store::Db;
-use hatch_tools::builtin::default_registry;
+use hatch_office::office_registry;
 use hatch_tools::ExecutorRegistry;
 use std::sync::Arc;
 
 fn agent(db: &Db, model: Arc<ScriptedModel>) -> Agent<'_> {
     let router = Box::leak(Box::new(Router::single(model)));
-    let tools = Box::leak(Box::new(default_registry()));
+    let tools = Box::leak(Box::new(office_registry()));
     let exec = Box::leak(Box::new(ExecutorRegistry::new()));
     let gate = Box::leak(Box::new(Gatekeeper::new(PolicyConfig::default())));
     Agent { db, router, tools, executors: exec, gate, config: AgentConfig::default() }

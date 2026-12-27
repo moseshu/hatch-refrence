@@ -198,14 +198,10 @@ pub(crate) fn build_child_result(db: &Db, task_id: &str) -> Result<ChildResult> 
     Ok(result)
 }
 
-/// The file an artifact step wrote: the output says `简报已写入
-/// <path>`; fall back to the step arguments' `path`.
+/// The file an artifact step wrote, as its output says; fall back to the step arguments' `path`.
 fn artifact_path(s: &hatch_tasks::TaskStep) -> Option<String> {
-    if let Some(p) = s.output.strip_prefix("简报已写入 ") {
-        let p = p.trim();
-        if !p.is_empty() {
-            return Some(p.to_string());
-        }
+    if let Some(p) = super::task_steps::written_path(&s.output) {
+        return Some(p.to_string());
     }
     s.arguments
         .get("path")

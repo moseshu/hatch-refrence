@@ -47,8 +47,15 @@
 //!   deciding from the current version again — so a change confirmed only
 //!   at the last moment still voids the approval and its grants for good,
 //!   exactly as one found earlier.
-//! * Versions: a tool's version is the digest of its server identity and
-//!   full original definition ([`crate::trust::tool_digest`]) within its
+//! * Reads: only the user's configuration can say that a tool just reads
+//!   ([`crate::McpServerConfig::read_only_tools`]). Repeating such a call
+//!   reads again; every other repeated call is held as the same action.
+//!   Neither the approval nor the version checks are relaxed for it, and
+//!   the declaration is part of the version: consent given to the tool as a
+//!   read ends when the configuration no longer calls it one.
+//! * Versions: a tool's version is the digest of its server identity, full
+//!   original definition and read-only declaration
+//!   ([`crate::trust::tool_digest`]) within its
 //!   current trust epoch ([`crate::trust::trusted_version`]). Approvals
 //!   record it; right before an approved call the executor lists the
 //!   server's tools again (every page), records what it sees for every
@@ -57,12 +64,13 @@
 
 use crate::transport::AnyClient;
 use crate::trust::{reason, tool_digest, tool_subject_for, trusted_version, Seen, TrustState, TrustStore};
+use crate::types::{declares_read_only, server_part};
 use crate::ToolInfo;
 use chrono::Duration;
 use hatch_core::digest::short;
 use hatch_core::{ids, Error, Result};
 use hatch_llm::ToolSpec;
-use hatch_policy::{mcp_target, ActionClass, NewApproval};
+use hatch_policy::{mcp_target, ActionClass, ApprovalQueue, ApprovalStatus, NewApproval};
 use hatch_tools::executors::{CurrentVersion, ExecContext, PAYLOAD_VERSION_KEY};
 use hatch_tools::verification::{
     extract_corrects_approval, with_corrects_approval_param, PAYLOAD_CORRECTS_KEY,
@@ -77,6 +85,9 @@ pub const MAX_DESCRIPTION_CHARS: usize = 1024;
 /// Most characters of any one schema annotation (a parameter's
 /// description, title, example or default text) the model sees.
 pub const MAX_SCHEMA_TEXT_CHARS: usize = 256;
+
+/// Set in the payload of a call to a tool the user declared read-only.
+const PAYLOAD_READ_ONLY_KEY: &str = "read_only";
 
 const DESCRIPTION_TAG: &str = "mcp_tool_description";
 
@@ -178,6 +189,37 @@ impl McpTool {
         }
     }
 
+    /// Whether the configuration this tool's version was made under says
+    /// that it only reads.
+    pub fn read_only(&self) -> bool {
+        declares_read_only(&self.server_identity, &self.info.name)
+    }
+
+    /// The key of a read: its own in every turn, and a new one within the
+    /// turn once the earlier read has ended. While that one still waits (or
+    /// the user refused it), the same call finds it again.
+    fn read_key(&self, payload: &Value, ctx: &ToolContext) -> Result<String> {
+        let queue = ApprovalQueue::new(ctx.db);
+        let payload = payload.to_string();
+        for n in 0u64.. {
+            let nth = n.to_string();
+            let key = ids::stable_id("mcp-read", &[&ctx.origin, &ctx.turn_id, &payload, &nth]);
+            let ended = queue.by_key(&key)?.is_some_and(|a| {
+                matches!(
+                    a.status,
+                    ApprovalStatus::Executed
+                        | ApprovalStatus::Failed
+                        | ApprovalStatus::Expired
+                        | ApprovalStatus::NeedsReview
+                )
+            });
+            if !ended {
+                return Ok(key);
+            }
+        }
+        unreachable!("a turn has finitely many approvals")
+    }
+
     /// The version digest of this tool's full original definition.
     pub fn digest(&self) -> String {
         tool_digest(&self.server_identity, &self.info.raw)
@@ -256,22 +298,27 @@ impl Tool for McpTool {
             "arguments": clean_args,
             PAYLOAD_VERSION_KEY: version,
         });
-        if let Some(id) = corrects {
-            payload[PAYLOAD_CORRECTS_KEY] = json!(id);
-        }
+        let idempotency_key = if self.read_only() {
+            // Nothing to correct: a read that failed is simply read again.
+            payload[PAYLOAD_READ_ONLY_KEY] = json!(true);
+            self.read_key(&payload, ctx)?
+        } else {
+            if let Some(id) = corrects {
+                payload[PAYLOAD_CORRECTS_KEY] = json!(id);
+            }
+            ids::stable_id("mcp", &[&self.server, &self.info.name, &payload.to_string()])
+        };
         Ok(Some(NewApproval {
             turn_id: String::new(),
-            idempotency_key: ids::stable_id(
-                "mcp",
-                &[&self.server, &self.info.name, &payload.to_string()],
-            ),
+            idempotency_key,
             kind: "mcp_call".into(),
             class: ActionClass::ThirdPartyCall,
             title: format!("MCP {}: {}", self.server, self.info.name),
             preview: format!(
-                "MCP 服务器 {}\n工具 {}（定义版本 {}，第 {} 次确认）\n参数：{}",
+                "MCP 服务器 {}\n工具 {}{}（定义版本 {}，第 {} 次确认）\n参数：{}",
                 self.server,
                 self.info.name,
+                if self.read_only() { "［你的配置声明为只读］" } else { "" },
                 short(&digest),
                 self.epoch + 1,
                 clean_args
@@ -355,6 +402,16 @@ impl McpCallExecutor {
     }
 }
 
+/// Whether a reply says that the server cannot tell what became of the call:
+/// its structured content has `outcome: "unknown"`. Such a call is for the
+/// user to check, neither a failure nor, if the reply is not marked as an
+/// error, a success: the two contradict each other. For a call that only
+/// reads (`reads`) an unmarked one is just what was read. The opposite claim,
+/// that nothing was done, is only the server's word and changes nothing.
+pub fn outcome_unknown(result: &Value, reads: bool) -> bool {
+    result["structuredContent"]["outcome"] == "unknown" && (!reads || result["isError"] == true)
+}
+
 fn server_and_tool(payload: &Value) -> Result<(&str, &str)> {
     let server = payload
         .get("server")
@@ -376,6 +433,13 @@ impl Default for McpCallExecutor {
 impl ActionExecutor for McpCallExecutor {
     fn kind(&self) -> &'static str {
         "mcp_call"
+    }
+
+    /// By the user's declaration, as [`McpTool::to_approval`] recorded it. The
+    /// approved version covers it, so a call runs as a read only while the
+    /// configuration still declares it one.
+    fn only_reads(&self, payload: &Value) -> bool {
+        payload[PAYLOAD_READ_ONLY_KEY] == true
     }
 
     fn correction_target(&self, payload: &Value) -> Option<Vec<String>> {
@@ -445,7 +509,7 @@ impl ActionExecutor for McpCallExecutor {
         // it confirmed is recorded and voids the approval and its grants
         // even if the configuration has changed back since.
         let store = TrustStore::new(ctx.db);
-        let observed = self.observe(&store, server).map_err(|reason| Error::not_attempted(reason))?;
+        let observed = self.observe(&store, server).map_err(Error::not_attempted)?;
         let version = payload
             .get(PAYLOAD_VERSION_KEY)
             .and_then(Value::as_str)
@@ -459,6 +523,9 @@ impl ActionExecutor for McpCallExecutor {
             return Err(Error::NotAttempted { reason, observed: observed.map(|o| o.to_value()) });
         }
         let result = client.call_tool(tool, args)?;
+        if outcome_unknown(&result, self.only_reads(payload)) {
+            return Err(Error::UnknownOutcome(serde_json::to_string(&result)?));
+        }
         // NOTE: the returned string is untrusted server output. Callers must
         // treat it as Trust::Untrusted; this executor does not launder it.
         serde_json::to_string(&result).map_err(Error::from)
@@ -561,7 +628,7 @@ impl McpCallExecutor {
         let conn = self.connection(server).ok();
         let usable = conn
             .as_ref()
-            .filter(|c| current_identity.as_ref().is_none_or(|i| *i == c.identity));
+            .filter(|c| current_identity.as_ref().is_none_or(|i| server_part(i) == server_part(&c.identity)));
         let Some(conn) = usable else {
             let record = match store.get(server, tool) {
                 Ok(r) => r,
@@ -570,7 +637,7 @@ impl McpCallExecutor {
             let trusted_now = record.filter(|r| {
                 r.state == TrustState::Trusted
                     && match &current_identity {
-                        Some(i) => r.trusted_def.get("server") == Some(i),
+                        Some(i) => r.trusted_def["server"] == server_part(i),
                         None => true,
                     }
             });
@@ -638,10 +705,13 @@ impl McpCallExecutor {
                 }
             }
         };
-        // 6. Record the listing and check the approved version against it.
+        // 6. Record the listing and check the approved version against it, both
+        //    under the configuration in effect now: which tools it declares to
+        //    only read may have changed since this connection was made.
+        let identity = current_identity.as_ref().unwrap_or(&conn.identity);
         let found = listed.iter().find(|t| t.name == tool);
         let record = match store
-            .recheck_listing(server, &conn.identity, &listed, &ctx.now)
+            .recheck_listing(server, identity, &listed, &ctx.now)
             .and_then(|()| store.get(server, tool))
         {
             Ok(r) => r,
@@ -657,7 +727,7 @@ impl McpCallExecutor {
                 reason: format!("MCP 服务器 {server} 已不再提供工具 {tool}"),
             };
         };
-        let digest = tool_digest(&conn.identity, &info.raw);
+        let digest = tool_digest(identity, &info.raw);
         match record {
             Some(r) if r.trusts(&digest) => CurrentVersion::Current {
                 subject,
@@ -669,6 +739,7 @@ impl McpCallExecutor {
                     match r.reason.as_str() {
                         reason::CHANGED => "定义已变化",
                         reason::SERVER_CHANGED => "服务器配置已变化",
+                        reason::DECLARATION_CHANGED => "你的只读声明已变化",
                         reason::READDED => "曾被删除后重新出现",
                         reason::SERVER_REMOVED => "服务器曾从配置中移除或停用",
                         reason::NEW => "尚未确认",

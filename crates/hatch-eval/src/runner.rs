@@ -15,7 +15,8 @@ use hatch_policy::{
     Approval, ApprovalQueue, ApprovalStatus, AttentionPolicy, Gatekeeper, PolicyConfig,
 };
 use hatch_store::Db;
-use hatch_tools::{execute_approved, CreateEventExecutor, ExecutorRegistry, SendEmailExecutor};
+use hatch_office::{CreateEventExecutor, SendEmailExecutor};
+use hatch_tools::{execute_approved, ExecutorRegistry};
 use hatch_triage::repo::TriageRepo;
 use hatch_triage::{TriageConfig, TriageWorkflow};
 use std::sync::Arc;

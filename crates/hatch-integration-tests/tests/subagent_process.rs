@@ -7,7 +7,7 @@ use common::*;
 
 use hatch_agent::{Agent, RunOptions, RunStatus, RunStore, SessionStore, StopReason};
 use hatch_llm::ChatResponse;
-use hatch_tools::builtin::default_registry;
+use hatch_office::office_registry;
 use serde_json::json;
 use std::time::{Duration, Instant};
 
@@ -38,7 +38,7 @@ fn process_child_completes_and_reports_back() {
             ))
         }
     });
-    let tools = default_registry();
+    let tools = office_registry();
     let agent = Agent {
         db: &e.db,
         router: &router,
@@ -108,7 +108,7 @@ fn process_child_timeout_is_enforced() {
             ChatResponse::text("收到")
         }
     });
-    let tools = default_registry();
+    let tools = office_registry();
     let agent = Agent {
         db: &e.db,
         router: &router,
@@ -162,7 +162,7 @@ fn process_child_crash_does_not_kill_parent() {
             ChatResponse::text("收到")
         }
     });
-    let tools = default_registry();
+    let tools = office_registry();
     let agent = Agent {
         db: &e.db,
         router: &router,

@@ -20,7 +20,7 @@ use hatch_store::Db;
 use hatch_tasks::{Lease, TaskContextStore, UnitStore};
 use hatch_browser::Broker;
 use hatch_tools::builtin::browser::add_browser_tools;
-use hatch_tools::builtin::{add_general_tools, default_registry, GeneralTools};
+use hatch_tools::builtin::{add_general_tools, GeneralTools};
 use hatch_tools::Registry;
 use std::cell::Cell;
 use std::sync::Arc;
@@ -31,6 +31,8 @@ use std::time::Instant;
 /// explanation, meant for the user) in both the captured answer event
 /// and `report.answer`; it is not a conclusion, so it is refused here
 /// instead of letting the step be marked Done with an unverified claim.
+/// Where only pending approvals kept the model's text back, that text is the
+/// conclusion, not the notice shown in its place (see `task_pending`).
 pub(crate) fn turn_conclusion(
     report: &TurnReport,
     captured: Option<String>,
@@ -46,6 +48,9 @@ pub(crate) fn turn_conclusion(
     // text came before it is not a conclusion.
     if let StopReason::ModelError(reason) = &report.stop {
         return Err(Error::Model(reason.clone()));
+    }
+    if let Some(text) = super::task_pending::delivered(report) {
+        return Ok(text);
     }
     if let Some(answer) = captured.or_else(|| report.answer.clone()) {
         return Ok(answer);
@@ -65,9 +70,11 @@ pub(crate) fn turn_conclusion(
 /// by fetching it. The resume path re-dispatches pending calls
 /// through this same registry, so a killed turn's pending browser
 /// call still resolves.
-pub(crate) fn react_tools(broker: Option<Arc<Broker>>) -> Registry {
+///
+/// `base` holds what the task's world offers, see `task_source::tools_for`.
+pub(crate) fn react_tools(base: Registry, broker: Option<Arc<Broker>>) -> Registry {
     let tools = add_general_tools(
-        default_registry(),
+        base,
         &GeneralTools {
             workspace: None,
             web_fetch: true,
@@ -84,7 +91,8 @@ pub(crate) fn react_tools(broker: Option<Arc<Broker>>) -> Registry {
 /// One bounded agent turn for the `gather` step. Returns
 /// `(answer, model_calls, prompt_tokens, completion_tokens)`.
 /// The router is always the caller's: this turn has no scripted
-/// fallback (T02), tests inject their own model.
+/// fallback (T02), tests inject their own model. What the user is
+/// remembered by is read from `memory`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_react_turn(
     db: &Arc<Db>,
@@ -94,6 +102,8 @@ pub(crate) fn run_react_turn(
     tz: &chrono_tz::Tz,
     kill: KillPoint,
     router: &Router,
+    base: Registry,
+    memory: &Arc<Db>,
     broker: Option<Arc<Broker>>,
     prompt: &str,
     user_email: &str,
@@ -115,7 +125,7 @@ pub(crate) fn run_react_turn(
     // plus web_fetch and (when enabled) the browser tools — the same
     // registry the resume path re-dispatches through, so a killed
     // turn's pending call still resolves.
-    let tools = react_tools(broker.clone());
+    let tools = react_tools(base, broker.clone());
     // L0 intent gate (Observe): the judge rides the turn's router.
     // Off unless HATCH_INTENT_GATE says observe.
     let intent_mode = hatch_tools::IntentGateMode::configured().unwrap_or_default();
@@ -188,6 +198,7 @@ pub(crate) fn run_react_turn(
             acceptance,
             intent_gate: intent_mode,
             origin: Some(origin.clone()),
+            memory_db: Some(Arc::clone(memory)),
             ..Default::default()
         },
     };
@@ -223,6 +234,7 @@ pub(crate) fn run_react_turn(
                         lease,
                         &current_unit,
                         &answer,
+                        None,
                         ev,
                         &origin,
                         now,
@@ -249,6 +261,7 @@ pub(crate) fn run_react_turn(
         "调研回合被验证阻塞，未产出可信结论",
         "调研回合没有产出结论",
     )?;
+    super::task_pending::record(db_ref, task_id, lease, "gather", &report, now)?;
     if let Some(seq) = current_unit.get() {
         finish_turn_unit(
             db_ref,
@@ -257,6 +270,7 @@ pub(crate) fn run_react_turn(
             lease,
             seq,
             report.model_calls,
+            false,
             report.tool_calls.len() as u64,
             now,
         )?;

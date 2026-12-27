@@ -40,7 +40,7 @@ use hatch_policy::{
     ActionClass, ApprovalQueue, ApprovalStatus, ClaimStatus, NewApproval, StepClaims,
 };
 use hatch_test_support::agent::{call, Harness};
-use hatch_tools::builtin::default_registry;
+use hatch_office::office_registry;
 use hatch_tools::operation::{SEPARATE_FROM_ARG, SEPARATE_OPERATIONS_ENV};
 use hatch_tools::{
     execute_approved, ActionExecutor, ExecContext, ExecOutcome, ExecutorRegistry, PlannedAction,
@@ -162,7 +162,7 @@ fn harness(
 ) -> (Harness, Arc<AtomicUsize>, Arc<AtomicUsize>) {
     let (ledger_runs, board_runs) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
     let mut h = Harness::new();
-    h.tools = default_registry()
+    h.tools = office_registry()
         .with(Arc::new(Ledger {
             runs: ledger_runs.clone(),
             ending: ledger,
@@ -643,7 +643,8 @@ fn a_new_plan_version_never_releases_a_blocked_write() {
         arguments: Some(json!({"entry": ENTRY})),
         ..Default::default()
     };
-    let endings: [(&str, fn() -> Result<ToolOutput>); 2] =
+    type Ending = (&'static str, fn() -> Result<ToolOutput>);
+    let endings: [Ending; 2] =
         [("unknown", timed_out), ("took effect", recorded)];
     for (ending, end) in endings {
         for (how, edit) in [("reset", None), ("same definition", Some(same.clone()))] {

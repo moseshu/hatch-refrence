@@ -37,7 +37,7 @@ pub enum PlanBinding {
     /// No plan was named: the turn runs unbound.
     Unbound,
     /// Bound to an approved (or executing) plan.
-    Bound(TurnPlan),
+    Bound(Box<TurnPlan>),
     /// A plan was named but cannot anchor the turn: it is missing, no
     /// longer approved (needs re-approval, blocked, done, …), or could not
     /// be read. Nothing that changes state may run under it.
@@ -59,7 +59,7 @@ impl PlanBinding {
                     progress: Vec::new(),
                 };
                 bound.load_progress(db);
-                PlanBinding::Bound(bound)
+                PlanBinding::Bound(Box::new(bound))
             }
             Ok(Some(plan)) => PlanBinding::Invalid(format!(
                 "plan {plan_id} is {}, not approved",
@@ -77,7 +77,7 @@ impl TurnPlan {
     /// named a plan which does not bind must do.
     pub fn bind(db: &Db, plan_id: &str, every: usize) -> Option<TurnPlan> {
         match PlanBinding::resolve(db, Some(plan_id), every) {
-            PlanBinding::Bound(p) => Some(p),
+            PlanBinding::Bound(p) => Some(*p),
             _ => None,
         }
     }

@@ -3,7 +3,9 @@
 //! A tool's identity is the digest of its server's identity (how the server
 //! is launched or reached, see [`McpServerConfig::identity_value`]) together
 //! with the tool's complete original definition as the server sent it
-//! ([`ToolInfo::raw`]). How the definition is later rendered for the model
+//! ([`ToolInfo::raw`]) and, if the user's configuration declares that it only
+//! reads, that declaration: consent to a read is not consent to a write.
+//! How the definition is later rendered for the model
 //! (truncation, envelopes) is not part of it.
 //!
 //! Every listing is reconciled against the stored record before any tool is
@@ -13,7 +15,7 @@
 //! |-------------------|----------------------|--------------------------------|
 //! | none              | present              | `trusted` only if the server's config trusts new tools, else `held` (`new`) |
 //! | `trusted` at D    | present at D         | offered                        |
-//! | `trusted` at D    | present at D′        | `held` (`changed`, or `server_changed` when the server identity moved) |
+//! | `trusted` at D    | present at D′        | `held` (`changed`, `server_changed` when the server identity moved, `declaration_changed` when only the read-only declaration did) |
 //! | `trusted`/`held`  | absent               | `removed`                      |
 //! | `removed`         | present (any digest) | `held` (`readded`)             |
 //! | `held`            | present              | stays `held`, last-seen version updated |
@@ -35,7 +37,7 @@
 //! The digest detects observable definition changes only; it cannot show
 //! that the server's behaviour still matches its description.
 
-use crate::types::{McpServerConfig, ToolInfo};
+use crate::types::{declares_read_only, server_part, McpServerConfig, ToolInfo};
 use hatch_core::digest::{short, version_digest};
 use hatch_core::time::{parse_rfc3339, to_rfc3339, Timestamp};
 use hatch_core::{Error, Result};
@@ -47,9 +49,23 @@ use serde::Serialize;
 use serde_json::{json, Value};
 
 /// The value a tool's version is computed from: server identity plus the
-/// full original definition. Stored as the reviewable definition.
+/// full original definition, marked if the user declares that the tool only
+/// reads. Stored as the reviewable definition. `server_identity` is a
+/// [`McpServerConfig::identity_value`]; what it declares about other tools
+/// is left out.
 pub fn tool_definition(server_identity: &Value, raw: &Value) -> Value {
-    json!({"server": server_identity, "tool": raw})
+    let mut def = json!({"server": server_part(server_identity), "tool": raw});
+    if raw["name"].as_str().is_some_and(|name| declares_read_only(server_identity, name)) {
+        def["read_only"] = json!(true);
+    }
+    def
+}
+
+/// Whether `def`, a [`tool_definition`] of `tool`, was made under what
+/// `server_identity` says about the server and about this tool.
+fn made_under(def: &Value, server_identity: &Value, tool: &str) -> bool {
+    def["server"] == server_part(server_identity)
+        && (def["read_only"] == true) == declares_read_only(server_identity, tool)
 }
 
 /// Version digest of one MCP tool (see the module docs).
@@ -114,6 +130,9 @@ pub mod reason {
     pub const CHANGED: &str = "changed";
     /// Same name, but the server is launched or reached differently.
     pub const SERVER_CHANGED: &str = "server_changed";
+    /// The user's configuration started or stopped declaring that the tool
+    /// only reads.
+    pub const DECLARATION_CHANGED: &str = "declaration_changed";
     /// It disappeared from the listing and came back.
     pub const READDED: &str = "readded";
     /// It disappeared from the listing.
@@ -513,10 +532,16 @@ impl<'a> TrustStore<'a> {
         match state {
             TrustState::Trusted if unchanged_trusted => Ok(Some(before)),
             TrustState::Trusted => {
-                let server_moved = before.trusted_def.get("server") != Some(server_identity);
+                let why = if before.trusted_def["server"] != def["server"] {
+                    reason::SERVER_CHANGED
+                } else if before.trusted_def["tool"] == def["tool"] {
+                    reason::DECLARATION_CHANGED
+                } else {
+                    reason::CHANGED
+                };
                 let after = TrustRecord {
                     state: TrustState::Held,
-                    reason: if server_moved { reason::SERVER_CHANGED } else { reason::CHANGED }.into(),
+                    reason: why.into(),
                     observed_digest: digest,
                     observed_def: def,
                     updated_at: *now,
@@ -597,7 +622,10 @@ impl<'a> TrustStore<'a> {
     ///   observed, under the new identity is withheld as `server_changed`
     ///   with no observed definition: what an old connection lists is never
     ///   recorded under the new identity, so the reviewable definition comes
-    ///   only from a connection started under the new configuration.
+    ///   only from a connection started under the new configuration;
+    /// * a tool was declared to only read, or no longer is — that tool alone
+    ///   is withheld as `declaration_changed` until the next listing shows it
+    ///   for review under the new declaration.
     ///
     /// Each withdrawal bumps the epoch and voids the tool's grants and its
     /// never-attempted calls (see [`TrustStore::withdraw`]). Returns how
@@ -623,7 +651,6 @@ impl<'a> TrustStore<'a> {
             if seen.is_some_and(|seen| seen.get(&mcp_target(&before.server, &before.tool)) != Some(&before.stamp())) {
                 continue;
             }
-            let identity_of = |def: &Value| def.get("server").cloned();
             let after = match (configured, before.state) {
                 (_, TrustState::Removed) => continue,
                 (None, _) => TrustRecord {
@@ -634,22 +661,34 @@ impl<'a> TrustStore<'a> {
                     updated_at: *now,
                     ..before.clone()
                 },
-                (Some(id), TrustState::Trusted) if identity_of(&before.trusted_def).as_ref() == Some(id) => continue,
+                (Some(id), TrustState::Trusted) if made_under(&before.trusted_def, id, &before.tool) => continue,
                 // Held: already observed under this identity, or already
                 // waiting for a connection under it to list the tool.
                 (Some(id), TrustState::Held)
-                    if before.observed_def.is_null() || identity_of(&before.observed_def).as_ref() == Some(id) =>
+                    if before.observed_def.is_null() || made_under(&before.observed_def, id, &before.tool) =>
                 {
                     continue
                 }
-                (Some(_), _) => TrustRecord {
-                    state: TrustState::Held,
-                    reason: reason::SERVER_CHANGED.into(),
-                    observed_digest: String::new(),
-                    observed_def: Value::Null,
-                    updated_at: *now,
-                    ..before.clone()
-                },
+                (Some(id), state) => {
+                    let trusted = state == TrustState::Trusted;
+                    let def = if trusted { &before.trusted_def } else { &before.observed_def };
+                    let why = if def["server"] != server_part(id) {
+                        reason::SERVER_CHANGED
+                    } else if trusted {
+                        reason::DECLARATION_CHANGED
+                    } else {
+                        // Waiting for review already, for this reason.
+                        before.reason.as_str()
+                    };
+                    TrustRecord {
+                        state: TrustState::Held,
+                        reason: why.into(),
+                        observed_digest: String::new(),
+                        observed_def: Value::Null,
+                        updated_at: *now,
+                        ..before.clone()
+                    }
+                }
             };
             if self.try_withdraw(&before, after)?.is_some() {
                 withdrawn += 1;
@@ -784,9 +823,10 @@ impl<'a> TrustStore<'a> {
     /// go out only if the configuration just read (`configured`: `None`
     /// when the host has no configuration to check, `Some(None)` when it no
     /// longer declares the server) declares the server with the identity
-    /// the connection was made under, and the persisted record still trusts
+    /// the connection was made under and the tool as it was when it was
+    /// trusted (only reading, or not), and the persisted record still trusts
     /// the tool at exactly `version` (`<digest>#e<epoch>`: state, definition
-    /// digest — which covers the server identity — and epoch). Reads only.
+    /// digest — which covers both — and epoch). Reads only.
     /// Any mismatch is [`Error::NotAttempted`]: the caller must not send the
     /// call, and records what changed through its usual sync path.
     pub fn check_call(
@@ -800,7 +840,7 @@ impl<'a> TrustStore<'a> {
         let refuse = |why: String| -> Result<()> { Err(Error::not_attempted(why)) };
         match configured {
             Some(None) => return refuse(format!("MCP 服务器 {server} 已不在当前配置中（或已停用）")),
-            Some(Some(identity)) if identity != connection_identity => {
+            Some(Some(identity)) if server_part(identity) != server_part(connection_identity) => {
                 return refuse(format!("MCP 服务器 {server} 的配置已变化，这条连接不再可用"))
             }
             _ => {}
@@ -813,6 +853,9 @@ impl<'a> TrustStore<'a> {
             }
             Ok(Some(r)) if trusted_version(&r.trusted_digest, r.epoch) != version => {
                 refuse(format!("MCP 工具 {server}/{tool} 的已确认版本已变化"))
+            }
+            Ok(Some(r)) if configured.flatten().is_some_and(|id| !made_under(&r.trusted_def, id, tool)) => {
+                refuse(format!("你对 MCP 工具 {server}/{tool} 的只读声明已变化"))
             }
             Ok(Some(_)) => Ok(()),
         }
@@ -879,12 +922,14 @@ impl<'a> TrustStore<'a> {
 }
 
 /// Top-level fields that differ between two stored definitions, for review
-/// output. Compares the server identity and each field of the tool
-/// definition; values are shown whole by the caller.
+/// output. Compares the server identity, the user's read-only declaration and
+/// each field of the tool definition; values are shown whole by the caller.
 pub fn changed_fields(old: &Value, new: &Value) -> Vec<String> {
     let mut out = Vec::new();
-    if old.get("server") != new.get("server") {
-        out.push("server".to_string());
+    for part in ["server", "read_only"] {
+        if old.get(part) != new.get(part) {
+            out.push(part.to_string());
+        }
     }
     let empty = serde_json::Map::new();
     let a = old.get("tool").and_then(Value::as_object).unwrap_or(&empty);

@@ -130,6 +130,7 @@ pub fn pause_task(db: &Db, task_id: &str, note: &str, now: &Timestamp) -> Result
 /// continues from the breakpoint. A task blocked on an approval waits
 /// for the approval, and a terminal task is refused by
 /// `TaskStore::resume`.
+#[cfg(test)]
 pub fn resume_task(db: &Db, task_id: &str, note: &str, now: &Timestamp) -> Result<String> {
     resume_task_with_driver(db, task_id, note, None, now)
 }

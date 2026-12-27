@@ -20,10 +20,8 @@ use hatch_plan::{
 use hatch_policy::{ApprovalQueue, ApprovalStatus, Gatekeeper, PolicyConfig};
 use hatch_store::Db;
 use hatch_tools::verification::{Layer, Verdict};
-use hatch_tools::{
-    builtin::default_registry, execute_approved, CreateEventExecutor, ExecutorRegistry,
-    SendEmailExecutor,
-};
+use hatch_office::{CreateEventExecutor, SendEmailExecutor, office_registry};
+use hatch_tools::{execute_approved, ExecutorRegistry};
 use serde_json::json;
 use std::sync::Arc;
 use tempfile::TempDir;
@@ -205,7 +203,7 @@ fn fixture() -> Fixture {
         db,
         out,
         ws: TempDir::new().unwrap(),
-        registry: default_registry(),
+        registry: office_registry(),
         executors,
         gate: Gatekeeper::new(PolicyConfig::default()),
     }

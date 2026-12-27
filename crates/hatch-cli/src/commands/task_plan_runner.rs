@@ -8,13 +8,8 @@
 //! built here (it arrived with the submission); the registry is the
 //! default set plus file/web tools scoped to the task's output dir
 //! (a plan step may read or write there); the executors are the
-//! generic file + calendar (local and Google, as in the invite
-//! runner) + mail ones (the mail sender is resolved
-//! by the worker exactly as for the invite kind: a real-account
-//! sender when one is injected, else a `FileOutbox` in the output
-//! dir — so a `propose_email` step sends, and its sent-mail readback
-//! feeds both the L1 receipt check and cross-step acceptance); and
-//! there is no
+//! generic file one, plus the made-up mail and calendar of a fixture
+//! world; and there is no
 //! plan-specific receipt verifier — a step is done when its tool
 //! did not error, and the task-6 failure routing still applies on
 //! a failed run. Desensitization at the model boundary is the
@@ -23,9 +18,8 @@
 
 use super::task_invite::route_stopped_on_failure;
 use super::task_plan_mirror::{fail_task, mirror_done_steps, mirror_plan};
+use super::task_source::{data_of, office_executors, tools_for};
 use super::task_worker::{is_cancelled, is_paused, RunnerOutcome};
-use hatch_connectors::calendar::google::GoogleCalendar;
-use hatch_connectors::MailSender;
 use hatch_core::time::Timestamp;
 use hatch_core::{CancelToken, Error, Result};
 use hatch_eval::World;
@@ -39,12 +33,28 @@ use hatch_policy::{ApprovalStatus, Gatekeeper, PolicyConfig};
 use hatch_store::Db;
 use hatch_tasks::{BlockedKind, EventLog, Lease, StepSpec, TaskApprovals, TaskStore, UnitStore};
 use hatch_tools::builtin::{add_general_tools, default_registry, GeneralTools};
-use hatch_tools::{
-    execute_approved, CreateEventExecutor, CreateGoogleEventExecutor, ExecutorRegistry,
-    SendEmailExecutor, Workspace, WriteFileExecutor,
-};
+use hatch_tools::{execute_approved, ExecutorRegistry, Registry, Workspace, WriteFileExecutor};
 use std::path::Path;
 use std::sync::Arc;
+
+/// `base` with the file and web tools of a plan step.
+fn plan_tools(base: Registry, workspace: Option<Workspace>) -> Registry {
+    add_general_tools(
+        base,
+        &GeneralTools {
+            workspace,
+            web_fetch: true,
+            search_backend: None,
+            max_command_timeout_secs: 60,
+        },
+    )
+}
+
+/// The tools a plan step can name on this server. To look up, not to call:
+/// the workspace is a stand-in for the task's own.
+pub(crate) fn server_tools() -> Registry {
+    plan_tools(default_registry(), Workspace::new(&std::env::temp_dir()).ok())
+}
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_plan_task(
@@ -56,7 +66,6 @@ pub(crate) fn run_plan_task(
     now: &Timestamp,
     tz: &chrono_tz::Tz,
     router: Option<&Router>,
-    sender: Arc<dyn MailSender>,
 ) -> Result<RunnerOutcome> {
     let db_ref: &Db = db;
     let store = TaskStore::new(db_ref);
@@ -130,7 +139,7 @@ pub(crate) fn run_plan_task(
                             .with(Arc::new(PlanApproveExecutor::new("worker")));
                         execute_approved(db_ref, &exec, &entry.id, now)?;
                         return run_plan_task(
-                            db, world, out_dir, task_id, lease, now, tz, router, sender,
+                            db, world, out_dir, task_id, lease, now, tz, router,
                         );
                     }
                     Some(entry) => {
@@ -170,29 +179,9 @@ pub(crate) fn run_plan_task(
     std::fs::create_dir_all(out_dir)
         .map_err(|e| Error::Invalid(format!("创建输出目录失败：{e}")))?;
     let ws = Workspace::new(out_dir)?;
-    let registry = add_general_tools(
-        default_registry(),
-        &GeneralTools {
-            workspace: Some(ws),
-            web_fetch: true,
-            search_backend: None,
-            max_command_timeout_secs: 60,
-        },
-    );
-    let mut executors = ExecutorRegistry::new()
-        .with(Arc::new(WriteFileExecutor))
-        .with(Arc::new(CreateEventExecutor))
-        .with(Arc::new(SendEmailExecutor::new(
-            sender,
-            &world.persona.email,
-        )));
-    // A fixture world (it has a directory) never reaches a real
-    // calendar; its mail already goes to the local outbox.
-    if world.dir.as_os_str().is_empty() {
-        executors = executors.with(Arc::new(CreateGoogleEventExecutor::new(Arc::new(
-            GoogleCalendar::new(hatch_connectors::gws_cli::cli_path()),
-        ))));
-    }
+    let data = data_of(db, world, task_id)?;
+    let registry = plan_tools(tools_for(&data, world), Some(ws));
+    let executors = office_executors(&data, world, out_dir)?.with(Arc::new(WriteFileExecutor));
     let gate = Gatekeeper::new(PolicyConfig::default());
     // L3 semantic grader (Observe): the isolated grader over the
     // shared evidence bundle, only when a real router is present

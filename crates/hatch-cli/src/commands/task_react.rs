@@ -19,6 +19,7 @@ use super::task_instruction::of_task;
 use super::task_plan_mirror::fail_task;
 use super::task_react_turn::run_react_turn;
 use super::task_run_params::RunParams;
+use super::task_source::{data_of, tools_for};
 use super::task_steps::{run_artifact, ArtifactResult};
 use super::task_worker::{is_cancelled, is_paused, KillPoint, RunnerOutcome, WorkerOpts};
 use hatch_core::time::Timestamp;
@@ -30,19 +31,19 @@ use serde_json::json;
 use std::path::Path;
 use std::sync::Arc;
 
-/// The ReAct task's durable steps: research, then the artifact.
+/// The open task's durable steps: the work, then the artifact.
 const REACT_STEPS: [(&str, &str, &str, &str); 2] = [
     (
         "gather",
-        "网上调研：打开页面、找出要点",
+        "按目标执行：查找、处理并得出结果",
         "agent.turn",
-        "调研要点已找出，注明来源",
+        "目标要求的内容已完成，注明依据",
     ),
     (
         "artifact",
-        "写出调研文件",
+        "写出结果文件",
         "fs_write",
-        "调研文件已写入，可供交付",
+        "结果文件已写入，可供交付",
     ),
 ];
 
@@ -142,15 +143,17 @@ pub(crate) fn run_react(
         match step.step_id.as_str() {
             "gather" => {
                 let given = params.and_then(|p| p.prompt.as_deref());
-                let prompt = of_task(db_ref, task_id, given)?.unwrap_or_else(|| {
-                    format!("调研：{}", store.get(task_id).ok().flatten().map(|t| t.title).unwrap_or_default())
-                });
+                let prompt = match of_task(db_ref, task_id, given)? {
+                    Some(prompt) => prompt,
+                    None => store.get(task_id)?.map(|t| t.title).unwrap_or_default(),
+                };
                 // The worker's preflight already held a task without a
                 // model; this keeps the runner honest on its own.
                 let router = opts.router.as_deref().ok_or_else(|| {
                     Error::Config("react 步骤需要真实模型，没有可用的路由".into())
                 })?;
                 let caps = params.map(ReactCaps::from_params).unwrap_or_default();
+                let data = data_of(db, world, task_id)?;
                 let (answer, calls, prompt_tokens, completion_tokens) = run_react_turn(
                     db,
                     task_id,
@@ -159,6 +162,8 @@ pub(crate) fn run_react(
                     tz,
                     opts.kill,
                     router,
+                    tools_for(&data, world),
+                    &data,
                     // Browser tools join the turn when the app has a
                     // broker (`[browser]` enabled); drills without an
                     // app keep the fetch-only registry.
@@ -186,6 +191,7 @@ pub(crate) fn run_react(
                 out_dir,
                 now,
                 tz,
+                data_of(db, world, task_id)?.as_ref(),
                 &world.persona.email,
                 &world.persona.name,
                 "research-v",
@@ -196,13 +202,13 @@ pub(crate) fn run_react(
                         lease,
                         "artifact",
                         ExecStatus::Done,
-                        &format!("调研已写入 {}", path.display()),
+                        &format!("结果已写入 {}", path.display()),
                         now,
                     )?;
                 }
                 ArtifactResult::AwaitingApproval(id) => {
                     outcome.blocked = Some(format!(
-                        "等待审批 {id}：调研写入需人工批准，批准后重新运行任务继续"
+                        "等待审批 {id}：写入结果需人工批准，批准后重新运行任务继续"
                     ));
                     outcome.blocked_step = Some("artifact".into());
                     return Ok(outcome);

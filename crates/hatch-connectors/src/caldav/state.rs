@@ -337,7 +337,7 @@ impl<'a> CaldavState<'a> {
         })
     }
 
-    /// Status for `hatch calendar status` / `hatch doctor` (no network):
+    /// Status for `hatch-calendar-mcp status` (no network):
     /// server URL, per-calendar last sync + token presence, pending
     /// local changes (new / edited / deleted since last sync).
     pub fn status(&self, settings: &SyncSettings) -> Result<SyncStatus> {

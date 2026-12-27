@@ -3,7 +3,7 @@ use hatch_core::{Error, Result};
 use hatch_llm::scripted::ScriptedModel;
 use hatch_llm::{ChatResponse, ToolSpec};
 use hatch_policy::ActionClass;
-use hatch_tools::builtin::default_registry;
+use hatch_office::office_registry;
 use hatch_tools::{Tool, ToolContext, ToolOutput};
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -44,7 +44,7 @@ fn scripted_model_plan_parses() {
         vec![ChatResponse::text(PLAN_JSON)],
     ));
     let router = Router::single(model);
-    let reg = default_registry();
+    let reg = office_registry();
     let (steps, name) = request_plan(&router, &reg, None, "做测试").unwrap();
     assert_eq!(steps.len(), 2);
     assert_eq!(steps[0].tool, "memory_search");
@@ -59,7 +59,7 @@ fn plan_request_includes_parameter_schemas() {
     // The model must see each tool's parameter schema, or it guesses
     // argument names (live case: `summary` for propose_event's
     // `title`, which only failed at execution time).
-    let reg = default_registry();
+    let reg = office_registry();
     let req = plan_request("做测试", &reg);
     let user = req.messages[1].text_content();
     assert!(user.contains("参数 schema"), "{user}");
@@ -74,7 +74,7 @@ fn bad_model_output_is_an_error_not_a_plan() {
         vec![ChatResponse::text("我觉得应该先这样再那样")],
     ));
     let router = Router::single(model);
-    let reg = default_registry();
+    let reg = office_registry();
     assert!(request_plan(&router, &reg, None, "做测试").is_err());
 }
 
@@ -93,7 +93,7 @@ fn planner_sees_mcp_and_skill_tools() {
         vec![ChatResponse::text(MCP_PLAN_JSON)],
     ));
     let router = Router::single(model);
-    let reg = default_registry()
+    let reg = office_registry()
         .with(Arc::new(FakeTool("mcp_fake_echo")))
         .with(Arc::new(FakeTool("skill_loaded_probe")));
     let req = plan_request("做测试", &reg);

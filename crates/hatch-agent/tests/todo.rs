@@ -3,7 +3,7 @@
 use hatch_test_support::agent::{call, env, model};
 use hatch_agent::{Agent, AgentConfig, Progress, ProgressKind, RunOptions, SessionStore};
 use hatch_llm::ChatResponse;
-use hatch_tools::builtin::default_registry;
+use hatch_office::office_registry;
 use serde_json::json;
 use std::sync::Mutex;
 
@@ -27,7 +27,7 @@ fn last_tool(r: &hatch_llm::ChatRequest) -> String {
 fn spec_offered_to_main_agent_only() {
     let e = env();
     let (router, _seen) = model(|_| ChatResponse::text("ok"));
-    let tools = default_registry();
+    let tools = office_registry();
     let names = |config: AgentConfig| -> Vec<String> {
         let agent = Agent {
             db: &e.db,
@@ -70,7 +70,7 @@ fn write_emits_progress_echoes_and_audits() {
             ChatResponse::text("好。")
         }
     });
-    let tools = default_registry();
+    let tools = office_registry();
     let agent = Agent {
         db: &e.db,
         router: &router,
@@ -128,7 +128,7 @@ fn key_repair_and_error_paths() {
         )]),
         _ => ChatResponse::text("完。"),
     });
-    let tools = default_registry();
+    let tools = office_registry();
     let agent = Agent {
         db: &e.db,
         router: &router,
@@ -177,7 +177,7 @@ fn all_completed_notes_cleared_and_allowlist_exempts() {
             ChatResponse::text("完。")
         }
     });
-    let tools = default_registry();
+    let tools = office_registry();
     let agent = Agent {
         db: &e.db,
         router: &router,

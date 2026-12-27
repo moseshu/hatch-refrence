@@ -1,6 +1,6 @@
 use super::*;
 use hatch_llm::{ChatResponse, Router, ToolCall};
-use hatch_tools::builtin::default_registry;
+use hatch_office::office_registry;
 use hatch_tools::{ExecutorRegistry, Registry};
 use std::sync::Arc;
 
@@ -22,7 +22,7 @@ fn agent_with_deliver(db: &Db, artifacts_root: &std::path::Path) -> (Router, Reg
         ],
     ));
     let router = Router::single(model);
-    let tools = hatch_artifacts::tools::add_artifact_tools(default_registry(), artifacts_root);
+    let tools = hatch_artifacts::tools::add_artifact_tools(office_registry(), artifacts_root);
     let exec = ExecutorRegistry::new()
         .with(Arc::new(
             hatch_artifacts::executor::CreateArtifactExecutor::new(
@@ -110,7 +110,7 @@ fn queued_but_unapproved_delivery_is_not_reported() {
         ],
     ));
     let router = Router::single(model);
-    let tools = hatch_artifacts::tools::add_artifact_tools(default_registry(), &artifacts_root);
+    let tools = hatch_artifacts::tools::add_artifact_tools(office_registry(), &artifacts_root);
     let exec = ExecutorRegistry::new()
         .with(Arc::new(hatch_artifacts::executor::DeliverArtifactExecutor { root: artifacts_root.to_path_buf() }));
     let gate = hatch_policy::Gatekeeper::new(hatch_policy::PolicyConfig::default());

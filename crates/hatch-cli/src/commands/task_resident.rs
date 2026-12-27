@@ -43,9 +43,8 @@
 
 use super::task_delegate::report_ended_children;
 use super::task_driver::{preflight, Driver, Supplies};
-use super::task_gmail::run_worker_gmail;
 use super::task_run_params::RunParams;
-use super::task_worker::{run_worker, run_worker_core, RunInput, WorkerOpts};
+use super::task_worker::{run_worker, run_worker_core, WorkerOpts, WorkerReport};
 use crate::app::{build_router, App};
 use hatch_connectors::mail::fixture::FixtureMailbox;
 use hatch_core::{Error, Result};
@@ -92,9 +91,10 @@ fn is_ready(
     routers: Option<&RouterFactory>,
 ) -> Result<bool> {
     match (task.status, task.blocked_kind) {
-        // A model showed up: continue on its own.
-        (TaskStatus::Blocked, BlockedKind::Model) => {
-            Ok(!still_held(app, task, params, routers)?)
+        // A model or a tool showed up: continue on its own. Lacking
+        // something else now, it runs once more to say so.
+        (TaskStatus::Blocked, waits @ (BlockedKind::Model | BlockedKind::Connection)) => {
+            Ok(held_for(app, task, params, routers)? != Some(waits))
         }
         // Only the user releases these: an approval decided earlier
         // says nothing about a pause or a missing answer.
@@ -163,7 +163,8 @@ fn has_news(app: &App, task: &Task) -> Result<bool> {
                 steps.iter().any(|s| s.step_id == step_id && s.status == how)
             };
             let (mut decided, mut open) = (false, false);
-            for link in TaskApprovals::new(db).for_task(&task.id)? {
+            let links = TaskApprovals::new(db).for_task(&task.id)?;
+            for link in &links {
                 if ended(&link.step_id, ExecStatus::Done) {
                     continue;
                 }
@@ -212,21 +213,20 @@ fn task_routers(app: &App) -> Option<RouterFactory> {
     }))
 }
 
-/// Whether a task held for a model would only be held again (T02).
-fn still_held(
+/// What a task would be held for if it ran now (T02).
+fn held_for(
     app: &App,
     task: &Task,
     params: &RunParams,
     routers: Option<&RouterFactory>,
-) -> Result<bool> {
+) -> Result<Option<BlockedKind>> {
     let router = params.driver == Some(Driver::Live) && routers.is_some_and(|build| build().is_ok());
     let have = Supplies {
         router,
         router_error: None,
-        fixture_world: params.source != "gmail" && params.world.is_some(),
-        real_mail: params.source == "gmail",
+        fixture_world: params.world.is_some(),
     };
-    Ok(preflight(&app.db, task, Some(params), have)?.is_some())
+    Ok(preflight(&app.db, task, Some(params), have)?.map(|hold| hold.kind))
 }
 
 /// Run one ready task, from its persisted parameters. Returns the
@@ -249,7 +249,7 @@ fn run_ready_task(
         },
         _ => (None, None),
     };
-    let result = run_with_router(app, task, params, router.clone(), router_error);
+    let result = run_with_router(app, task, params, router.clone(), router_error).map(|r| r.task_id);
     // Usage is recorded for a failed run too: the calls were made.
     if let Some(r) = &router {
         if let Err(e) = app.record_usage(r, &hatch_core::time::now()) {
@@ -259,13 +259,14 @@ fn run_ready_task(
     result
 }
 
-fn run_with_router(
+/// Run a task from its stored parameters, whatever it reads.
+pub(crate) fn run_with_router(
     app: &Arc<App>,
     task: &Task,
     params: &RunParams,
     router: Option<Arc<Router>>,
     router_error: Option<String>,
-) -> Result<String> {
+) -> Result<WorkerReport> {
     let out_dir = params.out_dir_for(&app.home, &task.id);
     let _ = std::fs::create_dir_all(&out_dir);
     let opts = WorkerOpts {
@@ -283,11 +284,8 @@ fn run_with_router(
             None
         },
     };
-    let report = if params.source == "gmail" {
-        let run = params.to_gmail_run()?;
-        run_worker_gmail(&app.db, &run, &out_dir, opts)?
-    } else if let Some(world_dir) = &params.world {
-        run_worker(&app.db, world_dir, &out_dir, opts)?
+    if let Some(world_dir) = &params.world {
+        run_worker(&app.db, world_dir, &out_dir, opts)
     } else {
         // No fixture world (a react / plan / delegate-join task
         // submitted from chat): run on a synthetic world that
@@ -296,15 +294,13 @@ fn run_with_router(
         let now = hatch_core::time::now();
         let world = synthetic_world(params, app, &now);
         let mut source = FixtureMailbox::new(&world.persona.email, vec![]);
-        run_worker_core(&app.db, &world, None, &out_dir, opts, &mut source, RunInput::default())?
-    };
-    Ok(report.task_id)
+        run_worker_core(&app.db, &world, None, &out_dir, opts, &mut source)
+    }
 }
 
 /// A minimal world for tasks that carry no fixture world: the
 /// persona (for artifact authorship and the timezone) and empty
-/// expectations — the same shape as the Gmail world's synthetic
-/// world, minus the mailbox.
+/// expectations.
 fn synthetic_world(params: &RunParams, app: &Arc<App>, now: &hatch_core::time::Timestamp) -> World {
     World {
         name: "chat".to_string(),

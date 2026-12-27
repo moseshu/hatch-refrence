@@ -306,7 +306,7 @@ fn invalid_answer_keeps_text_and_tool_calls_within_one_limit() {
     assert_eq!(kept.raw_output, PASS);
     assert_eq!(
         kept.raw_tool_calls,
-        Some(serde_json::to_string(&[call.clone()]).unwrap())
+        Some(serde_json::to_string(std::slice::from_ref(&call)).unwrap())
     );
     assert_eq!(kept.verdict, Some(Verdict::Pass));
     assert!(!kept.raw_output_truncated);

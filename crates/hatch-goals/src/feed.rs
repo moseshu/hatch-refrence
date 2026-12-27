@@ -2,8 +2,7 @@
 //! cite their source facts.
 //!
 //! The worker reuses the brief's fact gathering ([`facts::gather`]):
-//! mail triage results, calendar events, conflicts, pending approvals,
-//! reminders. The model only orders and phrases; code validates every
+//! pending approvals, reminders and what the host's sources add. The model only orders and phrases; code validates every
 //! item's references, and anything without a known fact id is dropped.
 //! Items are delivered through [`WorkerOutputs`] (the handoff path),
 //! never written directly to a chat.
@@ -30,7 +29,7 @@ use std::collections::BTreeSet;
 
 /// Fixed intro text. Deliberately impersonal: it describes the feed, it
 /// does not claim to know the user.
-pub const INTRO_TEXT: &str = "你好，这里是你的每日动态。下面的每一条都来自你最近的邮件、日程或待办事项，并标明了来源；没有来源的内容不会出现在这里。";
+pub const INTRO_TEXT: &str = "你好，这里是你的每日动态。下面的每一条都来自你最近的待办事项，并标明了来源；没有来源的内容不会出现在这里。";
 
 /// Default `[feed] prompt` when the config leaves it empty.
 pub const DEFAULT_PROMPT: &str = "把以下事实整理成 3–5 条值得一读的动态：只写事实里有的内容，每条一句话，附上它引用的事实编号。只输出 JSON：{\"items\": [{\"text\": \"...\", \"refs\": [\"F1\"]}]}。";
@@ -164,7 +163,7 @@ pub fn fallback_items(g: &Gathered) -> Vec<DraftItem> {
     g.facts
         .iter()
         .map(|f| DraftItem {
-            title: f.kind.label().to_string(),
+            title: f.kind.clone(),
             content: f.text.clone(),
             refs: vec![f.id.clone()],
         })
@@ -172,7 +171,7 @@ pub fn fallback_items(g: &Gathered) -> Vec<DraftItem> {
 }
 
 fn prompt(prompt_text: &str, g: &Gathered) -> ChatRequest {
-    let list: Vec<String> = g.facts.iter().map(|f| format!("{} [{}] {}", f.id, f.kind.label(), f.text)).collect();
+    let list: Vec<String> = g.facts.iter().map(|f| format!("{} [{}] {}", f.id, f.kind, f.text)).collect();
     let mut req = ChatRequest::new(vec![
         ChatMessage::system(prompt_text),
         ChatMessage::user(wrap_untrusted("feed_facts", &list.join("\n"))),
@@ -186,7 +185,8 @@ pub struct FeedWorker {
     pub router: Option<RouterFactory>,
     pub attention: AttentionPolicy,
     pub user_name: String,
-    pub mail_configured: bool,
+    /// What it covers besides approvals and reminders.
+    pub sources: facts::FactSources,
     /// `[feed] prompt` from config; empty falls back to [`DEFAULT_PROMPT`].
     pub prompt: String,
 }
@@ -202,7 +202,7 @@ impl FeedWorker {
 
     /// Gather facts and compose items, without storing anything.
     pub fn generate(&self, ctx: &JobContext) -> Result<(Vec<DraftItem>, Gathered, String, Option<String>)> {
-        let gathered = facts::gather(ctx.db, &ctx.now, &ctx.tz, self.mail_configured)?;
+        let gathered = facts::gather(ctx.db, &ctx.now, &ctx.tz, &self.sources)?;
         ctx.cancel.check()?;
         if gathered.facts.is_empty() {
             return Ok((vec![], gathered, String::new(), None));

@@ -19,7 +19,7 @@
 //!
 //! | Method | Scope needed | Examples |
 //! |---|---|---|
-//! | `GET` | `read` | sessions/memory/approvals/jobs/artifacts/skills/goals/feed/ideas/calendar/mail lists & details, `/v1/status`, inference usage |
+//! | `GET` | `read` | sessions/memory/approvals/jobs/artifacts/skills/goals/feed/ideas lists & details, `/v1/status`, inference usage |
 //! | `POST` / `PATCH` / `DELETE` | `write` | create session, send message (JSON or SSE), cancel, fork, rewind, add claim, approve/deny, create/patch/delete/run job, create/delete/share/revoke artifact, create goal |
 //!
 //! A read token calling a write endpoint gets 403 `insufficient_scope`

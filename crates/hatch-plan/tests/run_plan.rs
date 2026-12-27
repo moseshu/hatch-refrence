@@ -15,10 +15,8 @@ use hatch_plan::{
 };
 use hatch_policy::{ActionClass, ApprovalQueue, ApprovalStatus, Gatekeeper, PolicyConfig};
 use hatch_store::{params, Db};
-use hatch_tools::{
-    builtin::default_registry, execute_approved, ExecutorRegistry, Registry, SendEmailExecutor,
-    Tool, ToolContext, ToolOutput,
-};
+use hatch_office::{SendEmailExecutor, office_registry};
+use hatch_tools::{execute_approved, ExecutorRegistry, Registry, Tool, ToolContext, ToolOutput};
 use serde_json::{json, Value};
 use std::sync::Arc;
 use tempfile::TempDir;
@@ -344,7 +342,7 @@ fn second_run_reuses_the_queued_approval() {
         }],
     );
     let origin = format!("plan:{}:v{}", plan.id, plan.version);
-    let registry = default_registry();
+    let registry = office_registry();
     let outbox = Arc::new(FileOutbox::new(out.path(), account).unwrap());
     let executors = ExecutorRegistry::new().with(Arc::new(SendEmailExecutor::new(outbox, account)));
     let gate = Gatekeeper::new(PolicyConfig::default());
@@ -421,7 +419,7 @@ fn a_cancelled_step_proposal_stops_the_plan_without_a_second_one() {
         )],
     );
     let origin = format!("plan:{}:v{}", plan.id, plan.version);
-    let registry = default_registry();
+    let registry = office_registry();
     let outbox = Arc::new(FileOutbox::new(out.path(), account).unwrap());
     let executors =
         ExecutorRegistry::new().with(Arc::new(SendEmailExecutor::new(outbox.clone(), account)));
@@ -481,7 +479,7 @@ impl hatch_tools::ActionExecutor for CountingWrite {
 
 fn file_registry(ws: &TempDir) -> Registry {
     hatch_tools::builtin::add_general_tools(
-        default_registry(),
+        office_registry(),
         &hatch_tools::builtin::GeneralTools {
             workspace: Some(hatch_tools::Workspace::new(ws.path()).unwrap()),
             web_fetch: false,

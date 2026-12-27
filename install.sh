@@ -25,12 +25,16 @@ command -v cc >/dev/null 2>&1 || die "未找到 cc（C 编译器）。Debian/Ubu
 # 3. 构建（release）
 info "构建 hatch（release，首次约需数分钟）..."
 cd "$REPO_DIR"
-cargo build --release -p hatch-cli
+cargo build --release -p hatch-cli -p hatch-vault -p hatch-office
 
 # 4. 安装
 mkdir -p "$INSTALL_DIR"
-install -m 0755 "target/release/hatch" "$INSTALL_DIR/hatch"
-info "已安装到 $INSTALL_DIR/hatch"
+# hatch-vault-helper 保管凭据；hatch-mail-mcp / hatch-calendar-mcp 是可选的连接器，
+# 装上不等于启用（见 config/hatch.example.toml 的 [[mcp_servers]]）。
+for bin in hatch hatch-vault-helper hatch-mail-mcp hatch-calendar-mcp; do
+  install -m 0755 "target/release/$bin" "$INSTALL_DIR/$bin"
+done
+info "已安装到 $INSTALL_DIR"
 
 case ":$PATH:" in
   *":$INSTALL_DIR:"*) ;;

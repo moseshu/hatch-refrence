@@ -38,24 +38,22 @@ use super::task_control::{
 use super::task_driver::Driver;
 use super::task_delegate::{consume_task, delegate_task};
 use super::task_edit::edit_step;
-use super::task_gmail::{run_worker_gmail, GmailInviteArgs, GmailRun};
 use super::task_kinds::{is_known_kind, DEFAULT_KIND, KNOWN_KINDS};
 use super::task_replan::replan_task;
 use super::task_view::{detail, list_summaries, render_detail, render_summary_line};
 use super::task_run_params::RunParams;
-use super::task_run_params_gmail::{GmailFlags, GmailScope};
 use super::task_worker::{run_worker, WorkerOpts};
 use crate::app::App;
 use crate::config::home_dir;
 use anyhow::{anyhow, Context, Result};
 use clap::Subcommand;
 use hatch_core::time::now as now_ts;
-use hatch_tasks::{EventLog, StepEdit, TaskStatus, TaskStore};
+use hatch_tasks::{CreateOutcome, EventLog, StepEdit, TaskStatus, TaskStore};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// The `Task` variant holds `TaskCmd`, whose `Run` variant carries
-/// many CLI flags (the Gmail pilot's scoped options) — the size
+/// many CLI flags — the size
 /// spread is expected, not a design smell.
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Subcommand)]
@@ -65,9 +63,12 @@ pub enum TaskCmd {
         /// Human-readable title.
         #[arg(long)]
         title: String,
-        /// Task kind (default `meeting-brief`).
+        /// Task kind (default `react`: work on what is asked, no account needed).
         #[arg(long)]
         kind: Option<String>,
+        /// What to do, when the title alone does not say it.
+        #[arg(long)]
+        prompt: Option<String>,
         /// Model-call budget (0 = unlimited, default 0).
         #[arg(long, default_value_t = 0)]
         max_model_calls: u64,
@@ -216,7 +217,7 @@ pub enum TaskCmd {
         /// Step id the child does.
         #[arg(long)]
         step: String,
-        /// Child task kind (default `meeting-brief`).
+        /// Child task kind (default `react`).
         #[arg(long)]
         kind: Option<String>,
         /// Child task title.
@@ -235,7 +236,7 @@ pub enum TaskCmd {
     /// Run the worker for a task (or a fresh task of `--kind`).
     Run {
         /// Eval world directory (e.g. `eval/worlds/meeting-brief`).
-        /// Fixture mode only; omit it with `--source gmail`.
+        /// Omit it for a task that works on the user's own request.
         #[arg(long)]
         world: Option<PathBuf>,
         /// Output directory for the brief artifact.
@@ -244,7 +245,8 @@ pub enum TaskCmd {
         /// Resume this task instead of creating a new one.
         #[arg(long)]
         task: Option<String>,
-        /// Task kind for a fresh task (default `meeting-brief`).
+        /// Task kind for a fresh task (default `react`; name one with
+        /// `--world`).
         #[arg(long)]
         kind: Option<String>,
         /// Run the steps on the real model (same env vars as
@@ -263,65 +265,16 @@ pub enum TaskCmd {
         /// Lease TTL in seconds (default 300).
         #[arg(long, default_value_t = 300)]
         lease_ttl_secs: u64,
-        /// Mail source: `fixture` (an eval world) or `gmail` (the
-        /// real account; needs `--gmail-user`).
-        #[arg(long, default_value = "fixture")]
+        /// `fixture`; an earlier version also took `gmail`.
+        #[arg(long, default_value = "fixture", hide = true)]
         source: String,
-        /// Gmail search query for the sync (gmail mode only; default
-        /// what the resumed task recorded, else `is:unread`).
-        #[arg(long)]
-        gmail_query: Option<String>,
-        /// How many recent messages to sync (gmail mode, 1..=20;
-        /// default what the resumed task recorded, else 10).
-        #[arg(long)]
-        gmail_max: Option<u64>,
-        /// The real account's address (gmail mode; required unless the
-        /// resumed task recorded one).
-        #[arg(long)]
-        gmail_user: Option<String>,
-        /// The account owner's display name (gmail mode).
-        #[arg(long)]
-        gmail_name: Option<String>,
-        /// IANA timezone for dates (gmail mode; default what the
-        /// resumed task recorded, else Asia/Shanghai).
-        #[arg(long)]
-        timezone: Option<String>,
-        /// Task title override (gmail mode; default derives from kind).
+        /// Task title (default derives from the kind or the prompt).
         #[arg(long)]
         title: Option<String>,
-        /// Instruction for carrying out the task's goal (gmail mode);
-        /// it is given to the model with the goal, never instead of it.
+        /// Instruction for carrying out the task's goal (not with
+        /// `--world`); it is given to the model with the goal, never instead of it.
         #[arg(long)]
         prompt: Option<String>,
-        /// Invite: meeting title (gmail invite kind, required).
-        #[arg(long)]
-        invite_title: Option<String>,
-        /// Invite: start "YYYY-MM-DD HH:MM" (gmail invite kind).
-        #[arg(long)]
-        invite_start: Option<String>,
-        /// Invite: attendee address (gmail invite kind, required).
-        #[arg(long)]
-        invite_to: Option<String>,
-        /// Invite: attendee display name (gmail invite kind).
-        #[arg(long)]
-        invite_name: Option<String>,
-        /// Invite: meeting location (gmail invite kind).
-        #[arg(long)]
-        invite_location: Option<String>,
-        /// Invite: 议题 line (gmail invite kind).
-        #[arg(long)]
-        invite_topics: Option<String>,
-        /// Invite: also create the event in the selected calendar
-        /// (gmail invite kind; its own approval, event id is the
-        /// step's receipt evidence).
-        #[arg(long, default_value_t = false)]
-        invite_create_event: bool,
-        /// Invite: which calendar the event goes to — `local`
-        /// (default, the local store) or `google` (the real Google
-        /// Calendar, primary). Only read with
-        /// `--invite-create-event`.
-        #[arg(long, default_value = "local")]
-        invite_calendar: String,
     },
     /// The private notification inbox (task 8): task events — approval
     /// requested, completed, failed — that the worker sent to the user.
@@ -347,6 +300,7 @@ pub fn run(home: Option<&Path>, cmd: TaskCmd) -> Result<()> {
         TaskCmd::Create {
             title,
             kind,
+            prompt,
             max_model_calls,
         } => {
             // Task 9: the new-task entry flag closes creation, never
@@ -360,10 +314,18 @@ pub fn run(home: Option<&Path>, cmd: TaskCmd) -> Result<()> {
                     KNOWN_KINDS.join("、")
                 ));
             }
-            let task = store.create(&kind, &title, "cli", "", 3, None, &now)?;
-            if max_model_calls > 0 {
-                store.set_budget(&task.id, max_model_calls, &now)?;
-            }
+            let task = if kind == DEFAULT_KIND {
+                create_open_task(&app.db, Some(title), prompt, None, max_model_calls, &now)?
+            } else {
+                if prompt.is_some() {
+                    return Err(anyhow!("--prompt 只用于 kind {DEFAULT_KIND}"));
+                }
+                let task = store.create(&kind, &title, "cli", "", 3, None, &now)?;
+                if max_model_calls > 0 {
+                    store.set_budget(&task.id, max_model_calls, &now)?;
+                }
+                task
+            };
             println!("task {}  queued", task.id);
             println!("kind: {}", task.kind);
             println!("title: {}", task.title);
@@ -579,162 +541,47 @@ pub fn run(home: Option<&Path>, cmd: TaskCmd) -> Result<()> {
             background,
             lease_ttl_secs,
             source,
-            gmail_query,
-            gmail_max,
-            gmail_user,
-            gmail_name,
-            timezone,
             title,
             prompt,
-            invite_title,
-            invite_start,
-            invite_to,
-            invite_name,
-            invite_location,
-            invite_topics,
-            invite_create_event,
-            invite_calendar,
         } => {
-            // M2: `--source gmail` runs the worker on the real
-            // account instead of a fixture world; the default stays
-            // the fixture, so CI makes zero real calls.
-            let gmail = match source.as_str() {
-                "fixture" => false,
-                "gmail" => true,
-                other => return Err(anyhow!("未知来源 {other}（fixture/gmail）")),
-            };
-            if gmail && world.is_some() {
-                return Err(anyhow!("--world 与 --source gmail 不能同时用"));
+            if source != "fixture" {
+                return Err(anyhow!(super::task_source::no_such_source(&source)));
             }
-            if !gmail && world.is_none() {
-                return Err(anyhow!("fixture 模式需要 --world <dir>"));
+            // The user's own request, or a stored task run again from what
+            // it recorded.
+            let Some(world) = world else {
+                let run = StoredRun {
+                    out,
+                    task,
+                    kind,
+                    title,
+                    prompt,
+                    live,
+                    max_model_calls,
+                    lease_ttl_secs,
+                };
+                return run_stored(home, app, run, background, &now);
+            };
+            if task.is_none() && kind.is_none() {
+                return Err(anyhow!(
+                    "在夹具世界上新建任务要用 --kind 指明类型（{}）",
+                    super::task_kinds::OFFICE_FLOWS.join("、")
+                ));
             }
-            // Flags left out of a rerun keep what the task recorded.
-            let stored = match (&task, gmail) {
-                (Some(id), true) => RunParams::load(&app.db, id)?,
-                _ => None,
-            };
-            let GmailScope {
-                user: gmail_user,
-                name: gmail_name,
-                timezone,
-                query: gmail_query,
-                max: gmail_max,
-                prompt,
-            } = GmailFlags {
-                user: gmail_user,
-                name: gmail_name,
-                timezone,
-                query: gmail_query,
-                max: gmail_max,
-                prompt,
-            }
-            .or_recorded(stored.as_ref());
-            let gmail_run = if gmail {
-                Some(gmail_run_from_flags(
-                    kind.as_deref(),
-                    gmail_query.clone(),
-                    gmail_max,
-                    gmail_user.clone(),
-                    gmail_name.clone(),
-                    timezone.clone(),
-                    title.clone(),
-                    prompt.clone(),
-                    invite_title.clone(),
-                    invite_start.clone(),
-                    invite_to.clone(),
-                    invite_name.clone(),
-                    invite_location.clone(),
-                    invite_topics.clone(),
-                    invite_create_event,
-                    invite_calendar.clone(),
-                )?)
-            } else {
-                None
-            };
-            // The rerun hint (and the background child) needs the
-            // same mode flags this run used.
-            let rerun_base = if gmail {
-                format!(
-                    "hatch task run --source gmail --gmail-user {} --out <dir>",
-                    gmail_user.as_deref().unwrap_or("")
-                )
-            } else {
-                "hatch task run --world <dir> --out <dir>".to_string()
-            };
             // M1: `--background` spawns a detached child running the
             // same command in the foreground and returns immediately;
             // the child's stdout/stderr go to a log file in the output
             // dir, and progress is read with `task show` / `task events`.
             if background {
-                let mut gmail_argv: Vec<String> = Vec::new();
-                if gmail {
-                    gmail_argv.push("--source".into());
-                    gmail_argv.push("gmail".into());
-                    gmail_argv.push("--gmail-query".into());
-                    gmail_argv.push(gmail_query);
-                    gmail_argv.push("--gmail-max".into());
-                    gmail_argv.push(gmail_max.to_string());
-                    if let Some(u) = &gmail_user {
-                        gmail_argv.push("--gmail-user".into());
-                        gmail_argv.push(u.clone());
-                    }
-                    if let Some(n) = &gmail_name {
-                        gmail_argv.push("--gmail-name".into());
-                        gmail_argv.push(n.clone());
-                    }
-                    gmail_argv.push("--timezone".into());
-                    gmail_argv.push(timezone);
-                    if let Some(t) = &title {
-                        gmail_argv.push("--title".into());
-                        gmail_argv.push(t.clone());
-                    }
-                    if let Some(p) = &prompt {
-                        gmail_argv.push("--prompt".into());
-                        gmail_argv.push(p.clone());
-                    }
-                    if let Some(v) = &invite_title {
-                        gmail_argv.push("--invite-title".into());
-                        gmail_argv.push(v.clone());
-                    }
-                    if let Some(v) = &invite_start {
-                        gmail_argv.push("--invite-start".into());
-                        gmail_argv.push(v.clone());
-                    }
-                    if let Some(v) = &invite_to {
-                        gmail_argv.push("--invite-to".into());
-                        gmail_argv.push(v.clone());
-                    }
-                    if let Some(v) = &invite_name {
-                        gmail_argv.push("--invite-name".into());
-                        gmail_argv.push(v.clone());
-                    }
-                    if let Some(v) = &invite_location {
-                        gmail_argv.push("--invite-location".into());
-                        gmail_argv.push(v.clone());
-                    }
-                    if let Some(v) = &invite_topics {
-                        gmail_argv.push("--invite-topics".into());
-                        gmail_argv.push(v.clone());
-                    }
-                    if invite_create_event {
-                        gmail_argv.push("--invite-create-event".into());
-                    }
-                    if invite_calendar != "local" {
-                        gmail_argv.push("--invite-calendar".into());
-                        gmail_argv.push(invite_calendar);
-                    }
-                }
                 let msg = spawn_background(
                     home,
-                    world.as_deref(),
+                    Some(&world),
                     &out,
                     task,
                     kind,
                     live,
                     max_model_calls,
                     lease_ttl_secs,
-                    &gmail_argv,
                 )?;
                 println!("{msg}");
                 return Ok(());
@@ -766,129 +613,166 @@ pub fn run(home: Option<&Path>, cmd: TaskCmd) -> Result<()> {
                     None
                 },
             };
-            let report = match gmail_run {
-                Some(run) => run_worker_gmail(&app.db, &run, &out, opts)?,
-                None => run_worker(&app.db, world.as_deref().unwrap(), &out, opts)?,
-            };
-            if report.cancelled {
-                println!("task {} 已取消", report.task_id);
-            } else if report.paused {
-                println!(
-                    "task {} 已暂停：{} / {} 步（用户暂停）",
-                    report.task_id, report.steps_done, report.steps_total
-                );
-                println!("继续运行：{rerun_base} --task {}", report.task_id);
-            } else if let Some(reason) = &report.blocked {
-                println!(
-                    "task {} 已暂停：{} / {} 步",
-                    report.task_id, report.steps_done, report.steps_total
-                );
-                println!("{reason}");
-                println!("处理后重新运行：{rerun_base} --task {}", report.task_id);
-            } else if report.budget_stopped {
-                println!(
-                    "task {} 已暂停：超出模型调用预算（已完成 {} / {} 步，已完成部分见 task show）",
-                    report.task_id, report.steps_done, report.steps_total
-                );
-                println!(
-                    "用更大的预算继续：{rerun_base} --task {} --max-model-calls <N>",
-                    report.task_id
-                );
-            } else {
-                println!(
-                    "task {} 完成：{} / {} 步",
-                    report.task_id, report.steps_done, report.steps_total
-                );
-            }
-            println!(
-                "模型调用 {} 次，{} prompt / {} completion tokens，耗时 {} ms",
-                report.model_calls,
-                report.prompt_tokens,
-                report.completion_tokens,
-                report.duration_ms
-            );
-            if let Some(a) = report.artifact {
-                println!("简报：{}", a.display());
-            }
+            let report = run_worker(&app.db, &world, &out, opts)?;
+            print_report(&report, "hatch task run --world <dir> --out <dir>");
             Ok(())
         }
     }
 }
 
-/// Build the `GmailRun` for `--source gmail`: validate the required
-/// flags and fill the title default from the kind.
-#[allow(clippy::too_many_arguments)]
-fn gmail_run_from_flags(
-    kind: Option<&str>,
-    gmail_query: String,
-    gmail_max: u64,
-    gmail_user: Option<String>,
-    gmail_name: Option<String>,
-    timezone: String,
+/// Create a task that works on what the user asked, with parameters the
+/// resident worker can run it from.
+fn create_open_task(
+    db: &hatch_store::Db,
     title: Option<String>,
     prompt: Option<String>,
-    invite_title: Option<String>,
-    invite_start: Option<String>,
-    invite_to: Option<String>,
-    invite_name: Option<String>,
-    invite_location: Option<String>,
-    invite_topics: Option<String>,
-    invite_create_event: bool,
-    invite_calendar: String,
-) -> Result<GmailRun> {
-    if !(1..=20).contains(&gmail_max) {
-        return Err(anyhow!(
-            "--gmail-max 须在 1..=20 之间（试点一次最多 20 封）"
-        ));
+    out_dir: Option<&Path>,
+    max_model_calls: u64,
+    now: &hatch_core::time::Timestamp,
+) -> Result<hatch_tasks::Task> {
+    let mut body = serde_json::json!({"max_model_calls": max_model_calls});
+    if let Some(t) = title {
+        body["title"] = t.into();
     }
-    let calendar = super::task_run_params_gmail::validate_calendar(&invite_calendar)
-        .map_err(|e| anyhow!("{e}"))?;
-    let user_email =
-        gmail_user.ok_or_else(|| anyhow!("--source gmail 需要 --gmail-user <邮箱>"))?;
-    let user_name = gmail_name.unwrap_or_else(|| user_email.clone());
-    let is_invite = kind == Some("meeting-invite");
-    let invite = if is_invite {
-        let event_title =
-            invite_title.ok_or_else(|| anyhow!("会议邀请需要 --invite-title <标题>"))?;
-        let event_start = invite_start
-            .ok_or_else(|| anyhow!("会议邀请需要 --invite-start <YYYY-MM-DD HH:MM>"))?;
-        let attendee_email = invite_to.ok_or_else(|| anyhow!("会议邀请需要 --invite-to <邮箱>"))?;
-        Some(GmailInviteArgs {
-            event_title,
-            event_start,
-            location: invite_location.unwrap_or_default(),
-            attendee_name: invite_name.unwrap_or_else(|| attendee_email.clone()),
-            attendee_email,
-            topics: invite_topics.unwrap_or_default(),
-            create_event: invite_create_event,
-            calendar,
-        })
+    if let Some(p) = prompt {
+        body["prompt"] = p.into();
+    }
+    if let Some(d) = out_dir {
+        body["out_dir"] = d.to_string_lossy().into();
+    }
+    let params = RunParams::from_create_body(&body)?;
+    let store = TaskStore::new(db);
+    let created = db.transaction(|_| {
+        let created = store.create_with_params(
+            &params.kind,
+            &params.title,
+            "cli",
+            "",
+            3,
+            None,
+            &params.payload_hash()?,
+            &params.to_canonical_json()?,
+            now,
+        )?;
+        let CreateOutcome::Created(task) = created else {
+            return Err(hatch_core::Error::Invalid("任务没有创建".into()));
+        };
+        if max_model_calls > 0 {
+            store.set_budget(&task.id, max_model_calls, now)?;
+        }
+        Ok(task)
+    })?;
+    Ok(created)
+}
+
+/// `task run` without a fixture world.
+struct StoredRun {
+    out: PathBuf,
+    task: Option<String>,
+    kind: Option<String>,
+    title: Option<String>,
+    prompt: Option<String>,
+    live: bool,
+    max_model_calls: u64,
+    lease_ttl_secs: u64,
+}
+
+fn run_stored(
+    home: Option<&Path>,
+    app: App,
+    run: StoredRun,
+    background: bool,
+    now: &hatch_core::time::Timestamp,
+) -> Result<()> {
+    let id = match run.task {
+        Some(id) => {
+            if run.title.is_some() || run.prompt.is_some() || run.kind.is_some() {
+                return Err(anyhow!("继续已有任务时不能改 --kind、--title 或 --prompt"));
+            }
+            id
+        }
+        None => {
+            if run.kind.as_deref().is_some_and(|k| k != DEFAULT_KIND) {
+                return Err(anyhow!("这种任务只能用 --world <dir> 在夹具世界上运行"));
+            }
+            hatch_release::ensure_new_task_entry(&app.db)?;
+            create_open_task(&app.db, run.title, run.prompt, Some(&run.out), run.max_model_calls, now)?.id
+        }
+    };
+    let task = TaskStore::new(&app.db).get(&id)?.ok_or_else(|| anyhow!("task {id} 不存在"))?;
+    let Some(mut params) = RunParams::load(&app.db, &id)? else {
+        return Err(anyhow!("task {id} 没有记录执行参数，无法继续：请取消后重新提交"));
+    };
+    if background {
+        let msg = spawn_background(
+            home, None, &run.out, Some(id), None, run.live, run.max_model_calls, run.lease_ttl_secs,
+        )?;
+        println!("{msg}");
+        return Ok(());
+    }
+    params.out_dir = Some(run.out);
+    params.lease_ttl_secs = run.lease_ttl_secs;
+    if run.max_model_calls > 0 {
+        params.max_model_calls = run.max_model_calls;
+    }
+    let router = if run.live {
+        Some(Arc::new(app.router(app.default_limits())?))
     } else {
         None
     };
-    let title = title.unwrap_or_else(|| {
-        if is_invite {
-            format!(
-                "邀请：{}",
-                invite
-                    .as_ref()
-                    .map(|i| i.event_title.as_str())
-                    .unwrap_or("")
-            )
-        } else {
-            "简报：最近邮件".to_string()
-        }
-    });
-    Ok(GmailRun {
-        user_email,
-        user_name,
-        timezone,
-        query: gmail_query,
-        max: gmail_max,
-        title,
-        prompt,
-        invite,
-    })
+    let app = Arc::new(app);
+    let report = super::task_resident::run_with_router(&app, &task, &params, router.clone(), None);
+    if let Some(r) = &router {
+        app.record_usage(r, &now_ts())?;
+    }
+    print_report(&report?, "hatch task run --out <dir> --live");
+    Ok(())
+}
+
+fn print_report(report: &super::task_worker::WorkerReport, rerun_base: &str) {
+    if report.cancelled {
+        println!("task {} 已取消", report.task_id);
+    } else if report.paused {
+        println!(
+            "task {} 已暂停：{} / {} 步（用户暂停）",
+            report.task_id, report.steps_done, report.steps_total
+        );
+        println!("继续运行：{rerun_base} --task {}", report.task_id);
+    } else if let Some(reason) = &report.blocked {
+        println!(
+            "task {} 已暂停：{} / {} 步",
+            report.task_id, report.steps_done, report.steps_total
+        );
+        println!("{reason}");
+        println!("处理后重新运行：{rerun_base} --task {}", report.task_id);
+    } else if report.budget_stopped {
+        println!(
+            "task {} 已暂停：超出模型调用预算（已完成 {} / {} 步，已完成部分见 task show）",
+            report.task_id, report.steps_done, report.steps_total
+        );
+        println!(
+            "用更大的预算继续：{rerun_base} --task {} --max-model-calls <N>",
+            report.task_id
+        );
+    } else {
+        println!(
+            "task {} 完成：{} / {} 步",
+            report.task_id, report.steps_done, report.steps_total
+        );
+    }
+    println!(
+        "模型调用 {} 次，{} prompt / {} completion tokens，耗时 {} ms",
+        report.model_calls,
+        report.prompt_tokens,
+        report.completion_tokens,
+        report.duration_ms
+    );
+    if report.simulated_calls > 0 {
+        println!("离线模拟调用 {} 次（不调用模型，不计入预算）", report.simulated_calls);
+    }
+    if let Some(a) = &report.artifact {
+        println!("结果文件：{}", a.display());
+    }
 }
 
 /// Spawn a detached copy of this binary running `task run` in the
@@ -906,7 +790,6 @@ fn spawn_background(
     live: bool,
     max_model_calls: u64,
     lease_ttl_secs: u64,
-    extra_argv: &[String],
 ) -> Result<String> {
     let exe = std::env::current_exe().context("找不到当前可执行文件")?;
     let home_path = home_dir(home);
@@ -927,9 +810,6 @@ fn spawn_background(
         .arg(out)
         .arg("--lease-ttl-secs")
         .arg(lease_ttl_secs.to_string());
-    for a in extra_argv {
-        cmd.arg(a);
-    }
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::from(log))
         .stderr(std::process::Stdio::from(log_err));

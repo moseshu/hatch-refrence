@@ -47,3 +47,13 @@ fn critical_instructions_reach_the_rendered_prompt() {
         );
     }
 }
+
+/// Rules for a service come with its tools, which are there only while it is
+/// connected; a user without mail or a calendar is told nothing about them.
+#[test]
+fn the_core_prompt_names_no_office_service() {
+    let words = behavior("Alex").to_lowercase();
+    for word in ["mail", "calendar", "inbox", "meeting", "propose_email", "propose_event"] {
+        assert!(!words.contains(word), "{word}");
+    }
+}

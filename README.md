@@ -2,7 +2,7 @@
 
 [English](README_EN.md)
 
-hatch 是一个可部署到云端的个人 Agent 助手（Rust 单二进制，纯后端）。它常驻运行，管理你的邮件、日程、记忆和工作区，能在对话中调用工具、使用浏览器、把任务异步委派给子代理、按计划在后台工作，并且把每一个对外动作都放进可审计、可撤销、需要你确认的执行通道里。
+hatch 是一个可部署到云端的个人 Agent 助手（Rust 单二进制，纯后端）。它常驻运行，按你的要求完成各类任务，管理你的记忆和工作区，通过 MCP 按需连接外部服务，能在对话中调用工具、使用浏览器、把任务异步委派给子代理、按计划在后台工作，并且把每一个对外动作都放进可审计、可撤销、需要你确认的执行通道里。
 
 几个关键设计：
 
@@ -32,7 +32,7 @@ cargo build --release -p hatch-cli   # 二进制：target/release/hatch
 
 ```bash
 hatch init              # 创建 ~/.hatch/config.toml 与数据库（HATCH_HOME 可改目录）
-hatch doctor            # 自检：配置、数据库、模型、邮箱、沙箱、调度（不会打印密钥）
+hatch doctor            # 自检：配置、数据库、模型、沙箱、调度（不会打印密钥）
 ```
 
 配置模型（只用环境变量即可运行，密钥永不写进配置文件）：
@@ -57,7 +57,7 @@ export HATCH_LLM_PROVIDER=openai_compatible  # 可选：openai_responses / anthr
 
 ```bash
 # 命令行试一轮
-hatch ask "这周三下午我有空吗？"
+hatch ask "对比三种本地备份方案，给出推荐和理由"
 
 # 常驻运行 + 产品 API（前端对接入口，默认 127.0.0.1:8787）
 hatch daemon run --api
@@ -65,8 +65,43 @@ hatch daemon run --api
 # 用 API 发一轮对话（JSON 形状；带 Accept: text/event-stream 则走 SSE 流式）
 curl -X POST http://127.0.0.1:8787/v1/sessions -d '{}'
 curl -X POST http://127.0.0.1:8787/v1/sessions/<id>/messages \
-  -H 'Content-Type: application/json' -d '{"text":"帮我看看今天的邮件"}'
+  -H 'Content-Type: application/json' -d '{"text":"把这周要做的事排个优先级"}'
 ```
+
+### 邮件与日历（可选，默认不启用）
+
+hatch 本身不读写邮箱和日历。它们是独立的 MCP 服务器，在 `config.toml` 里配置并启用后才会连接。可以用随产品提供的两个，也可以换成任何其他 MCP 服务器：
+
+```toml
+[[mcp_servers]]
+name = "mail"
+command = "hatch-mail-mcp"
+args = ["--account", "you@example.com", "--imap-host", "imap.example.com"]
+token_ref = "mail"          # 密码存在 vault 里：hatch vault set mail
+timeout_secs = 180
+read_only_tools = ["search_mail", "read_mail"]
+enabled = true
+
+[[mcp_servers]]
+name = "calendar"
+command = "hatch-calendar-mcp"
+timeout_secs = 60
+read_only_tools = ["list_events", "free_slots"]
+enabled = true
+```
+
+两个服务器默认只读。发信要加 `--allow-send --smtp-host <主机>`，新建日程要加 `--allow-write`。首次列出的工具先停用，用 `hatch mcp review` 查看、`hatch mcp trust` 确认后才提供给助手。每次调用（包括读取）都要审批，除非有点名该工具的常设授权。`read_only_tools` 由你声明哪些工具只读：再次调用会重新读取，其他工具的相同调用不会重复执行；服务器自称只读不算数，审批要求也不变；增删一个声明后，那个工具要重新确认，之前给它的审批和授权作废，其他工具不受影响；正在运行的助手要重启后才会重新提供它。用 `hatch mcp call` 直接调用时，没有声明为只读的工具都要加 `--approve`。连接 Google 时（`--provider gmail` / `--provider google`）用 `--account` 写明账号，每次读写前都会核对实际登录的账号，不一致就不执行。它们的数据放在 `$HATCH_HOME/mcp/` 下；用 `--home` 指定目录时，请给服务器加上 `--data-dir`。
+
+本机日历在命令行维护：
+
+```bash
+hatch-calendar-mcp import calendar.ics               # 导入 .ics
+hatch-calendar-mcp sync --dry-run --url https://caldav.example.com/ --username you@example.com
+hatch-calendar-mcp conflicts                         # 同步冲突，用 resolve <uid> --keep local|server 处理
+hatch-calendar-mcp import-db ~/.hatch/hatch.db       # 从旧版复制本机日程；用 CalDAV 的请直接同步
+```
+
+从旧版升级：`config.toml` 里的 `[mail]` 和 `[caldav]` 不再起作用，`hatch doctor` 会提示；`hatch triage`、`hatch calendar` 命令已移除。依赖旧账户的任务会停下并说明原因，已完成的步骤保留；没执行的旧邮件、日程审批不会执行，请拒绝后重新提出。后台任务目前不能使用 MCP 工具，只有对话可以。
 
 ## 架构
 
@@ -78,17 +113,17 @@ curl -X POST http://127.0.0.1:8787/v1/sessions/<id>/messages \
                                            │
   ┌────────────────────────────────────────▼────────────────────────────────────────┐
   │  调度层   hatch-scheduler（任务存储·运行引擎·daemon）  hatch-workers（后台产出） │
-  │  场景层   hatch-agent（对话循环·上下文·压缩·子代理）   hatch-triage（邮件分诊）  │
+  │  场景层   hatch-agent（对话循环·上下文·压缩·子代理）   hatch-triage（评估分诊）  │
   │           hatch-plan（计划模式·跨步骤验收）            hatch-eval（评估）         │
   │  能力层   hatch-tools（工具 SDK·统一 dispatch·执行器·检查点）                    │
   │  领域层   hatch-policy（门禁·审批·幂等账本）  hatch-memory（claim 记忆）         │
-  │           hatch-connectors（邮件·日历）       hatch-llm（四协议模型路由）         │
+  │           hatch-connectors（协议与连接器）    hatch-llm（四协议模型路由）         │
   │           hatch-sandbox（命令沙箱）           hatch-browser（Chromium）          │
   │           hatch-inference（推理代理·用量记账） hatch-mcp（MCP 客户端/服务端）     │
   │  基础层   hatch-store（SQLite 单文件）  hatch-core（错误·ID·信任·秘密·取消）     │
   └──────────────────────────────────────────────────────────────────────────────────┘
                                            │
-              外部世界：模型服务（你配置的）· 邮箱 IMAP/SMTP · CalDAV · 网页 · MCP 服务器
+              外部世界：模型服务（你配置的）· 网页 · MCP 服务器（邮件、日历等，默认不启用）
 ```
 
 | crate | 职责 |
@@ -101,11 +136,12 @@ curl -X POST http://127.0.0.1:8787/v1/sessions/<id>/messages \
 | `hatch-connectors` | IMAP / SMTP / MIME（含 GBK）、ICS 解析、冲突与空闲时段；连接器框架与本地文件笔记连接器 |
 | `hatch-sandbox` | 进程沙箱：命名空间、pivot_root、capability 清空、no_new_privs、seccomp、rlimit、超时杀进程树 |
 | `hatch-browser` | Chromium 管理（按 profile 隔离、跨进程重连、空闲回收）、CDP 会话、页面快照、目标地址拦截 |
-| `hatch-tools` | Tool SDK、邮件/日历/记忆/文件/命令/网页/浏览器工具、工作区路径守卫、检查点、统一 dispatch |
+| `hatch-tools` | Tool SDK、记忆/文件/命令/网页/浏览器/定时任务工具、工作区路径守卫、检查点、统一 dispatch |
 | `hatch-agent` | 行为规约、分层上下文组装、压缩、会话（fork / rewind）、可取消的回合循环、异步子代理、意图门与语义评分 |
-| `hatch-triage` | 分诊工作流：隔离分类、代码后处理、会议处理、起草、持久化步骤、回执 |
+| `hatch-office` | 邮件与日历的 MCP 服务器（`hatch-mail-mcp`、`hatch-calendar-mcp`），以及评估世界用的模拟邮箱和日历 |
+| `hatch-triage` | 评估世界用的分诊工作流：隔离分类、代码后处理、会议处理、起草、持久化步骤、回执 |
 | `hatch-scheduler` | 调度表达式（夏令时正确）、任务 / 运行记录 / 去重分表、看门狗与重试、自动停用、daemon |
-| `hatch-workers` | 每日简报、定时分诊、记忆整理与提炼、后台产出交接 |
+| `hatch-workers` | 每日简报、记忆整理与提炼、后台产出交接 |
 | `hatch-goals` | 目标工作区、点子库、每日动态 |
 | `hatch-eval` | 评估世界与报告（分诊、工作区、子代理、调度、浏览器） |
 | `hatch-plan` | 计划模式：结构化计划的解析与校验、SQLite 持久化与状态机、逐步骤执行与偏差检测、跨步骤验收契约 |
@@ -156,7 +192,7 @@ curl -X POST http://127.0.0.1:8787/v1/sessions/<id>/messages \
 
 ### 后台运行
 
-`hatch daemon run` 按调度表达式运行定时任务（每日简报、定时分诊、记忆整理等）；产出在下次对话时作为「后台更新」交给助手。停机错过的触发只记录、最多补跑一次；失败退避重试，连续失败自动停用并通知。
+`hatch daemon run` 按调度表达式运行定时任务（每日简报、记忆整理等）；产出在下次对话时作为「后台更新」交给助手。停机错过的触发只记录、最多补跑一次；失败退避重试，连续失败自动停用并通知。
 
 ## 对外服务接口（前端对接）
 
@@ -170,13 +206,13 @@ curl -X POST http://127.0.0.1:8787/v1/sessions/<id>/messages \
 |---|---|---|
 | 健康/状态 | `GET /health`、`GET /status` | 存活探针与运行状态 |
 | 会话与对话 | `POST/GET /sessions`、`GET/DELETE /sessions/{id}`、`POST /sessions/{id}/messages`、`POST /sessions/{id}/cancel`、`POST /sessions/{id}/fork`、`POST /sessions/{id}/rewind` | 发消息支持 JSON 与 SSE 流式两种形状（`Accept: text/event-stream`）；同会话同时只跑一轮，冲突返回 409 |
-| 任务 | `GET/POST /tasks`、`GET /tasks/{id}`、`GET /tasks/{id}/events`、`POST /tasks/{id}/cancel\|pause\|resume\|command` | 事件流支持 SSE + `Last-Event-ID` 断点续传。新任务默认用服务器配置的模型（`driver: "live"`），离线夹具须显式传 `"scripted"`；`blocked_kind` 为 `confirm` 的旧任务恢复时须带 `driver`，为 `missing_info` 的任务由人工处理后恢复；用完模型调用预算的任务恢复时带更大的 `max_model_calls` |
+| 任务 | `GET/POST /tasks`、`GET /tasks/{id}`、`GET /tasks/{id}/events`、`POST /tasks/{id}/cancel\|pause\|resume\|command` | 事件流支持 SSE + `Last-Event-ID` 断点续传。`kind` 可省略，默认是按 `title` / `prompt` 执行的通用任务，不需要任何账号。`blocked_kind` 为 `connection` 的任务在等待某一步需要的工具，有了就自动继续。新任务默认用服务器配置的模型（`driver: "live"`），离线夹具须显式传 `"scripted"`；`blocked_kind` 为 `confirm` 的旧任务恢复时须带 `driver`，为 `missing_info` 的任务由人工处理后恢复；用完模型调用预算的任务恢复时带更大的 `max_model_calls`。预算只计真实模型调用（`model_calls`），离线脚本的调用另记在 `simulated_calls` |
 | 审批 | `GET /approvals`、`GET /approvals/{id}`、`POST /approvals/{id}/approve\|deny` | 批准执行的就是 `GET` 看到的确切内容（payload 哈希校验） |
 | 子代理 | `GET /agents`、`GET /agents/{id}`、`POST /agents/{id}/cancel\|pause\|resume` | 异步委派的运行状态与控制 |
 | 记忆 | `GET /memory/search`、`POST /memory/claims`、`GET /memory/claims/{id}`、`GET /memory/people`、`GET /memory/people/{email}` | claim 检索与人物页 |
 | 定时任务 | `GET/POST /jobs`、`GET/PATCH/DELETE /jobs/{id}`、`POST /jobs/{id}/run`、`GET /jobs/{id}/runs` | 调度管理 |
 | 产物 | `POST /artifacts`、`GET /artifacts/{id}`、`DELETE /artifacts/{id}`、`GET /artifacts/quota`、`GET /artifacts/{id}/shares`、`POST /artifacts/{id}/share\|revoke`、`GET /shared/<token>` | 带版本的交付物与分享链接 |
-| 其他 | `GET /goals`、`POST /goals`、`GET /goals/{id}`、`GET /feed`、`GET /ideas`、`GET /calendar/events`、`GET /mail/triage`、`GET /skills`、`GET /connectors`、`GET /connectors/{name}`、`GET /inference/usage` | 目标/动态/点子/日程/邮件分诊（只读）/技能/连接器/用量 |
+| 其他 | `GET /goals`、`POST /goals`、`GET /goals/{id}`、`GET /feed`、`GET /ideas`、`GET /skills`、`GET /connectors`、`GET /connectors/{name}`、`GET /inference/usage` | 目标/动态/点子/技能/连接器/用量 |
 
 **SSE 事件**（对话轮次）：`message`（回答增量）、`tool_call` / `tool_result`（进度）、`approval_needed`（需要用户批准时）、`done`（回合报告：answer、verification、stop 原因、steps、tool_calls）。候选回答文本在独立完成验收通过后才流出，不会先吐后改。
 
@@ -209,17 +245,17 @@ curl -X POST http://127.0.0.1:8787/v1/sessions/<id>/messages \
 ## 常用命令
 
 ```bash
-hatch ask "这周三下午我有空吗？"          # 一次性问答
+hatch ask "这份会议纪要里有哪些待办？"    # 一次性问答
 hatch chat --stream --workspace ~/projects/demo
 hatch chat --resume <session>
 hatch session list | fork <id> | rewind <id> --to <seq>
 hatch agents list | runs | show <run_id> | cancel <run_id>
-hatch triage run --dry-run                # 邮件分诊（干跑）
+hatch task create --title "整理三种备份方案的对比"   # 后台任务，由常驻进程执行
 hatch approvals list                      # 待审批动作
 hatch approvals show <id>                 # 查看将要执行的确切内容
 hatch approvals approve <id>
 hatch grants add --class send_message --to "*@corp.com" --days 30   # 常设授权
-hatch plan new "把本周未读邮件里提到的待办整理成一份清单"   # 计划模式
+hatch plan new "把 notes/ 里提到的待办整理成一份清单"   # 计划模式
 hatch jobs enable daily-brief             # 每天 08:30 生成每日简报
 hatch daemon run --api                    # 常驻 + 产品 API
 ```
@@ -239,7 +275,7 @@ hatch browser resume <session>
 对话默认是"边想边做"。计划模式反过来——模型先交出一份**结构化计划**（有序步骤，每步写明工具名、参数、涉及文件、预期结果、风险等级），计划存进 SQLite 等你批准，批准后才按步骤执行；执行时每一步都对照批准时的快照，工具、参数、文件有任何出入就停下，标为"需重新审批"。验收契约随批准一并冻结（见「跨步骤验收」）。
 
 ```bash
-hatch plan new "把本周未读邮件里提到的待办整理成一份清单"
+hatch plan new "把 notes/ 里提到的待办整理成一份清单"
 hatch plan list
 hatch plan show plan_xxxx
 hatch plan approve plan_xxxx       # 批准（记录批准人 + 时间，批准时快照全部步骤）
@@ -255,7 +291,7 @@ hatch plan reject plan_xxxx
 
 按任务读技能用 `load_skill` 的 `persist: false`，工具限制仅在当前轮生效。已激活的技能正文会进入后续轮次，非空的 `tools` 列表会限制可用工具。技能提供工作方式，工具权限和审批仍由 Hatch 的策略决定。示例见 `skills/example-brief/SKILL.md`。
 
-**MCP 客户端**支持 stdio 与 HTTP/SSE（JSON-RPC 2.0）：在 `config.toml` 里加 `[[mcp_servers]]`，远程工具以 `mcp_<服务器>_<工具>` 的名字注册。服务器返回的内容一律视为不可信；调用一律走审批队列，结果标为不可信。
+**MCP 客户端**支持 stdio 与 HTTP/SSE（JSON-RPC 2.0）：在 `config.toml` 里加 `[[mcp_servers]]`，远程工具以 `mcp_<服务器>_<工具>` 的名字注册。服务器返回的内容一律视为不可信；调用一律走审批队列，结果标为不可信。调用已发出但没有可靠回复时，记为“结果未知”并等待你核对，不会自动重试。
 
 **MCP 服务端**（`hatch mcp serve`）把 hatch 的工具暴露给 MCP 客户端：stdio 与 streamable HTTP（协议 2025-03-26）两种传输。HTTP 支持按客户端 token（`hatch mcp token create <名字> [--scope read|write]`，注册表 `<home>/mcp-clients.json` 0600 只存哈希，撤销下一个请求立即生效；审批 origin 为 `mcp:http:<客户端名>`）与 in-process TLS（`--tls-cert/--tls-key`；非回环绑定默认要求 TLS + token，或显式 `--allow-plain-http`）。旧的共享 token（vault `mcp-http` / `HATCH_MCP_TOKEN`）仍可用，是过渡方案。需要审批的调用不执行，返回 `approval_required` + 审批 id，调用方用 `approval_status` 轮询。
 

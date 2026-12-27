@@ -5,7 +5,7 @@
 //! purpose. Lives here (not in the CLI) so evaluations drive the same code
 //! the daemon runs.
 
-use crate::triage_sync::scope_classes;
+use crate::scope_classes;
 use crate::{deliver, make_router, record_usage, RouterFactory, WorkerOutputs};
 use hatch_agent::{Agent, AgentConfig, RunOptions, SessionStore, StopReason};
 use hatch_core::time::fmt_local;

@@ -8,7 +8,7 @@ use hatch_llm::{ChatResponse, ToolSpec};
 use hatch_plan::verification::VerificationStore;
 use hatch_policy::ActionClass;
 use hatch_test_support::agent::{call, model, Harness};
-use hatch_tools::builtin::default_registry;
+use hatch_office::office_registry;
 use hatch_tools::{Tool, ToolContext, ToolOutput};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -54,7 +54,7 @@ fn receipts(tool: &Ledger) -> Vec<(String, String)> {
     let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     std::env::set_var("HATCH_VERIFICATION_MODE", "off");
     let mut h = Harness::new();
-    h.tools = default_registry()
+    h.tools = office_registry()
         .with(Arc::new(Ledger {
             name: FAILED.name,
             output: FAILED.output,

@@ -10,8 +10,10 @@ use hatch_llm::{ChatRequest, ChatResponse, Role, Router, ToolCall};
 use hatch_policy::{ActionClass, ApprovalQueue, Gatekeeper, GrantStore, NewGrant, PolicyConfig};
 use hatch_sandbox::{HelperCmd, Limits, Sandbox, SandboxMode};
 use hatch_store::Db;
-use hatch_tools::builtin::{add_general_tools, default_registry, GeneralTools};
-use hatch_tools::{ExecCommandExecutor, ExecutorRegistry, Registry, SendEmailExecutor, Workspace};
+use hatch_office::office_registry;
+use hatch_tools::builtin::{add_general_tools, GeneralTools};
+use hatch_office::SendEmailExecutor;
+use hatch_tools::{ExecCommandExecutor, ExecutorRegistry, Registry, Workspace};
 use serde_json::json;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -97,7 +99,7 @@ fn explore_subagent_gets_a_narrowed_tool_set_and_reports_back() {
             ChatResponse::text(format!("汇总：{}", last_tool(r).lines().next().unwrap_or("")))
         }
     });
-    let tools = default_registry();
+    let tools = office_registry();
     let agent = Agent { db: &e.db, router: &router, tools: &tools, executors: &e.exec, gate: &e.gate, config: config(2, 3) };
     let s = SessionStore::new(&e.db).create("t", &now).unwrap();
     let events = Mutex::new(Vec::<Progress>::new());
@@ -153,7 +155,7 @@ fn parallel_runs_respect_the_width_and_keep_order() {
             ChatResponse::text(last_tool(r))
         }
     });
-    let tools = default_registry();
+    let tools = office_registry();
     let agent = Agent { db: &e.db, router: &router, tools: &tools, executors: &e.exec, gate: &e.gate, config: config(2, 2) };
     let s = SessionStore::new(&e.db).create("t", &now).unwrap();
     let r = agent.run_turn(&s, "三件事一起做", &now).unwrap();
@@ -187,7 +189,7 @@ fn depth_limit_and_unknown_types_are_refused_and_recorded() {
             ChatResponse::text("好")
         }
     });
-    let tools = default_registry();
+    let tools = office_registry();
     let agent = Agent { db: &e.db, router: &router, tools: &tools, executors: &e.exec, gate: &e.gate, config: config(1, 3) };
     let s = SessionStore::new(&e.db).create("t", &now).unwrap();
     agent.run_turn(&s, "开始", &now).unwrap();
@@ -211,7 +213,7 @@ fn subagent_approvals_are_tagged_and_inherit_the_parents_taint() {
     let e = env();
     let now = hatch_core::time::now();
     MailRepo::new(&e.db)
-        .store("me", &ParsedMail {
+        .store("", &ParsedMail {
             uid: Some(1),
             message_id: "<m1@x>".into(),
             from_addr: "partner@corp.com".into(),
@@ -237,7 +239,7 @@ fn subagent_approvals_are_tagged_and_inherit_the_parents_taint() {
             }
         }
     });
-    let tools = default_registry();
+    let tools = office_registry();
     let agent = Agent { db: &e.db, router: &router, tools: &tools, executors: &e.exec, gate: &e.gate, config: config(2, 3) };
     let s = SessionStore::new(&e.db).create("t", &now).unwrap();
     let r = agent.run_turn(&s, "处理报价邮件", &now).unwrap();

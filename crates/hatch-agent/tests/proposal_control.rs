@@ -17,13 +17,14 @@ use hatch_plan::{
 };
 use hatch_policy::{Approval, ApprovalQueue, ApprovalStatus};
 use hatch_test_support::agent::{call, model, Harness};
-use hatch_tools::builtin::default_registry;
+use hatch_office::office_registry;
 use hatch_tools::control::{PROPOSAL_CONTROL_ENV, PROPOSAL_TOOL};
 use hatch_tools::operation::{SEPARATE_FROM_ARG, SEPARATE_OPERATIONS_ENV};
+use hatch_office::CreateEventExecutor;
 use hatch_tools::{
-    dispatch_call_with_facts, execute_approved, ActionExecutor, ConnectorTool, CreateEventExecutor,
-    DispatchOutcome, ExecContext, ExecOutcome, ExecutorRegistry, IntentGateMode, IntentJudge,
-    IntentJudgeInput, IntentJudgement, IntentReview, IntentVerdict, ToolContext,
+    dispatch_call_with_facts, execute_approved, ActionExecutor, ConnectorTool, DispatchOutcome,
+    ExecContext, ExecOutcome, ExecutorRegistry, IntentGateMode, IntentJudge, IntentJudgeInput,
+    IntentJudgement, IntentReview, IntentVerdict, ToolContext,
 };
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -62,7 +63,7 @@ impl ActionExecutor for Recording {
 
 fn harness() -> (Harness, Arc<Mutex<Vec<Value>>>) {
     let mut h = Harness::new();
-    h.tools = default_registry().with(Arc::new(ConnectorTool {
+    h.tools = office_registry().with(Arc::new(ConnectorTool {
         connector: "stock".into(),
         op: "reserve".into(),
         description: "Reserve units of stock".into(),

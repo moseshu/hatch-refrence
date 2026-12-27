@@ -145,11 +145,11 @@ fn create_payload(id: Option<&str>, kind: &str, content: &str) -> serde_json::Va
 /// Drive execute() then verify() through the real receipt, like the
 /// turn-end verification does.
 fn execute_and_verify(
-    root: &PathBuf,
+    root: &std::path::Path,
     db: &Db,
     payload: &serde_json::Value,
 ) -> (String, EvidenceCheck) {
-    let exec = CreateArtifactExecutor::new(root.clone());
+    let exec = CreateArtifactExecutor::new(root.to_path_buf());
     let receipt = exec.execute(payload, &exec_ctx(db)).unwrap();
     let check = exec.verify(payload, &receipt, &exec_ctx(db)).unwrap();
     (receipt, check)

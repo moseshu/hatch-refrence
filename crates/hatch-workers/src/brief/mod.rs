@@ -1,4 +1,4 @@
-//! `daily_brief`: today's and tomorrow's essentials in one place.
+//! `daily_brief`: what needs the user's attention, in one place.
 //!
 //! Facts are gathered by code ([`facts`]); the Brief-workload model only
 //! orders and phrases them and must cite every item ([`compose`]); coverage
@@ -23,8 +23,8 @@ pub struct BriefWorker {
     pub router: Option<RouterFactory>,
     pub attention: AttentionPolicy,
     pub user_name: String,
-    /// Whether a mail source is configured (otherwise that is a stated gap).
-    pub mail_configured: bool,
+    /// What it covers besides approvals and reminders.
+    pub sources: facts::FactSources,
 }
 
 /// Result of one generation (also used by the evaluation).
@@ -40,7 +40,7 @@ impl BriefWorker {
     /// Gather, compose and render — without storing anything.
     pub fn generate(&self, ctx: &JobContext) -> Result<Generated> {
         let date = ctx.now.with_timezone(&ctx.tz).date_naive().to_string();
-        let gathered = facts::gather(ctx.db, &ctx.now, &ctx.tz, self.mail_configured)?;
+        let gathered = facts::gather(ctx.db, &ctx.now, &ctx.tz, &self.sources)?;
         ctx.cancel.check()?;
         let composed = if gathered.facts.is_empty() {
             compose::Composed::default()

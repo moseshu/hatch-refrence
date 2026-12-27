@@ -8,7 +8,7 @@
 //! Moses <moseshu25@gmail.com>
 
 use crate::classify::classify;
-use crate::desensitize::mapper_for;
+use crate::desensitize::mapper_for_mailbox;
 use crate::draft::{draft_body, reply_payload, DraftInput};
 use hatch_core::desensitize::AddressMapper;
 use crate::model::{Category, TriageResult};
@@ -26,7 +26,8 @@ use hatch_policy::{
     Notifier,
 };
 use hatch_store::Db;
-use hatch_tools::{route_action, EventPayload, ExecutorRegistry, RouteOutcome};
+use hatch_office::EventPayload;
+use hatch_tools::{route_action, ExecutorRegistry, RouteOutcome};
 
 #[derive(Clone, Debug)]
 pub struct TriageConfig {
@@ -62,13 +63,33 @@ pub struct TriageWorkflow<'a> {
 struct Stop(LlmError);
 
 impl<'a> TriageWorkflow<'a> {
+    /// Sort the new mail and queue what follows from it: replies and
+    /// calendar entries, each for the user to decide.
     pub fn run(&self, source: &mut dyn MailSource, now: &Timestamp) -> Result<Receipt> {
+        self.run_over(source, now, true)
+    }
+
+    /// Sort the new mail and tell the user about it, nothing else: no reply
+    /// is drafted and nothing is proposed. For a caller that only reads the
+    /// mail, like a brief. A mail that asks for more is left to the next
+    /// [`Self::run`] over the same account.
+    pub fn run_read_only(&self, source: &mut dyn MailSource, now: &Timestamp) -> Result<Receipt> {
+        self.run_over(source, now, false)
+    }
+
+    fn run_over(
+        &self,
+        source: &mut dyn MailSource,
+        now: &Timestamp,
+        propose: bool,
+    ) -> Result<Receipt> {
         let run_id = ids::random_id("run");
-        start_run(self.db, &run_id, now)?;
+        let account = source.account();
+        start_run(self.db, &run_id, &account, now)?;
         let expired = ApprovalQueue::new(self.db).expire_due(now)?;
         let mut r = Receipt {
             run_id: run_id.clone(),
-            source: source.account(),
+            source: account,
             ..Default::default()
         };
         if expired > 0 {
@@ -80,11 +101,11 @@ impl<'a> TriageWorkflow<'a> {
         // it now stands — every mail in this run is classified and
         // drafted against the same codes, and the artifact step
         // rebuilds the identical mapping from the same database.
-        let mapper = mapper_for(self.db, &self.config.user_email, &self.config.user_name)?;
-        let pending = Steps::new(self.db).unfinished_mails()?;
+        let mapper = mapper_for_mailbox(self.db, &r.source, &self.config.user_email, &self.config.user_name)?;
+        let pending = Steps::new(self.db).unfinished_mails(&r.source)?;
         let mut cancelled = None;
         for mail_id in pending {
-            match self.process(&mail_id, now, &mut r, &mapper) {
+            match self.process(&mail_id, now, &mut r, &mapper, propose) {
                 Ok(()) => {}
                 Err(Ok(Stop(e))) if e.is_cancelled() => {
                     cancelled = Some(e.message);
@@ -123,8 +144,8 @@ impl<'a> TriageWorkflow<'a> {
 
     fn sync(&self, source: &mut dyn MailSource, now: &Timestamp, r: &mut Receipt) {
         let repo = MailRepo::new(self.db);
-        let account = source.account();
-        let cursor = match repo.cursor(&account) {
+        let (account, mailbox) = (source.account(), source.cursor_key());
+        let cursor = match repo.cursor(&mailbox) {
             Ok(c) => c,
             Err(e) => {
                 r.errors.push(format!("读取游标失败：{e}"));
@@ -145,11 +166,16 @@ impl<'a> TriageWorkflow<'a> {
             match repo.store(&account, m, now) {
                 Ok((_, true)) => r.new_mails += 1,
                 Ok(_) => {}
-                Err(e) => r.errors.push(format!("保存邮件失败：{e}")),
+                Err(e) => {
+                    // The cursor must not pass a mail that was not kept: the
+                    // next run starts with this one.
+                    r.errors.push(format!("保存邮件失败：{e}"));
+                    return;
+                }
             }
             let _ = people.touch(&m.from_addr, &m.from_name, now);
             if let Some(uid) = m.uid {
-                let _ = repo.set_cursor(&account, uid);
+                let _ = repo.set_cursor(&mailbox, uid);
             }
         }
     }
@@ -160,8 +186,13 @@ impl<'a> TriageWorkflow<'a> {
         now: &Timestamp,
         r: &mut Receipt,
         mapper: &AddressMapper,
+        propose: bool,
     ) -> std::result::Result<(), std::result::Result<Stop, hatch_core::Error>> {
         let steps = Steps::new(self.db);
+        // Sorted and told before; what is left of it is not for this run.
+        if !propose && steps.is_done(mail_id, "notify").map_err(Err)? {
+            return Ok(());
+        }
         let mail = MailRepo::new(self.db).get(mail_id).map_err(Err)?;
         let person = People::new(self.db).get(&mail.from_addr).map_err(Err)?;
         r.processed += 1;
@@ -214,8 +245,14 @@ impl<'a> TriageWorkflow<'a> {
             return Ok(());
         }
 
+        let wants_reply =
+            triage.needs_reply && !triage.suspicious && !triage.category.never_reply();
+        let wants_event = triage.events.iter().any(|e| e.is_request);
+
         // 2. calendar
-        let calendar_note = if steps.is_done(mail_id, "calendar").map_err(Err)? {
+        let calendar_note = if !propose {
+            String::new()
+        } else if steps.is_done(mail_id, "calendar").map_err(Err)? {
             steps
                 .get(mail_id, "calendar")
                 .map_err(Err)?
@@ -232,9 +269,8 @@ impl<'a> TriageWorkflow<'a> {
         };
 
         // 3. draft
-        if triage.needs_reply
-            && !triage.suspicious
-            && !triage.category.never_reply()
+        if propose
+            && wants_reply
             && !steps.is_done(mail_id, "draft").map_err(Err)?
         {
             let style: Vec<String> = MemoryStore::new(self.db)
@@ -296,9 +332,11 @@ impl<'a> TriageWorkflow<'a> {
                 .set(mail_id, "notify", "done", d.as_str(), now)
                 .map_err(Err)?;
         }
-        steps
-            .set(mail_id, "complete", "done", "", now)
-            .map_err(Err)?;
+        if propose || !(wants_reply || wants_event) {
+            steps
+                .set(mail_id, "complete", "done", "", now)
+                .map_err(Err)?;
+        }
         r.items.push(item);
         Ok(())
     }

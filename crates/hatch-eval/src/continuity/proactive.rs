@@ -8,7 +8,8 @@ use hatch_llm::Router;
 use hatch_memory::{MemoryStore, NewClaim};
 use hatch_policy::{Gatekeeper, PolicyConfig};
 use hatch_store::Db;
-use hatch_tools::{builtin::default_registry, ExecutorRegistry};
+use hatch_office::office_registry;
+use hatch_tools::ExecutorRegistry;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -218,7 +219,7 @@ pub(super) fn run(
         seed_mail(&db, persona, mail, &now)?;
     }
     for event in &spec.events {
-        hatch_workers::seed::event(
+        hatch_triage::seed::event(
             &db,
             &event.uid,
             &event.title,
@@ -237,7 +238,7 @@ pub(super) fn run(
     let agent = Agent {
         db: &db,
         router,
-        tools: &default_registry().filtered(&["mail_search", "calendar_list", "memory_search"]),
+        tools: &office_registry().filtered(&["mail_search", "calendar_list", "memory_search"]),
         executors: &ExecutorRegistry::new(),
         gate: &Gatekeeper::new(PolicyConfig::default()),
         config: AgentConfig {

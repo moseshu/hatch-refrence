@@ -10,7 +10,7 @@ use hatch_agent::{Agent, ChildRegistry, ControlOutcome, Delegation, RegistryEntr
 use hatch_core::CancelToken;
 use hatch_llm::ChatResponse;
 use hatch_store::Db;
-use hatch_tools::builtin::default_registry;
+use hatch_office::office_registry;
 use serde_json::json;
 use std::sync::Arc;
 
@@ -196,7 +196,7 @@ fn pause_and_resume_tools_freeze_and_continue_the_same_run() {
     store.create("sa_other", "session:other", "other", 1, "explore", "别人的", RunStatus::Running, &now).unwrap();
     store.create("sa_ghost", &parent_ref, &s, 1, "explore", "不在本进程", RunStatus::Running, &now).unwrap();
     let (router, _seen) = model(|_| ChatResponse::text("收到"));
-    let tools = default_registry();
+    let tools = office_registry();
     let agent = Agent {
         db: &e.db,
         router: &router,

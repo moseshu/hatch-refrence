@@ -11,9 +11,10 @@ use hatch_llm::{ChatResponse, Router};
 use hatch_policy::{ApprovalQueue, ApprovalStatus, Gatekeeper, PolicyConfig};
 use hatch_store::Db;
 use hatch_tools::builtin::ask_user::{answer_question, Choice, ASK_KIND};
-use hatch_tools::builtin::default_registry;
+use hatch_office::office_registry;
 use hatch_tools::intent::{intent_digest, IntentGateMode};
-use hatch_tools::{AskUserExecutor, CreateEventExecutor, ExecutorRegistry};
+use hatch_office::CreateEventExecutor;
+use hatch_tools::{AskUserExecutor, ExecutorRegistry};
 use serde_json::json;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -35,7 +36,7 @@ fn ask_call(id: &str, timeout_secs: u64) -> hatch_llm::ToolCall {
 }
 
 fn run_turn(db: &Arc<Db>, router: Router, input: &str) -> (hatch_agent::TurnReport, String) {
-    let tools = default_registry();
+    let tools = office_registry();
     let exec = ExecutorRegistry::new().with(Arc::new(AskUserExecutor));
     let gate = Gatekeeper::new(PolicyConfig::default());
     let agent = Agent {
@@ -134,7 +135,7 @@ fn no_answer_times_out_instead_of_hanging() {
 #[test]
 fn ask_user_is_hidden_but_findable() {
     let db = Arc::new(Db::open_in_memory().unwrap());
-    let tools = default_registry();
+    let tools = office_registry();
     let exec = ExecutorRegistry::new();
     let gate = Gatekeeper::new(PolicyConfig::default());
     let agent = Agent {
@@ -225,7 +226,7 @@ fn run_judged_turn(
     router: Router,
     input: &str,
 ) -> (hatch_agent::TurnReport, Vec<String>) {
-    let tools = default_registry();
+    let tools = office_registry();
     let exec = ExecutorRegistry::new()
         .with(Arc::new(AskUserExecutor))
         .with(Arc::new(CreateEventExecutor));

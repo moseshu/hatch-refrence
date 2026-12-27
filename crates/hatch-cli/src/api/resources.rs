@@ -1,6 +1,5 @@
-//! Read-mostly resources: skills, connectors, goals, feed, ideas,
-//! calendar events and the mail triage receipt. (Artifact endpoints
-//! live in [`super::artifacts`].)
+//! Read-mostly resources: skills, connectors, goals, feed and ideas.
+//! (Artifact endpoints live in [`super::artifacts`].)
 //!
 //! Every handler mirrors the matching CLI command: same store, same
 //! validation, same defaults. One deliberate limit:
@@ -11,10 +10,7 @@
 //! action, not a list side effect.
 
 use super::{json_body, req_str, ApiCtx, ApiError};
-use chrono::Duration;
 use hatch_connectors::framework::{self, ConnectorManifest};
-use hatch_connectors::mail::fixture::FileOutbox;
-use hatch_connectors::CalendarRepo;
 use hatch_core::time::now;
 use hatch_goals::{goal_attention, FeedStore, GoalStatus, GoalStore, IdeaStore};
 use hatch_mcp::http_proto::HttpRequest;
@@ -166,39 +162,5 @@ pub fn ideas_list(ctx: &ApiCtx, req: &HttpRequest) -> Result<(u16, Value), ApiEr
     Ok((
         200,
         json!({"ideas": serde_json::to_value(&items).unwrap_or(Value::Null)}),
-    ))
-}
-
-/// `GET /v1/calendar/events?days=` — local events in the next
-/// `days` days (default 7), from the CalDAV-synced store.
-pub fn calendar_events(ctx: &ApiCtx, req: &HttpRequest) -> Result<(u16, Value), ApiError> {
-    let days = req
-        .query_param("days")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(7i64)
-        .clamp(1, 90);
-    let now = now();
-    let events = CalendarRepo::new(&ctx.app.db).between(&now, &(now + Duration::days(days)))?;
-    Ok((
-        200,
-        json!({"events": serde_json::to_value(&events).unwrap_or(Value::Null)}),
-    ))
-}
-
-/// `GET /v1/mail/triage` — the last triage receipt (or null when no
-/// run has happened yet) plus the outbox drafts waiting to be sent.
-/// Read-only: sending always goes through the approval queue.
-pub fn mail_triage(ctx: &ApiCtx) -> Result<(u16, Value), ApiError> {
-    let receipt = match hatch_triage::repo::last_receipt(&ctx.app.db)? {
-        Some(text) => serde_json::from_str::<Value>(&text)?,
-        None => Value::Null,
-    };
-    let drafts = FileOutbox::new(&ctx.app.outbox_dir(), &ctx.app.user_email())?.entries()?;
-    Ok((
-        200,
-        json!({
-            "receipt": receipt,
-            "drafts": serde_json::to_value(&drafts).unwrap_or(Value::Null),
-        }),
     ))
 }

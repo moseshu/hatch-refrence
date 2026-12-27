@@ -28,9 +28,9 @@ use super::approval_service::ApprovalService;
 use super::task_delegate::{report_child_if_delegated, run_join};
 use super::task_driver::{preflight, Supplies};
 use super::task_gaps;
+use super::task_pending;
 use super::task_instruction;
 use super::task_gather::run_gather;
-use super::task_gmail::GmailRun;
 use super::task_heartbeat::{interval, Heartbeat};
 use super::task_invite::{run_invite, InviteSpec};
 use super::task_kinds::{is_known_kind, DEFAULT_KIND};
@@ -39,14 +39,14 @@ use super::task_react::run_react;
 use super::task_routing::validate_mode_for_kind;
 use super::task_run_failure::{settle_failed_run, wait_for_budget};
 use super::task_run_params::RunParams;
-use super::task_source::{check_change, leaves_server, of_run, record, recorded};
-use super::task_steps::{run_artifact, run_triage, ArtifactResult};
+use super::task_source::{check_change, data_of, leaves_server, of_run, prepare_data, record, recorded};
+use super::task_steps::{run_artifact, run_triage, written_path, ArtifactResult};
+use super::task_turn::finish_calls;
 use crate::app::App;
-use hatch_connectors::mail::fixture::{FileOutbox, FixtureMailbox};
-use hatch_connectors::{MailSender, MailSource};
+use hatch_connectors::mail::fixture::FixtureMailbox;
+use hatch_connectors::MailSource;
 use hatch_core::time::{now as now_now, parse_rfc3339, parse_tz, Timestamp};
 use hatch_core::{CancelToken, Error, Result};
-use hatch_eval::runner::seed_world;
 use hatch_eval::World;
 use hatch_llm::{CallCharge, LlmError, Router};
 use hatch_policy::{ApprovalQueue, AttentionPolicy, Notifier, Priority};
@@ -55,7 +55,7 @@ use hatch_tasks::{
     BlockedKind, EventLog, ExecStatus, Lease, StepSpec, TaskStatus, TaskStore, UnitCallSpec, UnitContext, UnitStore,
     DEFAULT_LEASE_TTL_SECS,
 };
-use hatch_workers::weekly_report::{self, WeeklyReportWorker};
+use hatch_triage::weekly_report::{self, WeeklyReportWorker};
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -102,8 +102,8 @@ pub enum KillPoint {
 pub struct WorkerOpts {
     /// Resume this task instead of creating a new one.
     pub task_id: Option<String>,
-    /// The kind of a task created by this run (default:
-    /// `meeting-brief`); a resumed task always keeps its stored kind.
+    /// The kind of a task created by this run (default: the open
+    /// `DEFAULT_KIND`); a resumed task always keeps its stored kind.
     pub kind: Option<String>,
     /// Lease TTL in seconds (default 300; drills use 1 to force expiry).
     pub lease_ttl_secs: u64,
@@ -136,7 +136,10 @@ pub struct WorkerOpts {
 pub struct WorkerReport {
     pub task_id: String,
     pub steps_done: usize,
+    /// Calls this run made to a model.
     pub model_calls: u64,
+    /// Calls the offline script answered instead of a model.
+    pub simulated_calls: u64,
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
     pub artifact: Option<PathBuf>,
@@ -181,6 +184,8 @@ const STEPS: [(&str, &str, &str, &str); 3] = [
 /// reports its outcome in the same shape.
 #[derive(Clone, Debug, Default)]
 pub struct RunnerOutcome {
+    /// Calls the run's model answered: the offline script's when the run
+    /// has no router. [`WorkerReport`] tells the two apart.
     pub model_calls: u64,
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
@@ -200,53 +205,6 @@ pub struct RunnerOutcome {
     /// The task was paused by the user (task 5): the runner stopped
     /// at a step boundary and claimed nothing after the pause.
     pub paused: bool,
-}
-
-/// What varies between a fixture run and a real-account run.
-pub(crate) struct RunInput {
-    /// Task title override; None derives it from the world (fixture).
-    pub title: Option<String>,
-    /// Instruction for this run; None keeps what the task records.
-    pub prompt: Option<String>,
-    /// Invite spec override; None derives it from the world.
-    pub invite_spec: Option<InviteSpec>,
-    /// Mail sender override for the invite and plan kinds; None
-    /// builds a FileOutbox in the task's output dir (fixture).
-    pub invite_sender: Option<Arc<dyn MailSender>>,
-    /// Invite plan includes the read-calendar step (fixture only;
-    /// a Gmail-only pilot has no calendar).
-    pub with_calendar: bool,
-    /// Invite plan includes the calendar-create step: the event is
-    /// created under its own approval and its id is the step's
-    /// receipt evidence. Off by default; the API/CLI invite request
-    /// turns it on.
-    pub create_event: bool,
-    /// Which calendar the create-event step targets: `local` (the
-    /// local store, default) or `google` (the real Google Calendar,
-    /// primary). Only read when `create_event` is on.
-    pub calendar: String,
-    /// Mail source recorded on the task (`fixture` / `gmail`): an
-    /// approval bound to the task executes with this source's sender.
-    pub source: &'static str,
-    /// The Gmail run behind this input: its scope is recorded with the
-    /// task, so a retry or a resume reads the same mail.
-    pub gmail: Option<GmailRun>,
-}
-
-impl Default for RunInput {
-    fn default() -> Self {
-        RunInput {
-            title: None,
-            prompt: None,
-            invite_spec: None,
-            invite_sender: None,
-            with_calendar: true,
-            create_event: false,
-            calendar: "local".into(),
-            source: "fixture",
-            gmail: None,
-        }
-    }
 }
 
 /// Run (or resume) the task for one eval world, dispatching on the
@@ -272,16 +230,12 @@ pub fn run_worker(
         out_dir,
         opts,
         &mut source,
-        RunInput::default(),
     )
 }
 
 /// The shared core: claim, dispatch on kind, finish/block/wait. The
-/// fixture entry loads the world and builds its mailbox; a
-/// real-account entry constructs both and passes them in, so the
-/// triage workflow, the gather turn and the approval gates run
-/// unchanged — including desensitization, which is built from the
-/// database contents, not from the mail's origin.
+/// fixture entry loads the world and builds its mailbox; a task without
+/// one passes a persona and an empty mailbox.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_worker_core(
     db: &Arc<Db>,
@@ -290,7 +244,6 @@ pub(crate) fn run_worker_core(
     out_dir: &Path,
     opts: WorkerOpts,
     source: &mut dyn MailSource,
-    input: RunInput,
 ) -> Result<WorkerReport> {
     let (kill, fixed_clock) = (opts.kill, opts.now_override);
     let router = opts.router.clone();
@@ -298,7 +251,7 @@ pub(crate) fn run_worker_core(
     let calls_before = calls();
     let mut claimed = None;
     let result = run_claimed(
-        db, world, world_dir, out_dir, opts, source, input, &mut claimed,
+        db, world, world_dir, out_dir, opts, source, &mut claimed,
     );
     // A drill's kill simulates a crash, which by definition settles
     // nothing.
@@ -331,6 +284,28 @@ pub(crate) fn run_worker_core(
         }
     }
     result
+}
+
+/// Tell the user a task waits for something only they can supply.
+fn notify_held(
+    db: &Db,
+    task: &hatch_tasks::Task,
+    lease: &Lease,
+    reason: &str,
+    tz: chrono_tz::Tz,
+    now: &Timestamp,
+) {
+    notify_task(
+        db,
+        &task.id,
+        "held",
+        Priority::High,
+        &format!("任务《{}》未能继续：{reason}", task.title),
+        // Per run: being held again after a resume is news again.
+        &format!("task:{}:held:{}", task.id, lease.generation),
+        tz,
+        now,
+    );
 }
 
 /// What a run holds once it claimed its task.
@@ -370,7 +345,6 @@ fn run_claimed(
     out_dir: &Path,
     opts: WorkerOpts,
     source: &mut dyn MailSource,
-    input: RunInput,
     claimed: &mut Option<Claimed>,
 ) -> Result<WorkerReport> {
     let started = Instant::now();
@@ -393,7 +367,7 @@ fn run_claimed(
     let units = UnitStore::new(db_ref);
     let log = EventLog::new(db_ref);
 
-    let run_as = of_run(input.source, world_dir, &world.persona.email);
+    let run_as = of_run(world_dir);
 
     // Claim — one transition per status, never the M0 catch-all
     // reclaim (a Blocked task is not running, so `reclaim` refused
@@ -446,30 +420,24 @@ fn run_claimed(
                     super::task_kinds::KNOWN_KINDS.join("、")
                 )));
             }
-            let title = match &input.title {
-                Some(t) => t.clone(),
-                None => {
-                    let event_title = world
-                        .expectations
-                        .brief
-                        .as_ref()
-                        .map(|b| b.event_title.as_str())
-                        .unwrap_or("明天会议");
-                    match kind.as_str() {
-                        "meeting-invite" => format!("邀请：{event_title}"),
-                        "weekly-report" => {
-                            format!("周报 {}", weekly_report::week_id(&world_now, &tz))
-                        }
-                        _ => format!("简报：{event_title}"),
-                    }
+            let event_title = world
+                .expectations
+                .brief
+                .as_ref()
+                .map(|b| b.event_title.as_str())
+                .unwrap_or("明天会议");
+            let title = match kind.as_str() {
+                "meeting-invite" => format!("邀请：{event_title}"),
+                "weekly-report" => {
+                    format!("周报 {}", weekly_report::week_id(&world_now, &tz))
+                }
+                "meeting-brief" => format!("简报：{event_title}"),
+                _ => {
+                    return Err(Error::Invalid(format!("缺少任务内容：{kind} 任务需要标题")));
                 }
             };
             let task = store.create(&kind, &title, "worker", "", 3, None, &now)?;
-            // M2: record the mail source on the fresh task, so an
-            // approval bound to it later executes with the right
-            // sender (a Gmail invite must really send, not land in
-            // the fixture outbox).
-            store.set_source(&task.id, input.source, &now)?;
+            store.set_source(&task.id, "fixture", &now)?;
             let claimed = store.start(&task.id, "worker", ttl(&opts), &now)?;
             (task.id, claimed.lease().unwrap())
         }
@@ -530,28 +498,17 @@ fn run_claimed(
         }
         None => None,
     };
-    // T02: no model, no mail source or no confirmed driver holds the
+    // T02: no model, a missing tool or no confirmed driver holds the
     // task with a reason, before any step runs.
     let have = Supplies {
         router: opts.router.is_some(),
         router_error: opts.router_error.as_deref(),
         fixture_world: world_dir.is_some(),
-        real_mail: input.source == "gmail",
     };
     if let Some(hold) = preflight(db_ref, &task, params.as_ref(), have)? {
         let _ = log.append_event(&task_id, &lease, "run_held", "", &hold.reason, &now);
         store.block(&task_id, Some(&lease), hold.kind, &hold.reason, &now)?;
-        notify_task(
-            db_ref,
-            &task_id,
-            "held",
-            Priority::High,
-            &format!("任务《{}》未能开始：{}", task.title, hold.reason),
-            // Per run: being held again after a resume is news again.
-            &format!("task:{task_id}:held:{}", lease.generation),
-            tz,
-            &now,
-        );
+        notify_held(db_ref, &task, &lease, &hold.reason, tz, &now);
         let mut report = finished_report(db_ref, &task_id, started)?;
         report.blocked = Some(hold.reason);
         return Ok(report);
@@ -560,16 +517,14 @@ fn run_claimed(
     // can be bound to the task. A held run records nothing, so the user
     // can still name the source.
     let leaves_server = leaves_server(recorded(&task, params.as_ref()).as_ref(), &run_as);
-    let params = record(
-        db_ref, &task, params, &run_as, world, world_dir, input.gmail.as_ref(), out_dir, &now,
-    )?;
+    let params = record(db_ref, &task, params, &run_as, world_dir, out_dir, &now)?;
     if leaves_server {
         let note = "任务改在夹具世界上运行：之后的邮件只写入本机 outbox，不会真正发出";
         eprintln!("提示：task {task_id} {note}");
         let _ = log.append_event(&task_id, &lease, "source_changed", "", note, &now);
     }
     let _ = log.append_event(&task_id, &lease, "task_started", "", "任务开始", &now);
-    seed_world(db_ref, world, &now)?;
+    prepare_data(db, world, &task_id, &now)?;
 
     // An approval past its deadline ends here, on the record: the
     // runners read the stored status, and one still stored as pending
@@ -583,9 +538,9 @@ fn run_claimed(
     // before a crash (decide done, execute never run) would
     // otherwise leave the task waiting forever — the waiting step
     // treats an approved approval as still waiting. The settle runs
-    // through the shared service, so the version check, the
-    // cancellation guard and the Gmail sender selection apply here
-    // exactly as they do on the CLI and HTTP paths. One event per
+    // through the shared service, so the version check and the
+    // cancellation guard apply here exactly as they do on the CLI
+    // and HTTP paths. One event per
     // settled approval keeps the recovery visible in the task log.
     if let Some(app) = &opts.app {
         for (approval_id, outcome) in
@@ -624,25 +579,12 @@ fn run_claimed(
             task_instruction::of_brief(
                 db_ref,
                 &task_id,
-                input.prompt.as_deref().or(params.as_ref().and_then(|p| p.prompt.as_deref())),
-                input.source,
+                params.as_ref().and_then(|p| p.prompt.as_deref()),
             )?,
         )?,
         "meeting-invite" => {
-            let spec = match &input.invite_spec {
-                Some(s) => Some(s.clone()),
-                // A fixture world rebuilds its spec from its own
-                // expectations; a real-account world has none, so a
-                // resume (no spec passed) resolves it from the plan.
-                None => InviteSpec::from_world(world, &world_now, &tz).ok(),
-            };
-            let simulated = input.invite_sender.is_none();
-            let sender = match &input.invite_sender {
-                Some(s) => Arc::clone(s),
-                None => {
-                    Arc::new(FileOutbox::new(out_dir, &world.persona.email)?) as Arc<dyn MailSender>
-                }
-            };
+            // On a resume the plan is the record of what was asked.
+            let spec = InviteSpec::from_world(world, &world_now, &tz).ok();
             run_invite(
                 db,
                 world,
@@ -653,12 +595,6 @@ fn run_claimed(
                 &tz,
                 source,
                 spec.as_ref(),
-                sender,
-                &world.persona.email,
-                input.with_calendar,
-                input.create_event,
-                input.calendar.as_str(),
-                simulated,
             )?
         }
         "delegate-join" => run_join(db_ref, &task_id, &lease, &now)?,
@@ -674,28 +610,16 @@ fn run_claimed(
             task.max_model_calls,
             params.as_ref(),
         )?,
-        "plan" => {
-            // Same sender resolution as the invite kind: an injected
-            // real-account sender, else a FileOutbox in the output
-            // dir (fixture runs never send for real).
-            let sender = match &input.invite_sender {
-                Some(s) => Arc::clone(s),
-                None => {
-                    Arc::new(FileOutbox::new(out_dir, &world.persona.email)?) as Arc<dyn MailSender>
-                }
-            };
-            run_plan_task(
-                db,
-                world,
-                out_dir,
-                &task_id,
-                &lease,
-                &now,
-                &tz,
-                opts.router.as_deref(),
-                sender,
-            )?
-        }
+        "plan" => run_plan_task(
+            db,
+            world,
+            out_dir,
+            &task_id,
+            &lease,
+            &now,
+            &tz,
+            opts.router.as_deref(),
+        )?,
         "weekly-report" => run_weekly_report(
             db,
             world_dir,
@@ -720,6 +644,7 @@ fn run_claimed(
     };
     let mut report = finished_report(db_ref, &task_id, started)?.with_usage(
         outcome.model_calls,
+        opts.router.is_none(),
         outcome.prompt_tokens,
         outcome.completion_tokens,
     );
@@ -793,11 +718,16 @@ fn run_claimed(
     }
     let gaps = task_gaps::of_task(db_ref, &task_id)?;
     store.finish(&task_id, Some(&lease), &now)?;
-    let done = if gaps.is_empty() {
+    let mut done = if gaps.is_empty() {
         format!("任务《{}》已完成", task.title)
     } else {
         format!("任务《{}》已完成，但结果不完整：{}", task.title, gaps.join("；"))
     };
+    // The task is done and must not fail over a line of its notice.
+    match task_pending::undecided(db_ref, &task_id) {
+        Ok(0) | Err(_) => {}
+        Ok(n) => done.push_str(&format!("；另有 {n} 项动作等你批准，尚未执行")),
+    }
     notify_task(
         db_ref,
         &task_id,
@@ -855,6 +785,7 @@ fn run_weekly_report(
     source: &mut dyn MailSource,
 ) -> Result<RunnerOutcome> {
     let db_ref: &Db = db;
+    let data = data_of(db, world, task_id)?;
     let store = TaskStore::new(db_ref);
     let units = UnitStore::new(db_ref);
     let log = EventLog::new(db_ref);
@@ -864,15 +795,13 @@ fn run_weekly_report(
             step_id: id.to_string(),
             title: title.to_string(),
             tool: tool.to_string(),
-            arguments: match world_dir {
-                Some(d) => json!({"world": d.to_string_lossy()}),
-                None => json!({"source": "gmail"}),
-            },
+            arguments: world_dir.map_or_else(|| json!({}), |d| json!({"world": d.to_string_lossy()})),
             expected: expected.to_string(),
         })
         .collect();
     units.ensure_steps(task_id, lease, &steps, now)?;
 
+    let simulated = opts.router.is_none();
     let mut outcome = RunnerOutcome::default();
     for step in units.list_steps(task_id)? {
         if step.status == ExecStatus::Done {
@@ -888,8 +817,9 @@ fn run_weekly_report(
             outcome.paused = true;
             return Ok(outcome);
         }
-        // Only a step that calls a model needs budget left.
-        if step.step_id == "triage" && budget > 0 && units.total_model_calls(task_id)? >= budget {
+        // Only a step that calls a model needs budget left, and the
+        // offline script is none.
+        if !simulated && step.step_id == "triage" && budget > 0 && units.total_model_calls(task_id)? >= budget {
             outcome.budget_stopped = true;
             return Ok(outcome);
         }
@@ -918,12 +848,11 @@ fn run_weekly_report(
                     now,
                 )?;
                 let r = run_triage(
-                    db_ref,
+                    &data,
                     world,
                     source,
                     now,
                     tz,
-                    out_dir,
                     opts.router.as_deref(),
                 )?;
                 triage_finished(&r)?;
@@ -931,8 +860,10 @@ fn run_weekly_report(
                 outcome.prompt_tokens += r.prompt_tokens;
                 outcome.completion_tokens += r.completion_tokens;
                 let summary = format!(
-                    "分诊完成：处理 {} 封，模型调用 {}",
-                    r.processed, r.model_calls
+                    "分诊完成：处理 {} 封，{} {}",
+                    r.processed,
+                    if simulated { "离线模拟调用" } else { "模型调用" },
+                    r.model_calls
                 );
                 task_gaps::record(db_ref, task_id, lease, "triage", &r.gaps(), now)?;
                 let _ = units.record_result(
@@ -945,12 +876,13 @@ fn run_weekly_report(
                     "system",
                     now,
                 );
-                let _ = units.finish_unit(
+                let _ = finish_calls(
+                    &units,
                     task_id,
                     lease,
                     unit.unit_seq,
-                    ExecStatus::Done,
                     r.model_calls,
+                    simulated,
                     1,
                     now,
                 );
@@ -964,9 +896,8 @@ fn run_weekly_report(
                         ..Default::default()
                     },
                     user_name: world.persona.name.clone(),
-                    mail_configured: true,
                 };
-                let generated = worker.generate(db_ref, world_now, tz, &CancelToken::new())?;
+                let generated = worker.generate(&data, world_now, tz, &CancelToken::new())?;
                 let content =
                     task_gaps::append_to(generated.content, &task_gaps::of_task(db_ref, task_id)?);
                 units.complete_step(
@@ -987,6 +918,7 @@ fn run_weekly_report(
                     out_dir,
                     now,
                     tz,
+                    &data,
                     &world.persona.email,
                     &world.persona.name,
                     "weekly-report-v",
@@ -1077,7 +1009,7 @@ fn run_brief(
     gather_prompt: Option<String>,
 ) -> Result<RunnerOutcome> {
     let db_ref: &Db = db;
-    let db_arc = Arc::clone(db);
+    let data = data_of(db, world, task_id)?;
     let store = TaskStore::new(db_ref);
     let units = UnitStore::new(db_ref);
     let log = EventLog::new(db_ref);
@@ -1087,15 +1019,13 @@ fn run_brief(
             step_id: id.to_string(),
             title: title.to_string(),
             tool: tool.to_string(),
-            arguments: match world_dir {
-                Some(d) => json!({"world": d.to_string_lossy()}),
-                None => json!({"source": "gmail"}),
-            },
+            arguments: world_dir.map_or_else(|| json!({}), |d| json!({"world": d.to_string_lossy()})),
             expected: expected.to_string(),
         })
         .collect();
     units.ensure_steps(task_id, lease, &steps, now)?;
 
+    let simulated = opts.router.is_none();
     let mut outcome = RunnerOutcome::default();
     for step in units.list_steps(task_id)? {
         if step.status == ExecStatus::Done {
@@ -1114,8 +1044,13 @@ fn run_brief(
             outcome.paused = true;
             return Ok(outcome);
         }
-        // Only a step that calls a model needs budget left.
-        if step.step_id != "artifact" && budget > 0 && units.total_model_calls(task_id)? >= budget {
+        // Only a step that calls a model needs budget left, and the
+        // offline script is none.
+        if !simulated
+            && step.step_id != "artifact"
+            && budget > 0
+            && units.total_model_calls(task_id)? >= budget
+        {
             outcome.budget_stopped = true;
             return Ok(outcome);
         }
@@ -1144,12 +1079,11 @@ fn run_brief(
                     now,
                 )?;
                 let r = run_triage(
-                    db_ref,
+                    &data,
                     world,
                     source,
                     now,
                     tz,
-                    out_dir,
                     opts.router.as_deref(),
                 )?;
                 triage_finished(&r)?;
@@ -1157,8 +1091,10 @@ fn run_brief(
                 outcome.prompt_tokens += r.prompt_tokens;
                 outcome.completion_tokens += r.completion_tokens;
                 let summary = format!(
-                    "分诊完成：处理 {} 封，模型调用 {}",
-                    r.processed, r.model_calls
+                    "分诊完成：处理 {} 封，{} {}",
+                    r.processed,
+                    if simulated { "离线模拟调用" } else { "模型调用" },
+                    r.model_calls
                 );
                 task_gaps::record(db_ref, task_id, lease, "triage", &r.gaps(), now)?;
                 let _ = units.record_result(
@@ -1171,12 +1107,13 @@ fn run_brief(
                     "system",
                     now,
                 );
-                let _ = units.finish_unit(
+                let _ = finish_calls(
+                    &units,
                     task_id,
                     lease,
                     unit.unit_seq,
-                    ExecStatus::Done,
                     r.model_calls,
+                    simulated,
                     1,
                     now,
                 );
@@ -1184,7 +1121,7 @@ fn run_brief(
             }
             "gather" => {
                 let (answer, calls, prompt, completion) = run_gather(
-                    &db_arc,
+                    db,
                     world,
                     task_id,
                     lease,
@@ -1215,6 +1152,7 @@ fn run_brief(
                     out_dir,
                     now,
                     tz,
+                    &data,
                     &world.persona.email,
                     &world.persona.name,
                     "brief-v",
@@ -1330,8 +1268,12 @@ fn ttl(opts: &WorkerOpts) -> u64 {
 }
 
 impl WorkerReport {
-    fn with_usage(mut self, calls: u64, prompt: u64, completion: u64) -> Self {
-        self.model_calls = calls;
+    fn with_usage(mut self, calls: u64, simulated: bool, prompt: u64, completion: u64) -> Self {
+        if simulated {
+            self.simulated_calls = calls;
+        } else {
+            self.model_calls = calls;
+        }
         self.prompt_tokens = prompt;
         self.completion_tokens = completion;
         self
@@ -1351,11 +1293,12 @@ fn finished_report(db: &Db, task_id: &str, started: Instant) -> Result<WorkerRep
         .find(|s| s.step_id == "artifact")
         .map(|s| s.output.clone())
         .filter(|o| !o.is_empty())
-        .and_then(|o| o.strip_prefix("简报已写入 ").map(PathBuf::from));
+        .and_then(|o| written_path(&o).map(PathBuf::from));
     Ok(WorkerReport {
         task_id: task_id.to_string(),
         steps_done: done,
         model_calls: 0,
+        simulated_calls: 0,
         prompt_tokens: 0,
         completion_tokens: 0,
         artifact,

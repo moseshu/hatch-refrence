@@ -15,7 +15,8 @@ use hatch_llm::{ChatRequest, Role, Router, Workload};
 use hatch_memory::{MemoryStore, NewClaim};
 use hatch_policy::{Approval, ApprovalQueue, ApprovalStatus, AttentionPolicy, Gatekeeper, PolicyConfig};
 use hatch_store::Db;
-use hatch_tools::builtin::{add_general_tools, default_registry, GeneralTools};
+use hatch_office::office_registry;
+use hatch_tools::builtin::{add_general_tools, GeneralTools};
 use hatch_tools::ws_exec::WritePayload;
 use hatch_tools::{execute_approved, ExecutorRegistry, WriteFileExecutor};
 use hatch_workers::{MemoryExtractWorker, RouterFactory};
@@ -247,7 +248,7 @@ pub fn run_memory_eval(world: &MemoryWorld, mode: MemMode, recall: RecallMode) -
 
     let exec = ExecutorRegistry::new().with(Arc::new(WriteFileExecutor));
     let tools = add_general_tools(
-        default_registry(),
+        office_registry(),
         &GeneralTools {
             workspace: Some(crate::isolation::workspace(&project, None)?),
             web_fetch: false,

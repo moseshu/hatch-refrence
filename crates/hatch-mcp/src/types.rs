@@ -54,6 +54,14 @@ pub struct McpServerConfig {
     /// never seen before only: a changed, re-added or re-homed tool is
     /// always held for review.
     pub trust_new_tools: bool,
+    /// Tools of this server that only read, by the user's own word. Asking
+    /// one again reads again instead of being held as a repeat of the
+    /// earlier call. It still needs approval or a grant like any other
+    /// tool. What a server claims about its own tools never counts.
+    /// It is part of each tool's version ([`crate::trust::tool_digest`]):
+    /// adding or removing a tool here puts that tool, and no other, back
+    /// to review.
+    pub read_only_tools: Vec<String>,
 }
 
 impl Default for McpServerConfig {
@@ -71,6 +79,7 @@ impl Default for McpServerConfig {
             timeout_secs: 30,
             enabled: false,
             trust_new_tools: false,
+            read_only_tools: Vec::new(),
         }
     }
 }
@@ -79,18 +88,20 @@ impl McpServerConfig {
     /// Digest of what makes this server *this* server: how it is reached
     /// and launched (transport, command and arguments, URL), and which
     /// credentials and environment it is given (names only). The logical
-    /// name, timeout and on/off switches are not part of it. A different
+    /// name, timeout and on/off switches are not part of it, and neither is
+    /// `read_only_tools`, which speaks for single tools. A different
     /// identity under the same name is a different server, so its tools
     /// need review again.
     pub fn identity(&self) -> String {
-        hatch_core::digest::version_digest("mcp.server", &self.identity_value())
+        hatch_core::digest::version_digest("mcp.server", &server_part(&self.identity_value()))
     }
 
-    /// The fields [`McpServerConfig::identity`] covers, as stored with a
-    /// tool's trust record so a reviewer can see what changed. Holds names
+    /// What this configuration says that tool versions depend on: the fields
+    /// [`McpServerConfig::identity`] covers ([`server_part`]) and the tools
+    /// declared to only read, if any ([`declares_read_only`]). Holds names
     /// and addresses only, never secret values.
     pub fn identity_value(&self) -> serde_json::Value {
-        serde_json::json!({
+        let mut value = serde_json::json!({
             "transport": self.transport,
             "command": self.command,
             "args": self.args,
@@ -99,8 +110,32 @@ impl McpServerConfig {
             "headers": self.headers,
             "token_ref": self.token_ref,
             "oauth": self.oauth,
-        })
+        });
+        let read_only: std::collections::BTreeSet<&String> = self.read_only_tools.iter().collect();
+        if !read_only.is_empty() {
+            value[READ_ONLY_TOOLS] = serde_json::json!(read_only);
+        }
+        value
     }
+}
+
+const READ_ONLY_TOOLS: &str = "read_only_tools";
+
+/// The part of a [`McpServerConfig::identity_value`] that says which server
+/// this is. It is what a connection is made under, and what a change of
+/// holds back all of the server's tools.
+pub fn server_part(identity: &serde_json::Value) -> serde_json::Value {
+    let mut server = identity.clone();
+    if let Some(fields) = server.as_object_mut() {
+        fields.remove(READ_ONLY_TOOLS);
+    }
+    server
+}
+
+/// Whether a [`McpServerConfig::identity_value`] declares that `tool` only
+/// reads.
+pub fn declares_read_only(identity: &serde_json::Value, tool: &str) -> bool {
+    identity[READ_ONLY_TOOLS].as_array().is_some_and(|tools| tools.iter().any(|t| t == tool))
 }
 
 /// One tool offered by an MCP server.

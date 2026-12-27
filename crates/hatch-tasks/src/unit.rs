@@ -68,6 +68,7 @@ pub struct ExecUnit {
     pub step_id: String,
     pub calls: Vec<UnitCallSpec>,
     pub status: ExecStatus,
+    /// Calls made to a model: what the task's budget is for.
     pub model_calls: u64,
     pub tool_calls: u64,
     pub created_at: String,
@@ -101,6 +102,8 @@ pub struct ExecUnit {
     /// written before this field existed; task chat resumes use
     /// the associated session.
     pub origin: String,
+    /// v33: calls the offline script answered in a model's place.
+    pub simulated_calls: u64,
 }
 
 /// The turn context a decision batch is recorded with (v24).
@@ -118,6 +121,9 @@ pub struct UnitContext {
     /// v28: the origin the turn dispatched with. Empty when the
     /// caller does not know it (workflow steps, old records).
     pub origin: String,
+    /// The offline script decided this batch. That call is put down with
+    /// the batch, so a process that dies next leaves it on record.
+    pub simulated: bool,
 }
 
 /// One row of `task_unit_results`: the observation for one call.
@@ -132,7 +138,7 @@ pub struct UnitCall {
     pub created_at: String,
 }
 
-const UNIT_COLS: &str = "task_id, unit_seq, step_id, calls_json, status, model_calls, tool_calls, created_at, updated_at, turn_id, intent_digest, intent_text, batch_taint, batch_step, origin";
+const UNIT_COLS: &str = "task_id, unit_seq, step_id, calls_json, status, model_calls, tool_calls, created_at, updated_at, turn_id, intent_digest, intent_text, batch_taint, batch_step, origin, simulated_calls";
 pub(crate) const RESULT_COLS: &str = "task_id, unit_seq, call_id, tool, content, trust, created_at";
 
 fn unit_row(r: &hatch_store::Row) -> hatch_store::rusqlite::Result<ExecUnit> {
@@ -152,6 +158,7 @@ fn unit_row(r: &hatch_store::Row) -> hatch_store::rusqlite::Result<ExecUnit> {
         batch_taint: r.get::<_, i64>(12)? != 0,
         batch_step: r.get(13)?,
         origin: r.get(14)?,
+        simulated_calls: r.get::<_, i64>(15)? as u64,
     })
 }
 
@@ -204,11 +211,28 @@ impl<'a> UnitStore<'a> {
     /// Total model calls recorded across all units of a task (M1:
     /// what the budget check and `task show` read — the worker sums
     /// finished units, so a resumed run never loses its history).
+    /// What the offline script answered is not among them.
     pub fn total_model_calls(&self, task_id: &str) -> Result<u64> {
+        self.total(task_id, "model_calls")
+    }
+
+    /// Total calls the offline script answered for a task. No model was
+    /// asked, so they cost nothing and no budget applies to them.
+    pub fn total_simulated_calls(&self, task_id: &str) -> Result<u64> {
+        self.total(task_id, "simulated_calls")
+    }
+
+    /// The part of [`Self::total_model_calls`] recorded before the two were
+    /// kept apart, for which nobody can tell whether a model was asked.
+    pub fn total_undetermined_calls(&self, task_id: &str) -> Result<u64> {
+        self.total(task_id, "undetermined_calls")
+    }
+
+    fn total(&self, task_id: &str, column: &'static str) -> Result<u64> {
         let conn = self.db.conn();
         let total: i64 = conn
             .query_row(
-                "SELECT COALESCE(SUM(model_calls), 0) FROM task_units WHERE task_id = ?1",
+                &format!("SELECT COALESCE(SUM({column}), 0) FROM task_units WHERE task_id = ?1"),
                 params![task_id],
                 |r| r.get(0),
             )
@@ -315,8 +339,8 @@ impl<'a> UnitStore<'a> {
                 )
                 .db()?;
             c.execute(
-                "INSERT INTO task_units(task_id, unit_seq, step_id, calls_json, status, model_calls, tool_calls, created_at, updated_at, turn_id, intent_digest, intent_text, batch_taint, batch_step, origin) VALUES(?1,?2,?3,?4,'pending',0,0,?5,?5,?6,?7,?8,?9,?10,?11)",
-                params![task_id, seq, step_id, calls_json, ts, ctx.turn_id, ctx.intent_digest, ctx.intent_text, ctx.batch_taint as i64, ctx.batch_step, ctx.origin],
+                "INSERT INTO task_units(task_id, unit_seq, step_id, calls_json, status, model_calls, tool_calls, created_at, updated_at, turn_id, intent_digest, intent_text, batch_taint, batch_step, origin, simulated_calls) VALUES(?1,?2,?3,?4,'pending',0,0,?5,?5,?6,?7,?8,?9,?10,?11,?12)",
+                params![task_id, seq, step_id, calls_json, ts, ctx.turn_id, ctx.intent_digest, ctx.intent_text, ctx.batch_taint as i64, ctx.batch_step, ctx.origin, ctx.simulated as i64],
             )
             .db()?;
             Ok(seq)
@@ -426,6 +450,31 @@ impl<'a> UnitStore<'a> {
             c.execute(
                 "UPDATE task_units SET status = ?3, model_calls = ?4, tool_calls = ?5, updated_at = ?6 WHERE task_id = ?1 AND unit_seq = ?2",
                 params![task_id, unit_seq, status.as_str(), model_calls as i64, tool_calls as i64, ts],
+            )
+            .db()?;
+            Ok(())
+        })
+    }
+
+    /// The same for a unit the offline script ran: its calls are kept apart
+    /// from the ones made to a model.
+    #[allow(clippy::too_many_arguments)]
+    pub fn finish_simulated_unit(
+        &self,
+        task_id: &str,
+        lease: &Lease,
+        unit_seq: i64,
+        status: ExecStatus,
+        simulated_calls: u64,
+        tool_calls: u64,
+        now: &Timestamp,
+    ) -> Result<()> {
+        let ts = to_rfc3339(now);
+        self.db.transaction(|c| {
+            Self::guard(c, task_id, lease, &ts)?;
+            c.execute(
+                "UPDATE task_units SET status = ?3, simulated_calls = ?4, tool_calls = ?5, updated_at = ?6 WHERE task_id = ?1 AND unit_seq = ?2",
+                params![task_id, unit_seq, status.as_str(), simulated_calls as i64, tool_calls as i64, ts],
             )
             .db()?;
             Ok(())

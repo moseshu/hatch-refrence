@@ -3,14 +3,13 @@ use crate::seed::{self, SeedMail};
 use hatch_core::time::{parse_rfc3339, to_rfc3339};
 use hatch_policy::Priority;
 use hatch_store::Db;
-use hatch_triage::Category;
+use crate::Category;
 
 fn worker() -> WeeklyReportWorker {
     WeeklyReportWorker {
         router: None,
         attention: AttentionPolicy::default(),
         user_name: "Moses".into(),
-        mail_configured: true,
     }
 }
 

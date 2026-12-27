@@ -20,7 +20,8 @@ use hatch_plan::{latest_plan_approval, PlanApproveExecutor, PlanStatus, PlanStor
 use hatch_policy::{ApprovalQueue, ApprovalStatus};
 use hatch_store::Db;
 use hatch_tasks::{StepEdit, TaskCommands, TaskStatus, TaskStore, UnitStore};
-use hatch_tools::{execute_approved, ExecutorRegistry, SendEmailExecutor};
+use hatch_office::SendEmailExecutor;
+use hatch_tools::{execute_approved, ExecutorRegistry};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -57,7 +58,7 @@ pub(crate) fn opts(task_id: Option<String>, kind: Option<&str>, now: Timestamp, 
 /// artifact write executes at once (a0d32b4), so one run finishes
 /// all three steps and writes the brief — nothing blocks.
 pub(crate) fn run_completed(db: &Arc<Db>, dir: &Path, out: &TempDir, now: Timestamp) -> WorkerReport {
-    let report = run_worker(db, dir, out.path(), opts(None, None, now, KillPoint::None)).unwrap();
+    let report = run_worker(db, dir, out.path(), opts(None, Some("meeting-brief"), now, KillPoint::None)).unwrap();
     assert!(report.blocked.is_none(), "不应在审批上暂停");
     assert_eq!(report.steps_done, 3, "triage + gather + artifact 一次跑完");
     assert!(out.path().join("brief-v1.md").exists(), "简报应在同一轮写出");
@@ -68,7 +69,7 @@ pub(crate) fn run_completed(db: &Arc<Db>, dir: &Path, out: &TempDir, now: Timest
 /// crash); the task id comes from the open-task list (the killed run
 /// is the only open task at that point).
 pub(crate) fn run_killed(db: &Arc<Db>, dir: &Path, out: &TempDir, now: Timestamp, kill: KillPoint) -> String {
-    let err = run_worker(db, dir, out.path(), opts(None, None, now, kill)).unwrap_err();
+    let err = run_worker(db, dir, out.path(), opts(None, Some("meeting-brief"), now, kill)).unwrap_err();
     assert!(
         err.to_string().contains("drill: worker terminated"),
         "应为模拟崩溃，实际 {err}"

@@ -14,13 +14,15 @@
 //!   waits for the user to confirm.
 //!
 //! [`preflight`] is the one gate every entry point passes (resident
-//! worker, `task run`): a run that lacks a model, a mail source or a
-//! confirmed driver is held with a reason the user can act on. It
-//! never falls back to a script or to an empty mailbox.
+//! worker, `task run`): a run that lacks a model, a tool or a confirmed
+//! driver is held with a reason the user can act on. It never falls
+//! back to a script or to made-up data.
 
+use super::task_kinds::OFFICE_FLOWS;
+use super::task_plan_runner::server_tools;
 use super::task_run_params::RunParams;
 use hatch_core::{Error, Result};
-use hatch_plan::PlanStore;
+use hatch_plan::{PlanStore, StepStatus};
 use hatch_store::Db;
 use hatch_tasks::{BlockedKind, ExecStatus, Task, UnitStore};
 use serde::{Deserialize, Serialize};
@@ -80,8 +82,6 @@ pub(crate) struct Supplies<'a> {
     pub router_error: Option<&'a str>,
     /// A fixture world backs this run.
     pub fixture_world: bool,
-    /// The mail comes from a real account.
-    pub real_mail: bool,
 }
 
 /// Why a task may not start yet.
@@ -116,13 +116,43 @@ fn step_done(db: &Db, task_id: &str, step: &str) -> Result<bool> {
         .is_some_and(|s| s.status == ExecStatus::Done))
 }
 
-/// Whether the task still has to read mail from its source.
-fn needs_mail(db: &Db, task: &Task) -> Result<bool> {
-    match task.kind.as_str() {
-        "meeting-brief" | "weekly-report" => Ok(!step_done(db, &task.id, "gather")?),
-        "meeting-invite" => Ok(true),
-        _ => Ok(false),
+/// Why the task cannot go on with the tools hatch has, or `None`. An
+/// earlier version read mail and calendars itself; a task that still has to
+/// is stopped before it does anything, with what it has done kept. One that
+/// has only its result left to write goes on.
+fn lacks_tools(db: &Db, task: &Task) -> Result<Option<Hold>> {
+    const KEPT: &str = "已完成的步骤和结果都保留";
+    let built_in = OFFICE_FLOWS.contains(&task.kind.as_str())
+        || (task.source == "gmail" && task.kind != "delegate-join");
+    if built_in {
+        if step_done(db, &task.id, "gather")? {
+            return Ok(None);
+        }
+        return Ok(Some(Hold {
+            kind: BlockedKind::MissingInfo,
+            reason: format!(
+                "这个任务要读取的账户以前由 hatch 直接访问，现在改由 MCP 连接器提供，任务无法按原来的方式继续。{KEPT}；请取消它，启用对应的连接器后在对话里重新提出"
+            ),
+        }));
     }
+    if task.kind != "plan" || task.plan_id.is_empty() {
+        return Ok(None);
+    }
+    let Some(plan) = PlanStore::new(db).get(&task.plan_id)? else {
+        return Ok(None);
+    };
+    let tools = server_tools();
+    let missing = plan
+        .steps
+        .iter()
+        .find(|s| s.status != StepStatus::Done && tools.get(&s.tool).is_none());
+    Ok(missing.map(|s| Hold {
+        kind: BlockedKind::Connection,
+        reason: format!(
+            "步骤 {}《{}》需要工具 {}，后台任务目前没有这个工具。{KEPT}；有了这个工具后任务会自动继续，不再需要请取消",
+            s.id, s.title, s.tool
+        ),
+    }))
 }
 
 /// The gate: `None` = the task may run with these supplies.
@@ -132,22 +162,16 @@ pub(crate) fn preflight(
     params: Option<&RunParams>,
     have: Supplies<'_>,
 ) -> Result<Option<Hold>> {
-    if !have.fixture_world && !have.real_mail && needs_mail(db, task)? {
-        return Ok(Some(Hold {
-            kind: BlockedKind::MissingInfo,
-            reason: format!(
-                "任务 kind {} 需要邮件来源，但没有指定：请取消后带数据源重新提交，或用 `hatch task run --task {}` 指定来源",
-                task.kind, task.id
-            ),
-        }));
+    if !have.fixture_world {
+        if let Some(hold) = lacks_tools(db, task)? {
+            return Ok(Some(hold));
+        }
     }
     if have.router || !needs_model(db, task)? {
         return Ok(None);
     }
-    // `task run` needs a mail source, and naming a fixture world would
-    // turn a chat task into a run whose mail is never sent: do not send
-    // its user there.
-    let from_chat = params.is_some_and(|p| p.source != "gmail" && p.world.is_none());
+    // A chat task goes on by itself; its user has no command to run.
+    let from_chat = params.is_some_and(|p| p.world.is_none());
     let no_model = || Hold {
         kind: BlockedKind::Model,
         reason: match have.router_error {

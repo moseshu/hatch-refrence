@@ -22,7 +22,7 @@ use hatch_policy::{
     NewGrant, Revised, StepClaims,
 };
 use hatch_test_support::agent::{call, Harness};
-use hatch_tools::builtin::default_registry;
+use hatch_office::office_registry;
 use hatch_tools::operation::SEPARATE_FROM_ARG;
 use hatch_tools::{
     cancel_pending, dispatch_call, execute_approved, revise_pending, view_proposal, ActionExecutor,
@@ -60,7 +60,7 @@ impl ActionExecutor for Recording {
 
 fn harness_ending(ending: fn() -> Result<String>) -> (Harness, Arc<Mutex<Vec<Value>>>) {
     let mut h = Harness::new();
-    h.tools = default_registry().with(Arc::new(ConnectorTool {
+    h.tools = office_registry().with(Arc::new(ConnectorTool {
         connector: "stock".into(),
         op: "reserve".into(),
         description: "Reserve units of stock".into(),
@@ -335,7 +335,8 @@ fn cancelling_a_plan_steps_proposal_leaves_the_plan_and_the_step_undone() {
 #[test]
 fn what_ran_or_may_have_run_cannot_be_cancelled_or_revised_away() {
     // (how the executor ends, what the view says the action did)
-    let endings: [(&str, fn() -> Result<String>, &str); 5] = [
+    type Ending = (&'static str, fn() -> Result<String>, &'static str);
+    let endings: [Ending; 5] = [
         ("success", || Ok("reserved".into()), "applied"),
         ("reported error", || Ok(r#"{"isError": true, "text": "3 of 5 lines reserved"}"#.into()), "uncertain"),
         ("executor error", || Err(Error::Invalid("stopped half way".into())), "uncertain"),

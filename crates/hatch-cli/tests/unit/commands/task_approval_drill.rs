@@ -43,7 +43,7 @@ fn setup() -> (Arc<Db>, PathBuf, TempDir, Timestamp) {
 fn opts(task_id: Option<String>, now: Timestamp) -> WorkerOpts {
     WorkerOpts {
         task_id,
-        kind: None,
+        kind: Some("meeting-brief".into()),
         lease_ttl_secs: 1,
         now_override: Some(now),
         kill: KillPoint::None,

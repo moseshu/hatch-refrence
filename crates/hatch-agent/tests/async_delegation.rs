@@ -10,7 +10,7 @@ use hatch_agent::{
 };
 use hatch_core::CancelToken;
 use hatch_llm::{ChatRequest, ChatResponse, Role};
-use hatch_tools::builtin::default_registry;
+use hatch_office::office_registry;
 use serde_json::json;
 use std::sync::Arc;
 
@@ -53,7 +53,7 @@ fn handoffs_are_injected_once_into_the_next_turn() {
         )
         .unwrap();
     let (router, seen) = model(|_| ChatResponse::text("收到"));
-    let tools = default_registry();
+    let tools = office_registry();
     let agent = Agent {
         db: &e.db,
         router: &router,
@@ -103,7 +103,7 @@ fn async_in_process_delegation_falls_back_to_sync() {
             ChatResponse::text(format!("汇总：{}", last_tool(r).lines().next().unwrap_or("")))
         }
     });
-    let tools = default_registry();
+    let tools = office_registry();
     let agent = Agent {
         db: &e.db,
         router: &router,
@@ -216,7 +216,7 @@ fn cancel_subagent_tool_cancels_own_run() {
         .create("sa_ghost", &parent_ref, &s, 1, "explore", "不在本进程", RunStatus::Running, &now)
         .unwrap();
     let (router, _seen) = model(|_| ChatResponse::text("收到"));
-    let tools = default_registry();
+    let tools = office_registry();
     let agent = Agent {
         db: &e.db,
         router: &router,

@@ -13,6 +13,7 @@ use hatch_core::{Error, Result};
 use std::io::Read;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Default helper binary (the connector's documented entry point).
@@ -29,6 +30,72 @@ pub fn cli_path() -> PathBuf {
 /// the helper binary; tests substitute canned JSON.
 pub trait CliRunner: Send + Sync {
     fn run(&self, argv: &[String], timeout: Duration) -> Result<String>;
+}
+
+/// Run a helper command that changes nothing. A read cut off half-way just
+/// failed: there is no effect left to look into.
+pub(crate) fn read(runner: &dyn CliRunner, argv: &[String], timeout: Duration) -> Result<String> {
+    runner.run(argv, timeout).map_err(|e| match e {
+        Error::UnknownOutcome(why) => Error::Connector(why),
+        other => other,
+    })
+}
+
+const ACCOUNT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The service that is asked who is signed in: the one about to be used, so
+/// that no other permission is needed.
+#[derive(Clone, Copy, Debug)]
+pub enum GoogleService {
+    Gmail,
+    Calendar,
+}
+
+/// The account the helper is expected to be signed in as. The helper keeps
+/// one login of its own, which can change at any time and is not the account
+/// a caller was configured for merely because it was configured.
+#[derive(Clone)]
+pub struct GoogleAccount {
+    address: String,
+    service: GoogleService,
+    runner: Arc<dyn CliRunner>,
+}
+
+impl GoogleAccount {
+    pub fn new(address: &str, service: GoogleService, runner: Arc<dyn CliRunner>) -> Self {
+        GoogleAccount { address: address.trim().to_ascii_lowercase(), service, runner }
+    }
+
+    pub fn address(&self) -> &str {
+        &self.address
+    }
+
+    /// Ask Google whose login the helper holds right now. Another account, or
+    /// no clear answer, is [`Error::NotAttempted`]: what the caller was about
+    /// to do must not happen.
+    pub fn verify(&self) -> Result<()> {
+        let (command, field) = match self.service {
+            GoogleService::Gmail => (["gmail", "users", "getProfile", "--params", r#"{"userId":"me"}"#], "emailAddress"),
+            // The id of a primary calendar is the address of its owner.
+            GoogleService::Calendar => {
+                (["calendar", "calendars", "get", "--params", r#"{"calendarId":"primary"}"#], "id")
+            }
+        };
+        let argv = command.map(str::to_string);
+        let unclear = |why: String| {
+            Error::not_attempted(format!("无法核实 Google 当前登录的账号，没有继续（应为 {}）：{why}", self.address))
+        };
+        let reply = self.runner.run(&argv, ACCOUNT_TIMEOUT).map_err(|e| unclear(e.to_string()))?;
+        let reply: serde_json::Value = serde_json::from_str(&reply).map_err(|e| unclear(e.to_string()))?;
+        match reply[field].as_str().map(str::trim).filter(|a| !a.is_empty()) {
+            Some(actual) if actual.eq_ignore_ascii_case(&self.address) => Ok(()),
+            Some(actual) => Err(Error::not_attempted(format!(
+                "Google 当前登录的是 {actual}，不是配置的 {}，没有继续",
+                self.address
+            ))),
+            None => Err(unclear(format!("回复里没有 {field}"))),
+        }
+    }
 }
 
 /// Runs the helper binary as a subprocess (no shell, so subjects and

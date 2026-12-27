@@ -5,7 +5,9 @@ fn example_parses_and_validates() {
     let c = AppConfig::parse(EXAMPLE).unwrap();
     c.validate().unwrap();
     assert_eq!(c.models[0].provider, "openai_compatible");
-    assert_eq!(c.mail.imap_host, "imap.126.com");
+    // Nothing that reads the user's accounts is on by default.
+    assert!(c.mcp_servers.iter().all(|s| !s.enabled));
+    assert!(retired_sections(EXAMPLE).is_empty());
     assert_eq!(c.limits.max_calls_per_run, Some(100));
     assert_eq!(c.limits.max_output_tokens_per_run, None);
     let custom = AppConfig::parse("[limits]\nmax_output_tokens_per_run = 1200\n").unwrap();
@@ -105,12 +107,6 @@ fn artifact_quota_defaults_file_and_env() {
 fn defaults_and_bad_values() {
     let c = AppConfig::parse("").unwrap();
     assert_eq!(c.user.timezone, "Asia/Shanghai");
-    assert_eq!(
-        c.mail.sender, "outbox",
-        "default sender never sends real mail"
-    );
-    let gmail = AppConfig::parse("[mail]\nsender = \"gmail\"\n").unwrap();
-    assert_eq!(gmail.mail.sender, "gmail");
     let bad = AppConfig::parse("[policy]\npayment = \"silent\"\nwarp = \"x\"").unwrap();
     assert!(bad.validate().is_err());
     assert!(!c.limits.stream, "streaming is opt-in");
@@ -145,24 +141,14 @@ fn routing_cache_ttl_and_fallback_validation() {
     assert!(AppConfig::parse(bad_a).unwrap().validate().is_err());
 }
 
+/// A file from a version that read mail and calendars itself still loads;
+/// what no longer does anything is named.
 #[test]
-fn caldav_config_validation() {
-    // Unset = off, no error.
-    assert!(AppConfig::parse("").unwrap().caldav_settings().is_none());
-    // https is fine; http needs allow_http + loopback.
-    let ok = "[caldav]\nserver_url = \"https://cal.example.com/\"\nusername = \"u\"\ntoken_ref = \"caldav\"\n";
-    let c = AppConfig::parse(ok).unwrap();
+fn a_file_with_retired_sections_loads() {
+    let old = "[user]\nname = \"Alex\"\n[mail]\nsender = \"smtp\"\nimap_port = 993\n[caldav]\nserver_url = \"http://cal.example.com/\"\n";
+    let c = AppConfig::parse(old).unwrap();
     c.validate().unwrap();
-    assert!(c.caldav_settings().is_some());
-    let bad = "[caldav]\nserver_url = \"http://cal.example.com/\"\n";
-    assert!(AppConfig::parse(bad).unwrap().validate().is_err());
-    let mock = "[caldav]\nserver_url = \"http://127.0.0.1:8090/\"\nallow_http = true\n";
-    AppConfig::parse(mock).unwrap().validate().unwrap();
-    // http + allow_http but a non-loopback host is still rejected.
-    let bad2 = "[caldav]\nserver_url = \"http://cal.example.com/\"\nallow_http = true\n";
-    assert!(AppConfig::parse(bad2).unwrap().validate().is_err());
-    // Invalid token_ref name is rejected (never a value in config).
-    let bad3 =
-        "[caldav]\nserver_url = \"https://cal.example.com/\"\ntoken_ref = \"has space\"\n";
-    assert!(AppConfig::parse(bad3).unwrap().validate().is_err());
+    assert_eq!(c.user.name, "Alex");
+    assert_eq!(retired_sections(old), ["mail", "caldav"]);
+    assert!(retired_sections("[user]\nname = \"mail\"\n").is_empty());
 }

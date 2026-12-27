@@ -4,8 +4,15 @@ State lives in the directory given as the first argument and is re-read on
 every request:
 
 * `tools.json`  the list returned by tools/list
-* `mode`        optional: `exit_on_list` (exit instead of listing) or
-                `garbage_list` (return an unparsable list)
+* `mode`        optional: `exit_on_list` (exit instead of listing),
+                `garbage_list` (return an unparsable list), `exit_on_call`
+                (exit after logging the call, without a reply),
+                `refuse_call` (answer the call with an error),
+                `error_result` (answer with a result that reports an error),
+                `null_flag` (the server cannot tell what happened, and its
+                error flag is null), `unmarked` (the same with the flag left
+                out), `contradiction` (the same with the flag false) or
+                `null_error` (a good result next to a null error)
 * `calls.jsonl` appended for every tools/call this server receives
 
 Extra arguments are ignored, so a test can change the configured launch
@@ -45,7 +52,21 @@ for line in sys.stdin:
     elif method == "tools/call":
         with (STATE / "calls.jsonl").open("a", encoding="utf-8") as log:
             log.write(json.dumps(request["params"]) + "\n")
-        response["result"] = {"content": [{"type": "text", "text": "done"}], "isError": False}
+        if mode == "exit_on_call":
+            sys.exit(0)
+        if mode == "refuse_call":
+            response["error"] = {"code": -32000, "message": "refused"}
+        else:
+            result = {"content": [{"type": "text", "text": "done"}], "isError": mode == "error_result"}
+            if mode in ("null_flag", "unmarked", "contradiction"):
+                result["structuredContent"] = {"outcome": "unknown"}
+            if mode == "null_flag":
+                result["isError"] = None
+            if mode == "unmarked":
+                del result["isError"]
+            if mode == "null_error":
+                response["error"] = None
+            response["result"] = result
     else:
         response["error"] = {"code": -32601, "message": "Method not found"}
     print(json.dumps(response), flush=True)

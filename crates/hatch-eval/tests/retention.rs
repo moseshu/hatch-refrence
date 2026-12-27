@@ -18,8 +18,8 @@ use hatch_policy::{AttentionPolicy, Notifier, Priority};
 use hatch_scheduler::{Engine, JobStore, NewJob};
 use hatch_store::{params, Db};
 use hatch_triage::Category;
-use hatch_workers::seed::{self, SeedMail};
-use hatch_workers::weekly_report::{self, WeeklyReportWorker};
+use hatch_triage::seed::{self, SeedMail};
+use hatch_triage::weekly_report::{self, WeeklyReportWorker};
 use hatch_workers::WorkerOutputs;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -91,7 +91,6 @@ fn worker(tz: chrono_tz::Tz) -> WeeklyReportWorker {
         router: None,
         attention: AttentionPolicy { tz, ..Default::default() },
         user_name: "Moses".into(),
-        mail_configured: true,
     }
 }
 

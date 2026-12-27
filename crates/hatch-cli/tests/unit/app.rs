@@ -45,19 +45,4 @@ fn env_model_overrides_config_and_never_touches_disk() {
         "no models without env or config"
     );
     assert!(!dir.path().join("config.toml").exists());
-    // Default sender is the outbox, never SMTP.
-    app.sender(false).unwrap();
-    assert!(app.outbox_dir().exists());
-}
-
-#[test]
-fn sender_kind_selects_gmail_only_when_configured() {
-    assert_eq!(sender_kind(false, "gmail"), SenderKind::Gmail);
-    assert_eq!(sender_kind(false, "smtp"), SenderKind::Smtp);
-    assert_eq!(sender_kind(false, "outbox"), SenderKind::Outbox);
-    assert_eq!(sender_kind(false, ""), SenderKind::Outbox);
-    assert_eq!(sender_kind(false, "carrier-pigeon"), SenderKind::Outbox);
-    // A dry run never sends for real, whatever is configured.
-    assert_eq!(sender_kind(true, "gmail"), SenderKind::Outbox);
-    assert_eq!(sender_kind(true, "smtp"), SenderKind::Outbox);
 }

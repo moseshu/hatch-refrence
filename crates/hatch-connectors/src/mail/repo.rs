@@ -1,4 +1,7 @@
 //! Local mail store and per-account UID cursor.
+//!
+//! Every query names the account it reads for (case ignored): the store may
+//! hold mail of an account used before, which is not the current one's to see.
 
 use super::ParsedMail;
 use hatch_core::time::{parse_rfc3339, to_rfc3339, Timestamp};
@@ -59,8 +62,22 @@ impl<'a> MailRepo<'a> {
         MailRepo { db }
     }
 
-    /// Store a mail; returns `(id, newly_inserted)`. Re-fetching is harmless.
+    /// Store a mail; returns `(id, newly_inserted)`. Re-fetching is harmless,
+    /// also of a mail stored under an id made another way.
     pub fn store(&self, account: &str, m: &ParsedMail, now: &Timestamp) -> Result<(String, bool)> {
+        let known = self
+            .db
+            .conn()
+            .query_row(
+                "SELECT id FROM mail_messages WHERE message_id = ?2 AND lower(account) = lower(?1)",
+                params![account, m.message_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .db()?;
+        if let Some(id) = known {
+            return Ok((id, false));
+        }
         let id = mail_id(account, &m.message_id);
         let n = self
             .db
@@ -94,25 +111,28 @@ impl<'a> MailRepo<'a> {
             .ok_or_else(|| Error::NotFound(format!("mail {id}")))
     }
 
-    pub fn recent(&self, limit: usize) -> Result<Vec<StoredMail>> {
+    pub fn recent(&self, account: &str, limit: usize) -> Result<Vec<StoredMail>> {
         let conn = self.db.conn();
-        let mut st = conn.prepare(&format!("SELECT {COLS} FROM mail_messages ORDER BY sent_at DESC LIMIT ?1"))
+        let mut st = conn.prepare(&format!(
+                "SELECT {COLS} FROM mail_messages WHERE lower(account) = lower(?1) ORDER BY sent_at DESC LIMIT ?2"
+            ))
             .db()?;
-        let rows = st.query_map(params![limit as i64], row_to_mail).db()?;
+        let rows = st.query_map(params![account, limit as i64], row_to_mail).db()?;
         rows.collect::<rusqlite::Result<Vec<_>>>().db()
     }
 
     /// Substring search over sender, subject and body.
-    pub fn search(&self, query: &str, limit: usize) -> Result<Vec<StoredMail>> {
+    pub fn search(&self, account: &str, query: &str, limit: usize) -> Result<Vec<StoredMail>> {
         let like = format!("%{}%", query.replace(['%', '_'], ""));
         let conn = self.db.conn();
         let mut st = conn.prepare(&format!(
                 "SELECT {COLS} FROM mail_messages
-                 WHERE subject LIKE ?1 OR body LIKE ?1 OR from_addr LIKE ?1 OR from_name LIKE ?1
+                 WHERE lower(account) = lower(?3)
+                   AND (subject LIKE ?1 OR body LIKE ?1 OR from_addr LIKE ?1 OR from_name LIKE ?1)
                  ORDER BY sent_at DESC LIMIT ?2"
             ))
             .db()?;
-        let rows = st.query_map(params![like, limit as i64], row_to_mail).db()?;
+        let rows = st.query_map(params![like, limit as i64, account], row_to_mail).db()?;
         rows.collect::<rusqlite::Result<Vec<_>>>().db()
     }
 
@@ -121,6 +141,7 @@ impl<'a> MailRepo<'a> {
     /// no full match. A sender filter applies to every match.
     pub fn search_keywords(
         &self,
+        account: &str,
         query: &str,
         from: Option<&str>,
         limit: usize,
@@ -146,7 +167,7 @@ impl<'a> MailRepo<'a> {
         let contains = "(instr(lower(subject), VALUE) > 0 OR instr(lower(body), VALUE) > 0
             OR instr(lower(from_addr), VALUE) > 0 OR instr(lower(from_name), VALUE) > 0)";
         let scores = (0..terms.len())
-            .map(|i| contains.replace("VALUE", &format!("?{}", i + 4)))
+            .map(|i| contains.replace("VALUE", &format!("?{}", i + 5)))
             .collect::<Vec<_>>();
         let score = if scores.is_empty() {
             "0".into()
@@ -159,7 +180,8 @@ impl<'a> MailRepo<'a> {
             .prepare(&format!(
                 "WITH ranked AS (
                 SELECT {COLS}, {phrase} AS phrase, {score} AS hits
-                FROM mail_messages WHERE (?1 IS NULL OR lower(from_addr) = lower(?1))
+                FROM mail_messages
+                WHERE lower(account) = lower(?4) AND (?1 IS NULL OR lower(from_addr) = lower(?1))
             )
             SELECT {COLS}, phrase, hits FROM ranked WHERE ?3 = '' OR phrase OR hits > 0
             ORDER BY phrase DESC, hits DESC, sent_at DESC, id DESC LIMIT ?2"
@@ -169,6 +191,7 @@ impl<'a> MailRepo<'a> {
             from.map(str::to_owned).into(),
             rusqlite::types::Value::Integer(limit as i64),
             query.to_ascii_lowercase().into(),
+            account.to_owned().into(),
         ]
         .into_iter()
         .chain(terms.iter().cloned().map(rusqlite::types::Value::Text));
@@ -196,18 +219,18 @@ impl<'a> MailRepo<'a> {
     }
 
     /// Distinct `(address, name)` pairs occurring in the stored
-    /// mailbox: every sender plus every address in a `to` list (with
+    /// mailbox of `account`: every sender plus every address in a `to` list (with
     /// an empty name). Together with the contacts table this is the
     /// canonical set the desensitize mapper is built from — see
     /// `AddressMapper::build` in `hatch-core`.
-    pub fn participants(&self) -> Result<Vec<(String, String)>> {
+    pub fn participants(&self, account: &str) -> Result<Vec<(String, String)>> {
         let conn = self.db.conn();
         let mut out: Vec<(String, String)> = Vec::new();
         let mut st = conn
-            .prepare("SELECT DISTINCT from_addr, from_name FROM mail_messages")
+            .prepare("SELECT DISTINCT from_addr, from_name FROM mail_messages WHERE lower(account) = lower(?1)")
             .db()?;
         let rows = st
-            .query_map([], |r| {
+            .query_map(params![account], |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
             })
             .db()?;
@@ -215,10 +238,10 @@ impl<'a> MailRepo<'a> {
             out.push(row.db()?);
         }
         let mut st = conn
-            .prepare("SELECT DISTINCT to_addrs FROM mail_messages")
+            .prepare("SELECT DISTINCT to_addrs FROM mail_messages WHERE lower(account) = lower(?1)")
             .db()?;
         let rows = st
-            .query_map([], |r| r.get::<_, String>(0))
+            .query_map(params![account], |r| r.get::<_, String>(0))
             .db()?;
         for row in rows {
             let addrs: Vec<String> = serde_json::from_str(&row.db()?).unwrap_or_default();

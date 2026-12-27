@@ -48,24 +48,29 @@ pub trait TurnRunner: Send + Sync {
 
 /// Labels for a turn, derived from the tools it used — the
 /// producer's declaration for the discretion check. Heuristic and
-/// documented as such: a turn that searched mail may quote mail; a
-/// turn that read workspace files may quote files. It is the
+/// documented as such: a turn that read workspace files may quote
+/// files. What an external connector (MCP or a user-defined one) returns
+/// can be anything the user keeps elsewhere — mail, messages, documents —
+/// and nothing here can tell which, so such a turn carries every category
+/// a chat can forbid. It is the
 /// *reliable* path only in combination with the text patterns in
 /// [`discretion`](crate::discretion); a turn that paraphrases mail
 /// without calling a mail tool is not labelled (see SECURITY.md §9g).
 pub fn labels_for_tool_calls(names: &[String]) -> Vec<ContentKind> {
     let mut out = Vec::new();
     for n in names {
-        let kind = if n.starts_with("mail_") || n == "propose_email" {
-            Some(ContentKind::Mail)
+        let kinds: &[ContentKind] = if n.starts_with("mcp_") || n.starts_with("connector_") {
+            &[ContentKind::Mail, ContentKind::OtherPeople, ContentKind::Files]
+        } else if n.starts_with("mail_") || n == "propose_email" {
+            &[ContentKind::Mail]
         } else if n.starts_with("fs_") {
-            Some(ContentKind::Files)
+            &[ContentKind::Files]
         } else {
-            None
+            &[]
         };
-        if let Some(k) = kind {
-            if !out.contains(&k) {
-                out.push(k);
+        for k in kinds {
+            if !out.contains(k) {
+                out.push(*k);
             }
         }
     }

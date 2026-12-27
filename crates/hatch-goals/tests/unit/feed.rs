@@ -4,7 +4,7 @@ use hatch_llm::types::ChatResponse;
 use std::sync::Arc;
 
 fn fact(id: &str) -> Fact {
-    Fact { id: id.into(), kind: facts::FactKind::Mail, text: "一封邮件".into(), source: "mail:x".into() }
+    Fact { id: id.into(), kind: "mail".into(), label: "邮件".into(), text: "一封邮件".into(), source: "mail:x".into() }
 }
 
 #[test]

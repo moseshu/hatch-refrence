@@ -8,7 +8,7 @@
 //!   what was kept), and the local version is kept in the conflict
 //!   record — never silently dropped.
 //! * The local version is pushed **only** after the user explicitly
-//!   approves it: `hatch calendar resolve <uid> --keep local`. The
+//!   approves it: `hatch-calendar-mcp resolve <uid> --keep local`. The
 //!   engine never compares timestamps to auto-prefer local: "newer"
 //!   is information shown to the user, approval is the gate.
 //! * Deletion conflicts follow the same rule: server-deleted vs
@@ -29,7 +29,7 @@
 //! 4. Store the new sync-token. A re-run with no changes makes no
 //!    PUT/DELETE calls (idempotent).
 //!
-//! Local events with no sync state (e.g. from `hatch calendar import`)
+//! Local events with no sync state (e.g. from `hatch-calendar-mcp import`)
 //! are pushed to the primary calendar: the configured `calendar_url`,
 //! or the first discovered collection.
 
@@ -153,7 +153,7 @@ impl SyncReport {
         );
         if !self.conflicts_new.is_empty() {
             s.push_str(&format!(
-                "\n发现 {} 个冲突（服务器版本已保留）：{}。用 `hatch calendar conflicts` 查看，`hatch calendar resolve <uid> --keep local|server` 处理。",
+                "\n发现 {} 个冲突（服务器版本已保留）：{}。用 `hatch-calendar-mcp conflicts` 查看，`hatch-calendar-mcp resolve <uid> --keep local|server` 处理。",
                 self.conflicts_new.len(),
                 self.conflicts_new.iter().map(|c| c.uid.as_str()).collect::<Vec<_>>().join(", ")
             ));
@@ -283,7 +283,7 @@ impl<'a> SyncEngine<'a> {
     }
 }
 
-/// `hatch calendar status` data (no network involved).
+/// `hatch-calendar-mcp status` data (no network involved).
 pub struct SyncStatus {
     pub server_url: String,
     pub username: String,

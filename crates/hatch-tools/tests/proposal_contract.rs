@@ -19,14 +19,15 @@ use hatch_policy::{
     Revised, RevisionRefusal,
 };
 use hatch_store::{params, Db};
-use hatch_tools::builtin::{add_general_tools, default_registry, GeneralTools};
+use hatch_office::office_registry;
+use hatch_tools::builtin::{add_general_tools, GeneralTools};
 use hatch_tools::ws_exec::FetchUrlExecutor;
+use hatch_office::{CreateEventExecutor, CreateGoogleEventExecutor, SendEmailExecutor};
 use hatch_tools::{
     cancel_pending, execute_approved, revise_pending, view_proposal, ActionExecutor,
-    ConnectorCallExecutor, ConnectorTool, CreateEventExecutor, CreateGoogleEventExecutor,
-    CreateJobExecutor, ExecContext, ExecutorRegistry, PlannedAction, Registry, RevisionCall,
-    SendEmailExecutor, Tool, ToolContext, ToolOutput, Workspace, WriteFileExecutor,
-    PAYLOAD_VERSION_KEY,
+    ConnectorCallExecutor, ConnectorTool, CreateJobExecutor, ExecContext, ExecutorRegistry,
+    PlannedAction, Registry, RevisionCall, Tool, ToolContext, ToolOutput, Workspace,
+    WriteFileExecutor, PAYLOAD_VERSION_KEY,
 };
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -111,7 +112,7 @@ fn setup() -> Setup {
     std::fs::create_dir_all(&ws).unwrap();
     std::fs::write(ws.join("notes.txt"), "old line\n").unwrap();
     let tools = add_general_tools(
-        default_registry(),
+        office_registry(),
         &GeneralTools {
             workspace: Some(Workspace::new(&ws).unwrap()),
             web_fetch: true,
@@ -133,6 +134,7 @@ fn setup() -> Setup {
         .with(Arc::new(CreateEventExecutor))
         .with(Arc::new(CreateGoogleEventExecutor::new(Arc::new(GoogleCalendar::new(
             dir.path().join("no-such-cli"),
+            "alex@corp.example",
         )))))
         .with(Arc::new(WriteFileExecutor))
         .with(Arc::new(FetchUrlExecutor { limits: Default::default() }))

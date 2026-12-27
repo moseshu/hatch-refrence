@@ -11,7 +11,7 @@ use hatch_connectors::StoredMail;
 use hatch_core::desensitize::AddressMapper;
 use hatch_llm::json_extract::extract_json;
 use hatch_llm::{ChatMessage, ChatRequest, LlmError, Router, Workload};
-use hatch_tools::EmailPayload;
+use hatch_office::EmailPayload;
 
 pub const DRAFT_TEMPLATE: &str = include_str!("../../../prompts/triage_draft_en.md");
 

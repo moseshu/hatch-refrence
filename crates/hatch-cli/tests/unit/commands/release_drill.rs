@@ -21,7 +21,7 @@ use hatch_release::{
 use hatch_snapshots::SnapshotStore;
 use hatch_store::{Db, SCHEMA_VERSION};
 use hatch_tasks::{TaskStore, UnitCallSpec, UnitContext, UnitStore};
-use hatch_tools::builtin::default_registry;
+use hatch_office::office_registry;
 use hatch_tools::ExecutorRegistry;
 use serde_json::json;
 use std::sync::Arc;
@@ -37,7 +37,7 @@ fn regression_locates_stage_and_class() {
 
     // Case 1: a tool that fails at call time — the call cannot
     // succeed as written, at the tool layer.
-    let mut reg1 = default_registry();
+    let mut reg1 = office_registry();
     reg1.register(Arc::new(FailTool));
     let plan = PlanStore::new(&db)
         .create("test", "", "", vec![step("s1", "fail_read")], false, &now())
@@ -59,7 +59,7 @@ fn regression_locates_stage_and_class() {
 
     // Case 2: the tool ran, but the delivery does not match the
     // acceptance — a delivery fault at the verify stage.
-    let mut reg2 = default_registry();
+    let mut reg2 = office_registry();
     reg2.register(Arc::new(OkTool));
     let plan = PlanStore::new(&db)
         .create("test", "", "", vec![step("s2", "ok_read")], false, &now())
@@ -221,6 +221,7 @@ fn flag_two_states_keep_in_flight_tasks_and_receipts() {
         TaskCmd::Create {
             title: "在途任务".into(),
             kind: None,
+            prompt: None,
             max_model_calls: 0,
         },
     )
@@ -257,6 +258,7 @@ fn flag_two_states_keep_in_flight_tasks_and_receipts() {
         TaskCmd::Create {
             title: "新任务".into(),
             kind: None,
+            prompt: None,
             max_model_calls: 0,
         },
     )
@@ -283,6 +285,7 @@ fn flag_two_states_keep_in_flight_tasks_and_receipts() {
         TaskCmd::Create {
             title: "新任务".into(),
             kind: None,
+            prompt: None,
             max_model_calls: 0,
         },
     )

@@ -32,7 +32,7 @@ fn cap(s: &str) -> String {
 /// Head+tail cap for long page text: answers often sit mid-page, so a
 /// head-only cut loses them. Keeps the first two thirds and the last
 /// third of the budget, with the omitted middle counted.
-pub(crate) fn cap_head_tail(s: &str, cap_chars: usize) -> String {
+pub fn cap_head_tail(s: &str, cap_chars: usize) -> String {
     let total = s.chars().count();
     if total <= cap_chars {
         return s.to_string();

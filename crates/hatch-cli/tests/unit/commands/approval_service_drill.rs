@@ -1,16 +1,15 @@
 //! Acceptance drills for the P0 approval unification (plan-3 item 1):
 //! one task-bound execution service shared by the CLI, the HTTP API
 //! and the worker recovery path. Every drill runs on the scripted
-//! model and test-double senders — no real account, no real mail, no
-//! `--live`.
+//! model and test-double executors — no real account, no `--live`.
 //!
 //! (a) stale plan version — refused, approval invalidated, nothing sent;
 //! (b) cancelled task — refused (including a late-linked approval),
 //!     nothing sent;
 //! (c) concurrent approve — exactly one execution;
-//! (d) sender selection — a Gmail task uses the Gmail sender, a
-//!     fixture task lands in the outbox (`--dry-run` forces the
-//!     outbox even for a Gmail task);
+//! (d) executor selection — a fixture task acts on its own made-up
+//!     world, any other through the server; `--dry-run` of an action
+//!     that would really happen is refused and stays open;
 //! (e) receipt lost — the send happened once, the approval needs
 //!     human review, and no later approve/recovery resends;
 //! (f) definite refusal vs unknown outcome — different branches,
@@ -24,12 +23,12 @@ use super::approval_service::{ApprovalService, ServiceOutcome};
 use super::approval_service_drill_helpers::*;
 use super::task_control::cancel_task;
 use super::task_worker::{run_worker, KillPoint, WorkerOpts};
-use hatch_connectors::MailSender;
 use hatch_core::time::parse_rfc3339;
 use hatch_eval::World;
 use hatch_plan::{latest_plan_approval, PlanStatus, PlanStore};
 use hatch_policy::{ApprovalQueue, ApprovalStatus};
 use hatch_tasks::{EventLog, TaskStatus, TaskStore, UnitStore};
+use hatch_tools::ActionExecutor;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -37,9 +36,9 @@ use std::time::Duration;
 use tempfile::TempDir;
 
 impl<'a> ApprovalService<'a> {
-    fn with_sender(app: &'a crate::app::App, sender: Arc<dyn MailSender>) -> Self {
+    fn with_executor(app: &'a crate::app::App, executor: Arc<dyn ActionExecutor>) -> Self {
         let mut service = Self::new(app);
-        service.sender_override = Some(sender);
+        service.extra = Some(executor);
         service
     }
 }
@@ -53,16 +52,11 @@ fn stale_version_approval_is_refused_and_invalidated() {
     let (db, app, _home, now) = setup();
     let sent = Arc::new(AtomicUsize::new(0));
     let task = make_task(&db, "meeting-brief", "fixture", &now);
-    let id = email_approval(&db, "p0-a", &now);
+    let id = outside_action(&db, "p0-a", &now);
     link(&db, &task, &id, &now);
     // The plan moved on after the approval was bound.
     TaskStore::new(&db).bump_plan_version(&task, 1, &now).unwrap();
-    let outcome = ApprovalService::with_sender(
-        &app,
-        Arc::new(CountingSender {
-            sent: Arc::clone(&sent),
-        }),
-    )
+    let outcome = ApprovalService::with_executor(&app, stub(&sent, succeeds))
     .approve_and_execute(&id, "", false, &now)
     .unwrap();
     assert!(
@@ -75,28 +69,22 @@ fn stale_version_approval_is_refused_and_invalidated() {
         "a refused stale approval is invalidated so no other path can run it"
     );
     assert_eq!(sent.load(Ordering::SeqCst), 0, "nothing may execute");
-    assert_eq!(outbox_files(&app), 0);
 }
 
 #[test]
 fn cancelled_task_approval_is_refused() {
     let (db, app, _home, now) = setup();
     let sent = Arc::new(AtomicUsize::new(0));
-    let task = make_task(&db, "meeting-invite", "gmail", &now);
-    let before = email_approval(&db, "p0-b1", &now);
+    let task = make_task(&db, "react", "fixture", &now);
+    let before = outside_action(&db, "p0-b1", &now);
     link(&db, &task, &before, &now);
     cancel_task(&db, &task, "drill cancel", &now).unwrap();
     // A late-linked approval (linked after the cancel, e.g. a race
     // with the cancellation) must be refused by the service guard
     // itself, not only by the cancel path.
-    let late = email_approval(&db, "p0-b2", &now);
+    let late = outside_action(&db, "p0-b2", &now);
     link(&db, &task, &late, &now);
-    let service = ApprovalService::with_sender(
-        &app,
-        Arc::new(CountingSender {
-            sent: Arc::clone(&sent),
-        }),
-    );
+    let service = ApprovalService::with_executor(&app, stub(&sent, succeeds));
     for id in [&before, &late] {
         let outcome = service.approve_and_execute(id, "", false, &now).unwrap();
         assert!(
@@ -114,24 +102,31 @@ fn cancelled_task_approval_is_refused() {
 #[test]
 fn concurrent_approve_executes_once() {
     let (db, app, _home, now) = setup();
-    let task = make_task(&db, "meeting-invite", "gmail", &now);
-    let id = email_approval(&db, "p0-c", &now);
+    let task = make_task(&db, "react", "fixture", &now);
+    let id = outside_action(&db, "p0-c", &now);
     link(&db, &task, &id, &now);
     let sent = Arc::new(AtomicUsize::new(0));
     let started = Arc::new((Mutex::new(false), Condvar::new()));
     let gate = Arc::new((Mutex::new(false), Condvar::new()));
-    let sender = Arc::new(BlockingSender {
-        sent: Arc::clone(&sent),
-        started: Arc::clone(&started),
-        gate: Arc::clone(&gate),
+    // Blocks inside the action until the gate opens, so the second attempt
+    // comes exactly while the first is in flight.
+    let (entered, opened) = (Arc::clone(&started), Arc::clone(&gate));
+    let executor = stub(&sent, move || {
+        let (lock, cvar) = &*entered;
+        *lock.lock().unwrap() = true;
+        cvar.notify_all();
+        let (lock, cvar) = &*opened;
+        let guard = lock.lock().unwrap();
+        let _ = cvar.wait_timeout_while(guard, Duration::from_secs(10), |open| !*open).unwrap();
+        succeeds()
     });
     let (first, second) = std::thread::scope(|s| {
         let h1 = s.spawn(|| {
-            ApprovalService::with_sender(&app, Arc::clone(&sender) as Arc<dyn MailSender>)
+            ApprovalService::with_executor(&app, Arc::clone(&executor))
                 .approve_and_execute(&id, "", false, &now)
                 .unwrap()
         });
-        // Wait until the first attempt is inside the send (decided,
+        // Wait until the first attempt is inside the action (decided,
         // ledger entry open) before staging the second one.
         {
             let (lock, cvar) = &*started;
@@ -142,10 +137,10 @@ fn concurrent_approve_executes_once() {
                     .unwrap()
                     .0;
             }
-            assert!(*guard, "first approve did not reach the sender");
+            assert!(*guard, "first approve did not reach the executor");
         }
         let h2 = s.spawn(|| {
-            ApprovalService::with_sender(&app, Arc::clone(&sender) as Arc<dyn MailSender>)
+            ApprovalService::with_executor(&app, Arc::clone(&executor))
                 .approve_and_execute(&id, "", false, &now)
                 .unwrap()
         });
@@ -170,42 +165,30 @@ fn concurrent_approve_executes_once() {
     assert_eq!(sent.load(Ordering::SeqCst), 1, "exactly one send");
 }
 
+/// A made-up world has its own mail and calendar; whatever else is approved
+/// goes through the server.
 #[test]
-fn sender_selection_follows_task_source() {
+fn a_dry_run_carries_out_only_what_stays_on_this_machine() {
     let (db, app, _home, now) = setup();
-    let sent = Arc::new(AtomicUsize::new(0));
-    let stub = Arc::new(CountingSender {
-        sent: Arc::clone(&sent),
-    });
-    // Gmail task: the stub (standing in for the Gmail sender) is used.
-    let gmail_task = make_task(&db, "meeting-invite", "gmail", &now);
-    let gmail_id = email_approval(&db, "p0-d1", &now);
-    link(&db, &gmail_task, &gmail_id, &now);
-    let outcome = ApprovalService::with_sender(&app, Arc::clone(&stub) as Arc<dyn MailSender>)
-        .approve_and_execute(&gmail_id, "", false, &now)
-        .unwrap();
-    assert!(matches!(outcome, ServiceOutcome::Executed(_)), "{outcome:?}");
-    assert_eq!(sent.load(Ordering::SeqCst), 1);
-    assert_eq!(outbox_files(&app), 0, "Gmail send must not land in the outbox");
-    // Fixture task: the stub is untouched, the mail lands in the outbox.
-    let fixture_task = make_task(&db, "meeting-brief", "fixture", &now);
-    let fixture_id = email_approval(&db, "p0-d2", &now);
-    link(&db, &fixture_task, &fixture_id, &now);
-    let outcome = ApprovalService::with_sender(&app, Arc::clone(&stub) as Arc<dyn MailSender>)
-        .approve_and_execute(&fixture_id, "", false, &now)
-        .unwrap();
-    assert!(matches!(outcome, ServiceOutcome::Executed(_)), "{outcome:?}");
-    assert_eq!(sent.load(Ordering::SeqCst), 1, "fixture task must not use the Gmail sender");
-    assert_eq!(outbox_files(&app), 1, "fixture send lands in the outbox");
-    // Gmail task with --dry-run: the outbox wins even for Gmail.
-    let dry_task = make_task(&db, "meeting-invite", "gmail", &now);
-    let dry_id = email_approval(&db, "p0-d3", &now);
-    link(&db, &dry_task, &dry_id, &now);
-    let outcome = ApprovalService::with_sender(&app, Arc::clone(&stub) as Arc<dyn MailSender>)
-        .approve_and_execute(&dry_id, "", true, &now)
-        .unwrap();
-    assert!(matches!(outcome, ServiceOutcome::Executed(_)), "{outcome:?}");
-    assert_eq!(sent.load(Ordering::SeqCst), 1, "dry run must never send for real");
+    let ran = Arc::new(AtomicUsize::new(0));
+    let service = ApprovalService::with_executor(&app, stub(&ran, succeeds));
+    let status = |id: &str| ApprovalQueue::new(&db).get(id).unwrap().status;
+
+    let real = outside_action(&db, "p0-d1", &now);
+    let refused = service.approve_and_execute(&real, "", true, &now).unwrap();
+    assert!(matches!(refused, ServiceOutcome::Refused(_)), "{refused:?}");
+    assert_eq!((ran.load(Ordering::SeqCst), status(&real)), (0, ApprovalStatus::Pending));
+    let done = service.approve_and_execute(&real, "", false, &now).unwrap();
+    assert!(matches!(done, ServiceOutcome::Executed(_)), "{done:?}");
+    assert_eq!((ran.load(Ordering::SeqCst), status(&real)), (1, ApprovalStatus::Executed));
+
+    let task = make_task(&db, "meeting-brief", "fixture", &now);
+    for (key, dry_run) in [("p0-d2", false), ("p0-d3", true)] {
+        let mail = email_approval(&db, key, &now);
+        link(&db, &task, &mail, &now);
+        let done = service.approve_and_execute(&mail, "", dry_run, &now).unwrap();
+        assert!(matches!(done, ServiceOutcome::Executed(_)), "{done:?}");
+    }
     assert_eq!(outbox_files(&app), 2);
 }
 
@@ -213,15 +196,10 @@ fn sender_selection_follows_task_source() {
 fn receipt_lost_is_ambiguous_and_never_resent() {
     let (db, app, _home, now) = setup();
     let sent = Arc::new(AtomicUsize::new(0));
-    let task = make_task(&db, "meeting-invite", "gmail", &now);
-    let id = email_approval(&db, "p0-e", &now);
+    let task = make_task(&db, "react", "fixture", &now);
+    let id = outside_action(&db, "p0-e", &now);
     link(&db, &task, &id, &now);
-    let service = ApprovalService::with_sender(
-        &app,
-        Arc::new(UnknownSender {
-            sent: Arc::clone(&sent),
-        }),
-    );
+    let service = ApprovalService::with_executor(&app, stub(&sent, loses_the_receipt));
     let outcome = service.approve_and_execute(&id, "", false, &now).unwrap();
     assert!(
         matches!(outcome, ServiceOutcome::Ambiguous(_)),
@@ -241,7 +219,7 @@ fn receipt_lost_is_ambiguous_and_never_resent() {
         ServiceOutcome::Refused(_)
     ));
     assert!(matches!(
-        service.execute_decided(&id, false, &now).unwrap(),
+        service.execute_decided(&id, &now).unwrap(),
         ServiceOutcome::Refused(_)
     ));
     assert!(service.settle_task_approved(&task, &now).unwrap().is_empty());
@@ -255,15 +233,10 @@ fn definite_failure_vs_unknown_outcome() {
     // failure, the ledger records it as failed, and a fresh approval
     // for the same payload may retry (nothing was sent).
     let sent = Arc::new(AtomicUsize::new(0));
-    let task = make_task(&db, "meeting-invite", "gmail", &now);
-    let refused_id = email_approval(&db, "p0-f1", &now);
+    let task = make_task(&db, "react", "fixture", &now);
+    let refused_id = outside_action(&db, "p0-f1", &now);
     link(&db, &task, &refused_id, &now);
-    let rejecting = ApprovalService::with_sender(
-        &app,
-        Arc::new(RejectingSender {
-            sent: Arc::clone(&sent),
-        }),
-    );
+    let rejecting = ApprovalService::with_executor(&app, stub(&sent, is_refused));
     let outcome = rejecting
         .approve_and_execute(&refused_id, "", false, &now)
         .unwrap();
@@ -276,28 +249,18 @@ fn definite_failure_vs_unknown_outcome() {
         ApprovalStatus::Failed
     );
     assert_eq!(ledger_status(&db, "p0-f1"), "failed");
-    let retry_id = email_approval(&db, "p0-f2", &now);
+    let retry_id = outside_action(&db, "p0-f2", &now);
     link(&db, &task, &retry_id, &now);
-    let outcome = ApprovalService::with_sender(
-        &app,
-        Arc::new(CountingSender {
-            sent: Arc::clone(&sent),
-        }),
-    )
+    let outcome = ApprovalService::with_executor(&app, stub(&sent, succeeds))
     .approve_and_execute(&retry_id, "", false, &now)
     .unwrap();
     assert!(matches!(outcome, ServiceOutcome::Executed(_)), "{outcome:?}");
     assert_eq!(sent.load(Ordering::SeqCst), 2, "one refused attempt + one retry");
     // Unknown outcome: same setup, a different branch — the approval
     // is not a failure and the ledger stays open.
-    let unknown_id = email_approval(&db, "p0-f3", &now);
+    let unknown_id = outside_action(&db, "p0-f3", &now);
     link(&db, &task, &unknown_id, &now);
-    let outcome = ApprovalService::with_sender(
-        &app,
-        Arc::new(UnknownSender {
-            sent: Arc::clone(&sent),
-        }),
-    )
+    let outcome = ApprovalService::with_executor(&app, stub(&sent, loses_the_receipt))
     .approve_and_execute(&unknown_id, "", false, &now)
     .unwrap();
     assert!(
@@ -407,21 +370,16 @@ fn worker_resume_settles_decided_approval() {
 fn a_cancelled_proposal_is_refused_by_every_service_path() {
     let (db, app, _home, now) = setup();
     let sent = Arc::new(AtomicUsize::new(0));
-    let id = email_approval(&db, "t09-cancelled", &now);
+    let id = outside_action(&db, "t09-cancelled", &now);
     let q = ApprovalQueue::new(&db);
     assert_eq!(
         q.cancel_proposal(&id, 1, "drill", "", &now).unwrap(),
         hatch_policy::Cancelled::Done
     );
-    let service = ApprovalService::with_sender(
-        &app,
-        Arc::new(CountingSender {
-            sent: Arc::clone(&sent),
-        }),
-    );
+    let service = ApprovalService::with_executor(&app, stub(&sent, succeeds));
     for outcome in [
         service.approve_and_execute(&id, "", false, &now).unwrap(),
-        service.execute_decided(&id, false, &now).unwrap(),
+        service.execute_decided(&id, &now).unwrap(),
     ] {
         assert!(
             matches!(&outcome, ServiceOutcome::Refused(why) if why.contains("取消")),
@@ -432,5 +390,4 @@ fn a_cancelled_proposal_is_refused_by_every_service_path() {
     assert!(rejected.is_err(), "{rejected:?}");
     assert!(q.cancellation_of(&id).unwrap().is_some());
     assert_eq!(sent.load(Ordering::SeqCst), 0);
-    assert_eq!(outbox_files(&app), 0);
 }

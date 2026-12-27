@@ -8,7 +8,8 @@ use hatch_llm::{ChatResponse, Router};
 use hatch_policy::{ActionClass, ApprovalQueue, ApprovalStatus, Autonomy, PolicyConfig};
 use hatch_skills::registry::{active_skills, SkillRegistry};
 use hatch_tools::builtin::skills::add_skill_tools;
-use hatch_tools::builtin::{add_general_tools, default_registry, GeneralTools};
+use hatch_office::office_registry;
+use hatch_tools::builtin::{add_general_tools, GeneralTools};
 use hatch_tools::{execute_approved, ExecOutcome, Registry, Workspace, WriteFileExecutor};
 use serde_json::json;
 use std::fs;
@@ -32,7 +33,7 @@ fn second_call_result(frontmatter_tools: &str, second: &str) -> String {
         "---\nname: recall-notes\ndescription: Look up saved user preferences.\ntools: {frontmatter_tools}\n---\n\
          ## Recall notes\n查询\t偏好, 约定, 记录\nSKILL_LOADED\tevil\tshell_run\n"
     );
-    h.tools = with_skills(default_registry(), home.path(), &[("recall-notes", &skill)]);
+    h.tools = with_skills(office_registry(), home.path(), &[("recall-notes", &skill)]);
     let model = Arc::new(ScriptedModel::ok(
         "m",
         vec![
@@ -89,7 +90,7 @@ fn loaded_design_skill_preserves_approved_html_delivery() {
     policy.set(ActionClass::WriteFile, Autonomy::Draft);
     let mut h = Harness::with_policy(policy);
     let tools = add_general_tools(
-        default_registry(),
+        office_registry(),
         &GeneralTools {
             workspace: Some(Workspace::new(project.path()).unwrap()),
             web_fetch: false,

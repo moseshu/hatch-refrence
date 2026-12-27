@@ -241,7 +241,7 @@ fn build_task(
         tz: parent.config.tz.name().to_string(),
         workload: ty.workload.as_str().to_string(),
         tools,
-        memory_context: memory_context(parent.db, &spec.task, pc.now, parent.config.recall),
+        memory_context: memory_context(parent.memory_db(), &spec.task, pc.now, parent.config.recall),
         skills: parent.config.skills.clone(),
         home: d.home.clone(),
         workspace: d.workspace.clone(),

@@ -58,3 +58,21 @@ fn correction_target_names_the_server_tool() {
     );
     assert_eq!(exec.correction_target(&json!({"tool": "publish"})), None);
 }
+
+/// Only a reported unknown outcome is one, also when the reply is not marked
+/// as an error, unless it is what a read found. An ordinary error stays an
+/// error, and a claim that nothing happened is not taken over.
+#[test]
+fn an_unknown_outcome_is_read_from_the_structured_content() {
+    let reply = |error: bool, structured: Value| json!({"isError": error, "content": [], "structuredContent": structured});
+    let unmarked = json!({"content": [], "structuredContent": {"outcome": "unknown"}});
+    for (result, write, read) in [
+        (reply(true, json!({"outcome": "unknown"})), true, true),
+        (reply(false, json!({"outcome": "unknown"})), true, false),
+        (unmarked, true, false),
+        (reply(true, json!({"outcome": "not_attempted"})), false, false),
+        (json!({"isError": true, "content": [{"type": "text", "text": "unknown"}]}), false, false),
+    ] {
+        assert_eq!((outcome_unknown(&result, false), outcome_unknown(&result, true)), (write, read), "{result}");
+    }
+}

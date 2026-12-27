@@ -29,7 +29,7 @@ use clap::Subcommand;
 use hatch_agent::{Agent, AgentConfig};
 use hatch_llm::Router;
 use hatch_policy::Gatekeeper;
-use hatch_tools::builtin::{add_general_tools, default_registry};
+use hatch_tools::builtin::add_general_tools;
 use hatch_tools::{ExecutorRegistry, Registry};
 use hatch_transports::{
     executed_deliveries, labels_for_tool_calls, CapabilityManifest, CapabilityStore, ChatStore,
@@ -124,10 +124,10 @@ impl TransportRunner {
     fn build(app: &App, workspace: Option<&Path>) -> Result<Self> {
         let router = app.router(app.default_limits())?;
         let gate = app.policy()?;
-        let executors = app.executors(false)?;
+        let executors = app.executors()?;
         let general = app.general_tools(workspace)?;
         let deleg = crate::commands::chat::delegation(app, general.workspace.as_ref());
-        let mut tools = add_general_tools(default_registry(), &general);
+        let mut tools = add_general_tools(app.base_tools(), &general);
         for t in app.artifact_tools() {
             tools = tools.with(t);
         }

@@ -23,6 +23,7 @@ fn caps_default_when_params_leave_them_zero() {
         react_max_steps: 0,
         react_max_tool_calls: 0,
         react_timeout_secs: 0,
+        may_propose: Default::default(),
     };
     let caps = ReactCaps::from_params(&params);
     assert_eq!((caps.max_steps, caps.max_tool_calls, caps.timeout_secs), (6, 20, 300));

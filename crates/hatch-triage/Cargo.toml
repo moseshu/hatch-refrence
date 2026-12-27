@@ -8,6 +8,9 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+hatch-office.workspace = true
+hatch-scheduler.workspace = true
+hatch-workers.workspace = true
 hatch-core.workspace = true
 hatch-store.workspace = true
 hatch-llm.workspace = true

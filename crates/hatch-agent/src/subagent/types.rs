@@ -23,7 +23,8 @@ use hatch_core::{Error, Result};
 use hatch_llm::Workload;
 use std::path::Path;
 
-/// Tools that only read (files, memory, calendar, mail, web pages).
+/// Tools that only read (files, memory, web pages). The mail and calendar
+/// names exist over fixture worlds only and go when those do.
 pub const READ_ONLY_TOOLS: &[&str] = &[
     "fs_read",
     "fs_list",
@@ -108,7 +109,7 @@ impl TypeRegistry {
             types: vec![
                 builtin(
                     "explore",
-                    "Read-only investigation: read files, search memory/calendar/mail, fetch web pages; change nothing",
+                    "Read-only investigation: read files, search memory and whatever else can be read here, fetch web pages; change nothing",
                     Some(READ_ONLY_TOOLS.to_vec()),
                     12,
                     "You may only read information; change nothing. Report the facts you find together with their sources (file paths, line numbers, URLs).",

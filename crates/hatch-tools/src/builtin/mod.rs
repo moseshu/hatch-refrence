@@ -1,37 +1,38 @@
 //! Built-in tools.
 
-pub mod actions;
 pub mod ask_user;
 pub mod browser;
-pub mod calendar;
 pub mod fs_read;
 pub mod fs_write;
 mod text_draft;
-pub mod mail;
 pub mod memory;
 pub mod schedule;
 pub mod shell;
 pub mod skills;
 pub mod web;
 
-use crate::tool::Registry;
+use crate::tool::{Registry, Tool};
 use chrono::{NaiveDateTime, TimeZone};
 use chrono_tz::Tz;
 use hatch_core::time::{parse_rfc3339, Timestamp};
 use hatch_core::{Error, Result};
 use std::sync::Arc;
 
-/// The default tool set offered to the chat agent.
+/// The tools every turn has. None reads or changes an outside account:
+/// those come from the MCP servers the user enables.
 pub fn default_registry() -> Registry {
-    Registry::new()
+    default_registry_with(vec![])
+}
+
+/// The default tools with `extra` ones listed after the memory tools.
+pub fn default_registry_with(extra: Vec<Arc<dyn Tool>>) -> Registry {
+    let base = Registry::new()
         .with(Arc::new(memory::MemorySearch))
         .with(Arc::new(memory::MemoryAdd))
-        .with(Arc::new(memory::MemoryExplain))
-        .with(Arc::new(calendar::CalendarList))
-        .with(Arc::new(calendar::CalendarFreeSlots))
-        .with(Arc::new(mail::MailSearch))
-        .with(Arc::new(actions::ProposeEmail))
-        .with(Arc::new(actions::ProposeEvent))
+        .with(Arc::new(memory::MemoryExplain));
+    extra
+        .into_iter()
+        .fold(base, Registry::with)
         .with(Arc::new(schedule::ScheduleCreate))
         .with(Arc::new(schedule::ScheduleList))
         .with(Arc::new(schedule::ScheduleDelete))

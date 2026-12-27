@@ -69,37 +69,14 @@ pub fn run(home: Option<&Path>) -> Result<()> {
             .unwrap_or_else(|| "不限".into())
     );
 
-    let mc = &app.config.mail;
-    println!("\n邮件：");
-    println!(
-        "   来源 {}  IMAP {}:{}  SMTP {}:{}  账号 {}",
-        mc.source,
-        mc.imap_host,
-        mc.imap_port,
-        mc.smtp_host,
-        mc.smtp_port,
-        if mc.username.is_empty() {
-            "(未配置)"
-        } else {
-            &mc.username
+    let text = std::fs::read_to_string(app.home.join("config.toml")).unwrap_or_default();
+    let retired = crate::config::retired_sections(&text);
+    if !retired.is_empty() {
+        println!("\n不再使用的配置：");
+        for section in retired {
+            println!("   ⚠ [{section}] 已不起作用：外部账户改由 MCP 连接器提供（默认关闭），见示例配置的 [[mcp_servers]]");
         }
-    );
-    let pw = std::env::var(&mc.password_env)
-        .map(|v| !v.is_empty())
-        .unwrap_or(false);
-    println!(
-        "   {} 授权码环境变量 {}",
-        mark(pw || mc.source == "fixture"),
-        mc.password_env
-    );
-    println!(
-        "   发信方式：{}",
-        if mc.sender == "smtp" {
-            "SMTP 真实发送（仍需逐封审批或常设授权）".to_string()
-        } else {
-            format!("仅写入 outbox：{}", app.outbox_dir().display())
-        }
-    );
+    }
 
     println!("\n工作区与沙箱：");
     match app.workspace(None) {
@@ -249,9 +226,6 @@ pub fn run(home: Option<&Path>) -> Result<()> {
     println!("   ➖ 支付：未接入（payment 只建议、不执行；调用即拒绝，见 docs/SECURITY.md §9i）");
     println!("   ➖ 其它应用：除已安装连接器与 pipe 参考传输外，未接入真实服务（微信/飞书/Telegram 等按需新增连接器/传输，见 docs/ARCHITECTURE.md §7）");
 
-    println!("\nCalDAV 同步：");
-    caldav_check(&app);
-
     println!("\n数据库：");
     for t in Db::tables() {
         if matches!(*t, "meta" | "audit") {
@@ -321,7 +295,7 @@ pub fn run(home: Option<&Path>) -> Result<()> {
         _ => println!("   ➖ daemon 未运行（`hatch daemon run`）；任务只在 daemon 运行时触发"),
     }
     if crate::sched::router_factory(&app).is_none() {
-        println!("   ⚠ 没有配置模型：简报只列出事项原文，triage_sync 会失败");
+        println!("   ⚠ 没有配置模型：简报只列出事项原文");
     }
     let jobs = hatch_scheduler::JobStore::new(&app.db).list()?;
     if jobs.is_empty() {
@@ -338,53 +312,6 @@ pub fn run(home: Option<&Path>) -> Result<()> {
         );
     }
     Ok(())
-}
-
-/// `hatch doctor` 的 CalDAV 一节：只检查配置与可达性，不同步、不写库。
-fn caldav_check(app: &App) {
-    let Some(settings) = app.config.caldav_settings() else {
-        println!("   ➖ 未配置 [caldav] server_url（不同步；见 config/hatch.example.toml）");
-        return;
-    };
-    println!(
-        "   服务器 {}  账号 {}  token_ref={}（只存名字，值在 vault 里）",
-        settings.server_url,
-        if settings.username.is_empty() {
-            "（未填）"
-        } else {
-            &settings.username
-        },
-        settings.token_ref
-    );
-    match hatch_vault::VaultClient::start(&app.home) {
-        Err(e) => println!("   ❌ vault helper 启动失败，无法检查 token：{e}"),
-        Ok(vc) => {
-            match vc.list_names() {
-                Ok(names) if names.iter().any(|n| n == &settings.token_ref) => {
-                    println!("   ✅ vault 里有 token `{}`", settings.token_ref)
-                }
-                Ok(_) => println!(
-                    "   ❌ vault 里没有 token `{}`（`hatch vault set {}` 先存一个假的/真的 token；同步会失败）",
-                    settings.token_ref, settings.token_ref
-                ),
-                Err(e) => println!("   ❌ vault token 列表读取失败：{e}"),
-            }
-            let http = hatch_connectors::caldav::VaultHttp::new(vc, settings.token_ref.clone());
-            match hatch_connectors::caldav::CaldavClient::new(&settings.server_url, Box::new(http))
-            {
-                Err(e) => println!("   ❌ 服务器 URL 无效：{e}"),
-                Ok(client) => match client.probe() {
-                    Ok(status) if (200..300).contains(&status) || status == 207 => {
-                        println!("   ✅ 服务器可达（PROPFIND Depth 0 → HTTP {status}；只是探活，没有同步）")
-                    }
-                    Ok(status) => {
-                        println!("   ❌ 服务器返回 HTTP {status}（401 = token 或账号不对，404 = URL 不对）")
-                    }
-                    Err(e) => println!("   ❌ 服务器不可达：{e}"),
-                },
-            }
-        }
-    }
 }
 
 /// Find Chromium and, when the browser tools are enabled, start it once in a

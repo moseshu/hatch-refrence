@@ -4,7 +4,7 @@ use super::{Outcome, Task};
 use crate::checks::{self, Evidence, TextFiles, Verdict};
 use crate::report::Check;
 use hatch_policy::ApprovalStatus;
-use hatch_tools::executors::{EmailPayload, EventPayload};
+use hatch_office::{EmailPayload, EventPayload};
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};

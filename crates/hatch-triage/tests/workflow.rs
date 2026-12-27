@@ -8,7 +8,8 @@ use hatch_llm::scripted::FnModel;
 use hatch_llm::{ChatResponse, LlmError, Router, Workload};
 use hatch_policy::{ApprovalQueue, ApprovalStatus, AttentionPolicy, Gatekeeper, PolicyConfig};
 use hatch_store::Db;
-use hatch_tools::{CreateEventExecutor, ExecutorRegistry, SendEmailExecutor};
+use hatch_office::{CreateEventExecutor, SendEmailExecutor};
+use hatch_tools::ExecutorRegistry;
 use hatch_triage::{TriageConfig, TriageWorkflow};
 use std::sync::Arc;
 
@@ -240,4 +241,80 @@ fn a_run_whose_model_failed_says_what_is_missing() {
 
     // The next run gets to them, and nothing is missing any more.
     assert!(run(&Router::single(model())).gaps().is_empty());
+}
+
+/// A run that only reads sorts the mail and proposes nothing. What a mail
+/// asks for is not lost: the next full run over the account proposes it, and
+/// a run over another account leaves it alone.
+#[test]
+fn a_read_only_run_proposes_nothing_and_leaves_that_to_a_full_one() {
+    let db = Db::open_in_memory().unwrap();
+    let exec = ExecutorRegistry::new();
+    let gate = Gatekeeper::new(PolicyConfig::default());
+    let router = Router::single(model());
+    let wf = TriageWorkflow {
+        db: &db,
+        router: &router,
+        gate: &gate,
+        executors: &exec,
+        attention: AttentionPolicy::default(),
+        config: TriageConfig::default(),
+    };
+    let now = parse_rfc3339("2026-11-03T02:00:00Z").unwrap();
+    // One asks for a reply and a free time slot, one for nothing.
+    let mails = vec![
+        mail(1, "li@corp.example", "周三评审", "周三下午三点评审可以吗？"),
+        mail(2, "news@weekly.example", "本周精选", "订阅内容"),
+    ];
+    let mut inbox = FixtureMailbox::new("me", mails);
+    let approvals = || ApprovalQueue::new(&db).list(None).unwrap();
+
+    let r = wf.run_read_only(&mut inbox, &now).unwrap();
+    assert_eq!((r.processed, r.model_calls), (2, 2), "只分类，不起草");
+    assert!(approvals().is_empty() && r.approvals_queued.is_empty());
+    let again = wf.run_read_only(&mut inbox, &now).unwrap();
+    assert_eq!((again.processed, router.totals().calls), (0, 2));
+
+    wf.run(&mut FixtureMailbox::new("other", vec![]), &now).unwrap();
+    assert!(approvals().is_empty(), "别的账户的邮件不归这次分诊");
+
+    let full = wf.run(&mut inbox, &now).unwrap();
+    assert_eq!((full.processed, router.totals().calls), (1, 3), "分类不重做，只起草一次");
+    let mut kinds: Vec<String> = approvals().into_iter().map(|a| a.kind).collect();
+    kinds.sort();
+    assert_eq!(kinds, ["create_event", "send_email"]);
+    assert_eq!(wf.run(&mut inbox, &now).unwrap().processed, 0);
+}
+
+/// A mail that could not be stored is fetched again: the cursor stays before
+/// it, however many came after it.
+#[test]
+fn the_cursor_does_not_pass_a_mail_that_was_not_stored() {
+    let db = Db::open_in_memory().unwrap();
+    db.conn()
+        .execute_batch(
+            "CREATE TRIGGER refuse BEFORE INSERT ON mail_messages WHEN NEW.subject = 'second'
+             BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+        )
+        .unwrap();
+    let router = Router::single(model());
+    let wf = TriageWorkflow {
+        db: &db,
+        router: &router,
+        gate: &Gatekeeper::new(PolicyConfig::default()),
+        executors: &ExecutorRegistry::new(),
+        attention: AttentionPolicy::default(),
+        config: TriageConfig { user_email: "alex@corp.example".into(), ..Default::default() },
+    };
+    let mails = ["first", "second", "third"]
+        .iter()
+        .zip(1..)
+        .map(|(subject, uid)| mail(uid, "news@weekly.example", subject, "b"))
+        .collect();
+    let mut source = FixtureMailbox::new("alex@corp.example", mails);
+    let now = parse_rfc3339("2026-11-03T02:00:00Z").unwrap();
+    let r = wf.run(&mut source, &now).unwrap();
+    assert_eq!((r.new_mails, r.errors.len()), (1, 1), "{:?}", r.errors);
+    db.conn().execute_batch("DROP TRIGGER refuse").unwrap();
+    assert_eq!(wf.run(&mut source, &now).unwrap().new_mails, 2);
 }

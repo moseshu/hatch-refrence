@@ -281,3 +281,23 @@ fn scheduled_run_delivers_report() {
     assert!(out[0].content.contains("记忆提炼报告") && out[0].content.contains("回复邮件请用中文"));
     assert_eq!(db.meta(&watermark_key(&id)).unwrap().as_deref(), Some("3"));
 }
+
+/// What was said in a task over a fixture world is not about the user.
+#[test]
+fn a_fixture_tasks_session_teaches_nothing() {
+    let (db, id) = seed_db();
+    let found = |identity: &str| {
+        db.conn().execute("UPDATE tasks SET run_identity = ?1", [identity]).unwrap();
+        extract::sessions_with_new(&db, &|_| 0).unwrap().len()
+    };
+    db.conn()
+        .execute_batch(
+            "UPDATE sessions SET title = 'task:tsk_1';
+             INSERT INTO tasks(id, kind, title, owner, status, last_heartbeat, created_at, updated_at)
+                 VALUES('tsk_1', 'react', 't', 'chat', 'done', '', '', '');",
+        )
+        .unwrap();
+    assert_eq!(found("fixture:/worlds/a"), 0);
+    assert_eq!(found("server:"), 1);
+    assert_eq!(id, "ses_x");
+}

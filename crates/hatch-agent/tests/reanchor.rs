@@ -16,7 +16,8 @@ use hatch_plan::{
 };
 use hatch_policy::{ApprovalQueue, Gatekeeper, PolicyConfig};
 use hatch_store::Db;
-use hatch_tools::{builtin::default_registry, execute_approved, ExecOutcome, ExecutorRegistry};
+use hatch_office::office_registry;
+use hatch_tools::{execute_approved, ExecOutcome, ExecutorRegistry};
 use serde_json::json;
 use std::sync::Arc;
 
@@ -108,7 +109,7 @@ fn bound_turn_hides_and_refuses_delegation_but_can_pause_and_cancel() {
                 .unwrap();
         }
         let gate = Gatekeeper::new(PolicyConfig::default());
-        let tools = default_registry();
+        let tools = office_registry();
         let registry = Arc::new(ChildRegistry::new(db.clone()));
         let session = SessionStore::new(&db).create("t", &now).unwrap();
         let parent = format!("session:{session}");
@@ -225,7 +226,7 @@ fn only_a_turn_that_names_no_plan_allows_delegation() {
         .unwrap();
     assert_eq!(draft.status, PlanStatus::Draft);
     let gate = Gatekeeper::new(PolicyConfig::default());
-    let tools = default_registry();
+    let tools = office_registry();
 
     for plan_id in [None, Some("plan_missing".into()), Some(draft.id)] {
         let (router, seen) = common::model(|req| {
@@ -296,7 +297,7 @@ fn anchor_appears_on_anchor_steps_only() {
     ));
     let router = Router::single(model.clone());
     let gate = Gatekeeper::new(PolicyConfig::default());
-    let tools = default_registry();
+    let tools = office_registry();
     let a = agent(&db, &router, &exec, &gate, &tools, Some(plan.id.clone()));
     let s = SessionStore::new(&db).create("t", &now).unwrap();
     let r = a.run_turn(&s, "按计划整理", &now).unwrap();
@@ -334,7 +335,7 @@ fn off_plan_write_stops_and_flags_reapproval() {
     ));
     let router = Router::single(model);
     let gate = Gatekeeper::new(PolicyConfig::default());
-    let tools = default_registry();
+    let tools = office_registry();
     let a = agent(&db, &router, &exec, &gate, &tools, Some(plan.id.clone()));
     let s = SessionStore::new(&db).create("t", &now).unwrap();
     let r = a.run_turn(&s, "按计划整理", &now).unwrap();
@@ -371,7 +372,7 @@ fn two_consecutive_off_plan_reads_stop() {
     ));
     let router = Router::single(model);
     let gate = Gatekeeper::new(PolicyConfig::default());
-    let tools = default_registry();
+    let tools = office_registry();
     let a = agent(&db, &router, &exec, &gate, &tools, Some(plan.id.clone()));
     let s = SessionStore::new(&db).create("t", &now).unwrap();
     let r = a.run_turn(&s, "按计划整理", &now).unwrap();
@@ -392,7 +393,7 @@ fn unbound_and_inactive_plans_run_as_before() {
     let now = now();
     let plan = approved_plan(&db, &exec, &now);
     let gate = Gatekeeper::new(PolicyConfig::default());
-    let tools = default_registry();
+    let tools = office_registry();
     // No plan bound: an off-plan write is nobody's drift to flag.
     let model = Arc::new(ScriptedModel::ok(
         "m",

@@ -8,7 +8,7 @@
 //! the tool context; when the caller does not know it, only the
 //! address is hidden and the name passes through.
 
-use crate::tool::{arg_opt_str, arg_u64, Tool, ToolContext, ToolOutput};
+use hatch_tools::tool::{arg_opt_str, arg_u64, Tool, ToolContext, ToolOutput};
 use hatch_connectors::MailRepo;
 use hatch_core::desensitize::AddressMapper;
 use hatch_core::time::fmt_local;
@@ -32,7 +32,7 @@ fn mapper_for_tool(db: &hatch_store::Db, owner_addr: &str, owner_name: &str) -> 
             contacts.push((p.email, p.name));
         }
     }
-    if let Ok(parts) = MailRepo::new(db).participants() {
+    if let Ok(parts) = MailRepo::new(db).participants(owner_addr) {
         contacts.extend(parts);
     }
     AddressMapper::build(owner_addr, owner_name, &contacts)
@@ -56,9 +56,11 @@ impl Tool for MailSearch {
     }
 
     fn call(&self, args: &Value, ctx: &ToolContext) -> Result<ToolOutput> {
+        // The mail of the account this turn works as, and no other's.
         let limit = arg_u64(args, "limit", 5).clamp(1, 20) as usize;
         let repo = MailRepo::new(ctx.db);
         let result = repo.search_keywords(
+            &ctx.user_email,
             arg_opt_str(args, "query").unwrap_or_default(),
             arg_opt_str(args, "from"),
             limit,
@@ -83,7 +85,7 @@ impl Tool for MailSearch {
                 .map(|t| fmt_local(&t, &ctx.tz))
                 .unwrap_or_default();
             // Head+tail: conclusions and sign-offs sit at the end.
-            let body = crate::ws_exec::cap_head_tail(&hatch_core::secrets::redact(&m.body), 800);
+            let body = hatch_tools::ws_exec::cap_head_tail(&hatch_core::secrets::redact(&m.body), 800);
             let body = mapper.forward_with(&body, Some(&m.from_addr));
             let (name, addr) = mapper
                 .code_for(&m.from_addr)
@@ -103,5 +105,5 @@ impl Tool for MailSearch {
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/builtin/mail.rs"]
+#[path = "../../tests/unit/mail.rs"]
 mod tests;

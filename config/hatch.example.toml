@@ -127,6 +127,11 @@ load = []
 # # 确认后才提供给助手。设为 true 表示预先信任该服务器首次列出的工具；
 # # 之后定义变化、删除后重现或服务器启动方式变化，仍会停用待复核。
 # trust_new_tools = false
+# # 你确认只读取、不改动任何东西的工具。再次调用会重新读取；没列出的工具，
+# # 相同的调用不会重复执行。是否只读以这里为准，不看服务器自己的说法；
+# # 列在这里不会免去审批。增删一个工具后，那个工具要用 `hatch mcp review` /
+# # `hatch mcp trust` 重新确认，之前给它的审批和授权作废，其他工具不受影响。
+# read_only_tools = ["read_file", "list_directory"]
 # [[mcp_servers]]
 # name = "remote"
 # transport = "http"
@@ -134,6 +139,31 @@ load = []
 # headers = ["X_REMOTE_KEY"]
 # token_ref = "remote-token"
 # timeout_secs = 30
+# enabled = false
+#
+# 邮件和日历也是 MCP 服务器，hatch 本身不读写它们。需要时去掉下面的注释并改
+# enabled = true；先只读，确认后再加 --allow-send / --allow-write。
+# 邮箱（IMAP/SMTP）。126/163：网页版 设置 → POP3/SMTP/IMAP → 开启服务，生成
+# “授权码”（不是登录密码），用 `hatch vault set mail` 存入。
+# [[mcp_servers]]
+# name = "mail"
+# command = "hatch-mail-mcp"
+# args = ["--account", "you@126.com", "--imap-host", "imap.126.com"]
+# # 发信：再加 "--allow-send", "--smtp-host", "smtp.126.com"
+# token_ref = "mail"
+# timeout_secs = 180
+# read_only_tools = ["search_mail", "read_mail"]
+# enabled = false
+# 本机日历。`hatch-calendar-mcp import <文件.ics>` 导入，
+# `hatch-calendar-mcp sync --url https://... --username ...` 与 CalDAV 同步。
+# [[mcp_servers]]
+# name = "calendar"
+# command = "hatch-calendar-mcp"
+# args = []                 # 新建日程：加 "--allow-write"
+# # Google 日历：加 "--provider", "google", "--account", "you@example.com"；
+# # 每次读写前都会核对实际登录的账号，不一致就不执行
+# timeout_secs = 60
+# read_only_tools = ["list_events", "free_slots"]
 # enabled = false
 
 # ---------------------------------------------------------------- 连接器
@@ -201,23 +231,6 @@ tick_secs = 60            # 检查一次到期任务的间隔（秒）
 grace_minutes = 10        # 晚于计划时间不超过这么多分钟仍算准时；更晚的算"错过"
 max_calls_per_job = 60    # 每次任务运行最多调用模型的次数（每次运行单独计算）
 
-# ---------------------------------------------------------------- 邮件
-# 126/163 邮箱：网页版 设置 → POP3/SMTP/IMAP → 开启 IMAP/SMTP 服务，生成“授权码”，
-# 然后 export HATCH_MAIL_PASSWORD=<授权码>。授权码不是登录密码。
-[mail]
-source = "imap"            # imap | fixture
-imap_host = "imap.126.com"
-imap_port = 993
-smtp_host = "smtp.126.com"
-smtp_port = 465
-username = "you@126.com"
-password_env = "HATCH_MAIL_PASSWORD"
-mailbox = "INBOX"
-sender = "outbox"          # outbox（默认，只把邮件写成 .eml 文件，不真正发送）| smtp（真实发送，仍需逐封审批或常设授权）
-outbox_dir = "outbox"
-fixture_path = ""
-fetch_limit = 50
-
 # ---------------------------------------------------------------- 打扰预算
 [attention]
 quiet_start = 22
@@ -227,7 +240,7 @@ daily_budget = 5
 # ---------------------------------------------------------------- 自主度（可选）
 # 取值 suggest | draft | act_notify | silent。不可逆动作（发送、删除）最高只能到 draft，支付只能 suggest。
 [policy]
-write_calendar = "draft"
+write_schedule = "draft"
 
 # ---------------------------------------------------------------- 多通道传输
 # 只有 pipe 参考传输：本地文件模拟一个聊天应用（收件箱 JSON → agent 回合 →
@@ -237,20 +250,6 @@ write_calendar = "draft"
 [transports]
 # pipe_inbox_dir = ""   # 默认 $HATCH_HOME/transports/pipe/inbox
 # pipe_outbox_dir = ""  # 默认 $HATCH_HOME/transports/pipe/outbox
-
-# ---------------------------------------------------------------- CalDAV 双向同步
-# 服务器 URL + 用户名是明文配置；凭据只存 vault 里的 token 名字
-# （`hatch vault set caldav`），绝不在配置文件里写 token 值。
-# 同步规则：冲突时服务器版本获胜，本地版本记在冲突记录里，需
-# `hatch calendar resolve <uid> --keep local` 明确批准才会推送。
-# allow_http 只用于本地 mock 服务器（127.0.0.1/localhost），真实
-# 服务器必须用 https://。
-# [caldav]
-# server_url = "https://caldav.example.com/"
-# username = "you@example.com"
-# token_ref = "caldav"
-# calendar_url = ""   # 空 = PROPFIND 自动发现日历集合
-# allow_http = false
 
 # ---------------------------------------------------------------- 每日动态（feed）
 # 一个提示词驱动整个 feed；留空用内置默认提示词。动态每天由 daily-feed

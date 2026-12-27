@@ -8,7 +8,8 @@ use hatch_llm::scripted::FnModel;
 use hatch_llm::{ChatRequest, ChatResponse, Role, Router, ToolCall};
 use hatch_policy::{Gatekeeper, PolicyConfig};
 use hatch_store::Db;
-use hatch_tools::{ExecutorRegistry, SendEmailExecutor};
+use hatch_office::SendEmailExecutor;
+use hatch_tools::ExecutorRegistry;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -226,7 +227,7 @@ pub fn wait_not_state(pid: u32, want: &str) -> bool {
 /// An agent wired to the async process delegation config.
 #[allow(dead_code)]
 pub fn agent<'a>(e: &'a Env, router: &'a Router, registry: &'a Arc<ChildRegistry>, timeout_secs: u64) -> hatch_agent::Agent<'a> {
-    let tools = hatch_tools::builtin::default_registry();
+    let tools = hatch_office::office_registry();
     // `tools` must outlive the agent: leak it for the test (process-local).
     let tools: &'static _ = Box::leak(Box::new(tools));
     hatch_agent::Agent {

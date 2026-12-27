@@ -1,4 +1,4 @@
-//! `hatch` — a personal agent assistant for mail and calendar.
+//! `hatch` — a personal agent assistant.
 
 mod api;
 mod app;
@@ -14,7 +14,7 @@ use std::path::PathBuf;
 #[command(
     name = "hatch",
     version,
-    about = "hatch — 个人 Agent 助手（邮件与日程、记忆、工具、浏览器、子代理、定时任务、技能、MCP、审批）"
+    about = "hatch — 个人 Agent 助手（记忆、工具、浏览器、子代理、定时任务、技能、MCP、审批）"
 )]
 struct Cli {
     /// 数据目录（默认 $HATCH_HOME 或 ~/.hatch）
@@ -32,11 +32,6 @@ enum Cmd {
     Init {
         #[arg(long)]
         force: bool,
-    },
-    /// 邮件 + 日程分诊
-    Triage {
-        #[command(subcommand)]
-        cmd: commands::triage::TriageCmd,
     },
     /// 审批队列
     Approvals {
@@ -57,11 +52,6 @@ enum Cmd {
     Memory {
         #[command(subcommand)]
         cmd: commands::memory::MemoryCmd,
-    },
-    /// 日历
-    Calendar {
-        #[command(subcommand)]
-        cmd: commands::calendar::CalendarCmd,
     },
     /// 交互式对话（Ctrl-C 停止当前任务，连按两次退出）
     Chat {
@@ -381,12 +371,10 @@ fn main() {
     let home = cli.home.as_deref();
     let result = match cli.cmd {
         Cmd::Init { force } => commands::init::run(home, force),
-        Cmd::Triage { cmd } => commands::triage::run(home, cmd),
         Cmd::Approvals { cmd } => commands::approvals::run(home, cmd),
         Cmd::Questions { cmd } => commands::questions::run(home, cmd),
         Cmd::Grants { cmd } => commands::grants::run(home, cmd),
         Cmd::Memory { cmd } => commands::memory::run(home, cmd),
-        Cmd::Calendar { cmd } => commands::calendar::run(home, cmd),
         Cmd::Chat {
             session,
             workspace,

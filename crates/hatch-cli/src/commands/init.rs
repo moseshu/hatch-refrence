@@ -20,10 +20,9 @@ pub fn run(home: Option<&Path>, force: bool) -> Result<()> {
     println!("  配置：{}", cfg.display());
     println!("  数据库：{}", dir.join("hatch.db").display());
     println!("\n下一步：");
-    println!("  1. 编辑配置中的 [user] 与 [mail]，并设置模型 API key 的环境变量（或 HATCH_LLM_BASE_URL / HATCH_LLM_MODEL / HATCH_LLM_API_KEY）");
-    println!("  2. 126/163 邮箱需在网页版开启 IMAP/SMTP 并生成授权码：export HATCH_MAIL_PASSWORD=<授权码>");
-    println!("  3. hatch doctor   # 自检");
-    println!("  4. hatch triage run --dry-run   # 首次建议 dry-run：任何外发只写入 outbox 目录");
+    println!("  1. 编辑配置中的 [user]，并设置模型 API key 的环境变量（或 HATCH_LLM_BASE_URL / HATCH_LLM_MODEL / HATCH_LLM_API_KEY）");
+    println!("  2. hatch doctor   # 自检");
+    println!("  3. hatch chat     # 开始对话；外部账户通过 MCP 连接器提供，默认全部关闭");
     if !created.is_empty() {
         println!(
             "\n已创建默认定时任务（全部处于停用状态）：{}",

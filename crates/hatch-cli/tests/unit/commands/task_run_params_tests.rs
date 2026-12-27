@@ -44,8 +44,7 @@ mod tests {
     #[test]
     fn validation_mirrors_cli_run_flags() {
         let (_dir, world) = world_dir();
-        // Unknown kind, unknown source, gmail without a user, a
-        // gmail_max outside 1..=20, and a fixture run without a
+        // Unknown kind, unknown source and a fixed flow without a
         // world are all refused — the same refusals as `task run`.
         let mut bad = body(&world);
         bad["kind"] = json!("nope");
@@ -53,47 +52,31 @@ mod tests {
         let mut bad = body(&world);
         bad["source"] = json!("nope");
         assert!(RunParams::from_create_body(&bad).is_err());
-        let mut bad = body(&world);
-        bad["source"] = json!("gmail");
-        assert!(RunParams::from_create_body(&bad).is_err());
+        // An account is reached over MCP: no task has one for its source.
         let mut bad = body(&world);
         bad["source"] = json!("gmail");
         bad["gmail_user"] = json!("user@example.com");
-        bad["gmail_max"] = json!(21);
-        assert!(RunParams::from_create_body(&bad).is_err());
+        let refused = RunParams::from_create_body(&bad).unwrap_err().to_string();
+        assert!(refused.contains("MCP"), "{refused}");
         let mut bad = body(&world);
         bad.as_object_mut().unwrap().remove("world");
         assert!(RunParams::from_create_body(&bad).is_err());
-        // A gmail invite needs its three fields.
-        let mut bad = body(&world);
-        bad["kind"] = json!("meeting-invite");
-        bad["source"] = json!("gmail");
-        bad["gmail_user"] = json!("user@example.com");
-        bad.as_object_mut().unwrap().remove("world");
-        assert!(RunParams::from_create_body(&bad).is_err());
-        bad["invite"] = json!({
-            "event_title": "会",
-            "event_start": "2026-11-16 10:00",
-            "attendee_email": "a@example.com",
-        });
-        assert!(RunParams::from_create_body(&bad).is_ok());
     }
 
+    /// A row from a version that ran tasks over a mail account loads, and
+    /// hashes as it did: the same submission still finds its task.
     #[test]
-    fn gmail_run_fills_cli_defaults() {
-        let (_dir, world) = world_dir();
-        let mut b = body(&world);
-        b["kind"] = json!("meeting-brief");
-        b["source"] = json!("gmail");
-        b["gmail_user"] = json!("user@example.com");
-        b.as_object_mut().unwrap().remove("world");
-        // No explicit title: the gmail default applies.
-        b.as_object_mut().unwrap().remove("title");
-        let p = RunParams::from_create_body(&b).unwrap();
-        let run = p.to_gmail_run().unwrap();
-        assert_eq!(run.user_email, "user@example.com");
-        assert_eq!(run.user_name, "user@example.com");
-        assert_eq!(run.title, "简报：最近邮件");
-        assert_eq!(run.prompt, None, "没有给出的指令不由默认值顶替");
+    fn a_row_recorded_over_a_mail_account_still_reads() {
+        let row = json!({
+            "version": 1, "kind": "meeting-invite", "source": "gmail", "title": "会议邀请",
+            "prompt": "只列日期", "timezone": "Europe/Berlin", "gmail_query": "label:project",
+            "gmail_max": 5, "gmail_user": "user@example.com", "gmail_name": "User",
+            "invite": {"event_title": "会", "event_start": "2026-11-16 10:00",
+                       "attendee_email": "a@example.com", "create_event": true},
+            "max_model_calls": 0, "lease_ttl_secs": 0, "mode": "fixed-flow", "driver": "live",
+            "react_max_steps": 0, "react_max_tool_calls": 0, "react_timeout_secs": 0,
+        });
+        let params: RunParams = serde_json::from_value(row.clone()).unwrap();
+        assert_eq!(params.to_canonical_json().unwrap(), serde_json::to_string(&row).unwrap());
     }
 }

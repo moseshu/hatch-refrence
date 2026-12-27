@@ -17,7 +17,7 @@ use hatch_agent::{AgentConfig, StopReason};
 use hatch_llm::scripted::ScriptedModel;
 use hatch_llm::{ChatResponse, Role, Router};
 use hatch_policy::{ActionClass, Autonomy, PolicyConfig};
-use hatch_tools::builtin::default_registry;
+use hatch_office::office_registry;
 use hatch_tools::{Tool, ToolContext, ToolOutput};
 use serde_json::json;
 use std::sync::{Arc, Mutex};
@@ -106,7 +106,7 @@ fn harness() -> Harness {
     let mut policy = PolicyConfig::default();
     policy.set(ActionClass::WriteCalendar, Autonomy::ActNotify);
     let mut h = Harness::with_policy(policy);
-    h.tools = default_registry().with(Arc::new(DirectEvent::default())).with(Arc::new(CalendarRead));
+    h.tools = office_registry().with(Arc::new(DirectEvent::default())).with(Arc::new(CalendarRead));
     h
 }
 
@@ -167,6 +167,26 @@ fn blocked_answer_is_terminal_without_remediation() {
     );
     assert_eq!(model.requests().len(), 2, "model got no second chance");
     assert_eq!(remediation_notes(&model), 0);
+}
+
+/// A pending proposal must not let through what is claimed of an action that
+/// ran and was not verified: that text is not handed to anyone.
+#[test]
+fn an_unverified_action_keeps_the_text_back_beside_a_pending_one() {
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mail = || call("m", "propose_email", json!({"to": ["sam@corp.example"], "subject": "周会", "body": "见日历"}));
+    for (first, kept) in [(None, true), (Some(call("d", "direct_event", json!({"title": "周会"}))), false)] {
+        let h = harness();
+        let calls = first.into_iter().chain([mail()]).collect();
+        let model = Arc::new(ScriptedModel::ok(
+            "m",
+            vec![ChatResponse::calls(calls), ChatResponse::text("周会建好了。")],
+        ));
+        let r = run(&h, model, config(false));
+        assert_eq!(r.stop, StopReason::Answered, "{:?}", r.answer);
+        assert!(r.answer.as_deref().unwrap().contains("等待审批"), "{:?}", r.answer);
+        assert_eq!(r.withheld.is_some(), kept, "{:?}", r.withheld);
+    }
 }
 
 /// Opt-in path: the missing-evidence list goes back once, the model
@@ -729,7 +749,7 @@ fn accepted_history_does_not_block_later_turn() {
 fn refused_bridged_write_leaves_no_executed_record() {
     let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut h = Harness::new();
-    h.tools = default_registry().with(Arc::new(DirectEvent::default())).with(Arc::new(CalendarRead));
+    h.tools = office_registry().with(Arc::new(DirectEvent::default())).with(Arc::new(CalendarRead));
     let args = json!({"title": "周会", "start": "2026-12-18 10:00"});
     let model = Arc::new(ScriptedModel::ok("m", vec![
         ChatResponse::calls(vec![call("1", "use_tool", json!({
@@ -827,7 +847,7 @@ fn successful_write_retry_blocks_duplicates_across_call_paths() {
     for paths in [[false; 3], [true; 3], [false, true, false], [true, false, true]] {
         let mut h = harness();
         let attempts = Arc::new(AtomicUsize::new(0));
-        h.tools = default_registry().with(Arc::new(DirectEvent {
+        h.tools = office_registry().with(Arc::new(DirectEvent {
             fail_once: Some(attempts.clone()),
         }));
         let mut script = Vec::new();
@@ -1267,8 +1287,7 @@ fn verified_failure_of_direct_effect_does_not_block_later_unrelated_turns() {
         .reports(&format!("chat:{sid}"))
         .unwrap()
         .into_iter()
-        .filter(|r| r.step_id.starts_with("direct:"))
-        .last()
+        .rfind(|r| r.step_id.starts_with("direct:"))
         .expect("direct effect conclusion persisted");
     assert_eq!(
         settled.verdict,

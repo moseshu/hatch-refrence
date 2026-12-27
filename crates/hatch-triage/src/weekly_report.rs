@@ -19,7 +19,7 @@ use hatch_policy::AttentionPolicy;
 use hatch_scheduler::{JobContext, JobHandler, JobOutcome};
 use hatch_store::{params, rusqlite, Db, DbResultExt};
 
-use crate::{deliver, make_router, RouterFactory, WorkerOutputs};
+use hatch_workers::{deliver, make_router, RouterFactory, WorkerOutputs};
 
 /// Scheduler job kind and ledger task kind for the weekly report.
 pub const KIND: &str = "weekly_report";
@@ -33,7 +33,6 @@ pub struct WeeklyReportWorker {
     pub router: Option<RouterFactory>,
     pub attention: AttentionPolicy,
     pub user_name: String,
-    pub mail_configured: bool,
 }
 
 pub struct Generated {
@@ -151,15 +150,13 @@ impl WeeklyReportWorker {
         let (week, week_label, week_start, week_end) = week_of(now, tz);
         let since = *now - Duration::days(MAIL_WINDOW_DAYS);
         let mail = mails(db, &since)?;
-        let cal = CalendarRepo::new(db);
-        let this_week = cal.between(&week_start, &week_end)?;
-        let next_week = cal.between(&week_end, &(week_end + Duration::days(7)))?;
+        let calendar = CalendarRepo::new(db);
+        let this_week = calendar.between(&week_start, &week_end)?;
+        let next_week = calendar.between(&week_end, &(week_end + Duration::days(7)))?;
         let done = tasks_done(db, &since, now)?;
 
         let mut gaps: Vec<String> = Vec::new();
-        if !self.mail_configured {
-            gaps.push("邮件：没有配置邮箱来源，周报不包含邮件。".into());
-        } else if mail.is_empty() {
+        if mail.is_empty() {
             gaps.push("邮件：过去 7 天没有已分诊的邮件。".into());
         }
         if this_week.is_empty() && next_week.is_empty() {
@@ -231,7 +228,7 @@ impl WeeklyReportWorker {
             }
             // Record the call cost even when the summary failed: the
             // tokens were still spent.
-            let _ = crate::record_usage(db, &router, now);
+            let _ = hatch_workers::record_usage(db, &router, now);
         }
 
         if !gaps.is_empty() {

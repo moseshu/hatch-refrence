@@ -43,7 +43,10 @@ fn engine_registers_agent_prompt_and_kinds_match() {
     assert!(engine.kinds().contains(&PROMPT_KIND.to_string()));
     let mut registered = engine.kinds();
     registered.sort();
+    // The retired kinds run, to say so, but no new job can have one.
+    assert!(RETIRED_KINDS.iter().all(|k| !job_kinds().contains(&k.to_string())));
     let mut listed = job_kinds();
+    listed.extend(RETIRED_KINDS.iter().map(|k| k.to_string()));
     listed.sort();
     assert_eq!(registered, listed);
 }
@@ -64,15 +67,19 @@ fn agent_prompt_without_model_fails_cleanly() {
     assert!(r.error.contains("没有配置模型"), "{}", r.error);
 }
 
+/// A job left from a version that did this itself says what to do instead,
+/// without counting as a failure.
 #[test]
-fn engine_registers_weekly_report_and_default_job_is_disabled() {
+fn a_job_of_a_retired_kind_is_skipped_with_the_reason() {
     let dir = tempfile::tempdir().unwrap();
     let app = App::open(Some(dir.path())).unwrap();
     let engine = engine(&app).unwrap();
-    assert!(engine.kinds().contains(&weekly_report::KIND.to_string()));
-    let jobs = default_jobs();
-    let weekly = jobs.iter().find(|j| j.name == "weekly-report").unwrap();
-    assert_eq!(weekly.kind, weekly_report::KIND);
-    assert_eq!(weekly.schedule, "weekly MON 08:30");
-    assert!(!weekly.enabled, "default jobs ship disabled");
+    let now = hatch_core::time::now();
+    for kind in RETIRED_KINDS {
+        JobStore::new(&app.db).add(&NewJob::new(kind, kind, "daily 09:00"), &now, &app.tz).unwrap();
+        let r = engine.run_now(kind, &now, &hatch_core::CancelToken::new()).unwrap();
+        assert_eq!(r.status, hatch_scheduler::RunStatus::Skipped, "{}", r.error);
+        assert!(r.summary.contains("MCP"), "{}", r.summary);
+        assert!(default_jobs().iter().all(|j| j.kind != kind));
+    }
 }

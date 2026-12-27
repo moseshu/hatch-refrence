@@ -167,42 +167,6 @@ impl LimitsConfig {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
-pub struct MailConfig {
-    pub source: String,
-    pub imap_host: String,
-    pub imap_port: u16,
-    pub smtp_host: String,
-    pub smtp_port: u16,
-    pub username: String,
-    pub password_env: String,
-    pub mailbox: String,
-    pub sender: String,
-    pub outbox_dir: String,
-    pub fixture_path: String,
-    pub fetch_limit: usize,
-}
-
-impl Default for MailConfig {
-    fn default() -> Self {
-        MailConfig {
-            source: "imap".into(),
-            imap_host: "imap.126.com".into(),
-            imap_port: 993,
-            smtp_host: "smtp.126.com".into(),
-            smtp_port: 465,
-            username: String::new(),
-            password_env: "HATCH_MAIL_PASSWORD".into(),
-            mailbox: "INBOX".into(),
-            sender: "outbox".into(),
-            outbox_dir: "outbox".into(),
-            fixture_path: String::new(),
-            fetch_limit: 50,
-        }
-    }
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(default)]
 pub struct AttentionConfig {
     pub quiet_start: u32,
     pub quiet_end: u32,
@@ -479,35 +443,6 @@ pub struct SkillsSection {
     pub load: Vec<String>,
 }
 
-/// `[caldav]` — CalDAV bidirectional sync (Phase 6). The server URL and
-/// username are plain config; the credential is only a vault token
-/// *name* (`token_ref`) — never a token value. `allow_http` is only
-/// for the local mock server (loopback hosts); real servers must use
-/// https://.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(default)]
-pub struct CaldavConfig {
-    pub server_url: String,
-    pub username: String,
-    pub token_ref: String,
-    /// Explicit calendar collection URL; empty = discover via PROPFIND.
-    pub calendar_url: String,
-    /// Allow plain http:// — loopback hosts only (local mock server).
-    pub allow_http: bool,
-}
-
-impl Default for CaldavConfig {
-    fn default() -> Self {
-        CaldavConfig {
-            server_url: String::new(),
-            username: String::new(),
-            token_ref: "caldav".into(),
-            calendar_url: String::new(),
-            allow_http: false,
-        }
-    }
-}
-
 /// `[artifacts]` — quotas for versioned artifacts (single-user v1:
 /// the quota counts the whole home). Every field is optional; an
 /// unset field uses the default, and `0` means unlimited for that
@@ -613,7 +548,6 @@ pub struct AppConfig {
     pub models: Vec<ModelConfig>,
     pub routing: RoutingConfig,
     pub limits: LimitsConfig,
-    pub mail: MailConfig,
     pub attention: AttentionConfig,
     pub policy: BTreeMap<String, String>,
     pub workspace: WorkspaceConfig,
@@ -628,7 +562,6 @@ pub struct AppConfig {
     pub transports: TransportsSection,
     pub artifacts: ArtifactsSection,
     pub inference: InferenceSection,
-    pub caldav: CaldavConfig,
     pub feed: FeedSection,
     /// MCP servers (stdio or HTTP transport). `env` / `headers` hold
     /// variable *names*; `token_ref` is a vault token name — never a
@@ -640,6 +573,16 @@ pub struct AppConfig {
 pub struct ResolvedModel {
     pub cfg: ModelConfig,
     pub api_key: Option<String>,
+}
+
+/// Sections an earlier version read and what replaced them. A file that
+/// still has one loads; `hatch doctor` says it no longer does anything.
+const RETIRED_SECTIONS: [&str; 2] = ["mail", "caldav"];
+
+/// The retired sections present in the configuration `text`.
+pub fn retired_sections(text: &str) -> Vec<&'static str> {
+    let table = text.parse::<toml::Table>().unwrap_or_default();
+    RETIRED_SECTIONS.into_iter().filter(|s| table.contains_key(*s)).collect()
 }
 
 impl AppConfig {
@@ -800,18 +743,6 @@ impl AppConfig {
                 bail!("[skills] invalid skill name `{name}`");
             }
         }
-        if !self.caldav.server_url.is_empty() {
-            hatch_connectors::caldav::client::validate_server_url(
-                &self.caldav.server_url,
-                self.caldav.allow_http,
-            )
-            .map_err(|e| anyhow::anyhow!("[caldav] {e}"))?;
-            if !self.caldav.token_ref.is_empty()
-                && !hatch_vault::is_valid_name(&self.caldav.token_ref)
-            {
-                bail!("[caldav] invalid token_ref `{}`", self.caldav.token_ref);
-            }
-        }
         for (w, ttl) in &self.routing.cache_ttl_secs {
             if hatch_llm::Workload::parse(w).is_none() {
                 bail!("[routing.cache_ttl_secs] unknown workload `{w}`");
@@ -856,22 +787,6 @@ impl AppConfig {
                 .or(self.artifacts.max_file_bytes)
                 .unwrap_or(d.max_file_bytes),
         }
-    }
-
-    /// CalDAV sync settings, or `None` when `[caldav] server_url` is unset.
-    pub fn caldav_settings(&self) -> Option<hatch_connectors::caldav::SyncSettings> {
-        if self.caldav.server_url.trim().is_empty() {
-            return None;
-        }
-        let mut s = hatch_connectors::caldav::SyncSettings::new(
-            &self.caldav.server_url,
-            &self.caldav.username,
-            &self.caldav.token_ref,
-        );
-        if !self.caldav.calendar_url.trim().is_empty() {
-            s.calendar_url = Some(self.caldav.calendar_url.clone());
-        }
-        Some(s)
     }
 }
 

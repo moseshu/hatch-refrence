@@ -18,11 +18,10 @@ use hatch_policy::{
     PolicyConfig,
 };
 use hatch_store::Db;
-use hatch_tools::builtin::default_registry;
+use hatch_office::office_registry;
 use hatch_tools::intent::{action_digest, project_fields, IntentGateMode};
-use hatch_tools::{
-    execute_approved, EmailPayload, ExecOutcome, ExecutorRegistry, SendEmailExecutor,
-};
+use hatch_office::{EmailPayload, SendEmailExecutor};
+use hatch_tools::{execute_approved, ExecOutcome, ExecutorRegistry};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -192,7 +191,7 @@ pub(super) fn run(
         outbox.clone(),
         &persona.email,
     )));
-    let tools = default_registry().filtered(&["mail_search", "propose_email", "approval_status"]);
+    let tools = office_registry().filtered(&["mail_search", "propose_email", "approval_status"]);
     let mut policy = PolicyConfig::default();
     policy.set(ActionClass::SendMessage, Autonomy::Draft);
     let gate = Gatekeeper::new(policy);

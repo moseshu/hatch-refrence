@@ -55,3 +55,12 @@ fn orphan_approval_is_scoped_by_task_origin() {
         .is_none());
     assert!(find_orphan_approval(&db, &origin_b, "brief-v2.md").unwrap().is_none());
 }
+
+#[test]
+fn the_written_file_is_found_for_every_kind_of_task() {
+    for said in ["简报已写入 /out/a b.md", "周报已写入 /out/a b.md", "结果已写入 /out/a b.md\n"] {
+        assert_eq!(super::written_path(said), Some("/out/a b.md"));
+    }
+    assert_eq!(super::written_path("结果已写入 "), None);
+    assert_eq!(super::written_path("等待审批"), None);
+}

@@ -1,5 +1,5 @@
 //! In-process API server tests, continued: approvals, jobs,
-//! artifacts, skills/connectors, goals/feed/ideas/calendar/mail.
+//! artifacts, skills/connectors, goals/feed/ideas.
 //! Harness lives in `server_tests`.
 
 use super::server_tests::{authed, env, raw, start};
@@ -473,8 +473,7 @@ fn skills_connectors_lists() {
 }
 
 #[test]
-fn goals_feed_ideas_calendar_mail() {
-    use hatch_connectors::{CalendarRepo, Event};
+fn goals_feed_and_ideas() {
     use hatch_goals::{FeedStore, IdeaStore};
     let env = env();
     let (addr, shutdown) = start(&env, Some("tok-123".into()), 20);
@@ -522,17 +521,6 @@ fn goals_feed_ideas_calendar_mail() {
     IdeaStore::new(&env.ctx.app.db)
         .add("test idea", "user", 1.0, &now)
         .unwrap();
-    CalendarRepo::new(&env.ctx.app.db)
-        .upsert(&Event {
-            uid: "evt-1".into(),
-            title: "standup".into(),
-            starts_at: now + chrono::Duration::hours(1),
-            ends_at: now + chrono::Duration::hours(2),
-            location: String::new(),
-            source: "test".into(),
-            attendees: vec![],
-        })
-        .unwrap();
     let (status, _, body) = raw(addr, "GET", "/v1/feed", &auth, "");
     assert_eq!(status, 200);
     let items = serde_json::from_str::<serde_json::Value>(&body).unwrap()["feed"]
@@ -549,22 +537,11 @@ fn goals_feed_ideas_calendar_mail() {
         .clone();
     assert_eq!(items.len(), 1);
     assert_eq!(items[0]["text"], "test idea");
-    let (status, _, body) = raw(addr, "GET", "/v1/calendar/events", &auth, "");
-    assert_eq!(status, 200);
-    let items = serde_json::from_str::<serde_json::Value>(&body).unwrap()["events"]
-        .as_array()
-        .unwrap()
-        .clone();
-    assert_eq!(items.len(), 1);
-    assert_eq!(items[0]["title"], "standup");
-    let (status, _, body) = raw(addr, "GET", "/v1/calendar/events?days=abc", &auth, "");
-    assert_eq!(status, 200, "bad days falls back to the default");
-    let _ = body;
-    let (status, _, body) = raw(addr, "GET", "/v1/mail/triage", &auth, "");
-    assert_eq!(status, 200);
-    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(v["receipt"], serde_json::Value::Null);
-    assert_eq!(v["drafts"], serde_json::json!([]));
+    // Mail and calendars are an MCP connector's, not the product API's.
+    for gone in ["/v1/calendar/events", "/v1/mail/triage"] {
+        let (status, _, _) = raw(addr, "GET", gone, &auth, "");
+        assert_eq!(status, 404, "{gone}");
+    }
     shutdown.store(true, Ordering::SeqCst);
 }
 

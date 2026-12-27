@@ -368,7 +368,7 @@ fn a_first_sighting_never_overwrites_a_record_created_after_it_looked() {
     // This observation found no record and would trust the tool by
     // config; meanwhile another process recorded it held, and it was
     // withdrawn (epoch 1).
-    s.reconcile(&config(false, &[]), &[info.clone()], &now).unwrap();
+    s.reconcile(&config(false, &[]), std::slice::from_ref(&info), &now).unwrap();
     s.sync_server("lab", None, &now).unwrap();
     let seen = s.observe_as_read("lab", "a", &id, Some(&info), Some(true), None, &now).unwrap().unwrap();
     assert_eq!((seen.state, seen.epoch), (TrustState::Removed, 1));
@@ -499,4 +499,59 @@ fn a_whole_configuration_is_synced_in_one_pass() {
     assert_eq!(report, [("lab".to_string(), 1, true), ("other".to_string(), 1, false)]);
     assert_eq!(s.get("lab", "a").unwrap().unwrap().reason, reason::SERVER_CHANGED);
     assert_eq!(s.get("other", "b").unwrap().unwrap().reason, reason::SERVER_REMOVED);
+}
+
+/// Declaring that one tool only reads, or taking that back, puts this tool
+/// back to review and touches no other tool of the server.
+#[test]
+fn a_read_only_declaration_belongs_to_the_version_of_its_tool_alone() {
+    let now = hatch_core::time::now();
+    let plain = config(true, &[]);
+    let declared = McpServerConfig { read_only_tools: vec!["a".into()], ..plain.clone() };
+    let listed = [tool("a", "x"), tool("b", "y")];
+    for (before, after) in [(&plain, &declared), (&declared, &plain)] {
+        let db = Db::open_in_memory().unwrap();
+        let s = TrustStore::new(&db);
+        s.reconcile(before, &listed, &now).unwrap();
+        let first = s.get("lab", "a").unwrap().unwrap();
+        let version = trusted_version(&first.trusted_digest, first.epoch);
+        let (old, new) = (before.identity_value(), after.identity_value());
+        let check = |tool: &str, version: &str| s.check_call("lab", tool, &old, Some(Some(&new)), version);
+        // The last check refuses before anything has been recorded.
+        assert!(matches!(check("a", &version), Err(Error::NotAttempted { .. })));
+        let b = s.get("lab", "b").unwrap().unwrap();
+        let version_b = trusted_version(&b.trusted_digest, b.epoch);
+        check("b", &version_b).unwrap();
+
+        assert_eq!(s.sync_server("lab", Some(&new), &now).unwrap(), 1);
+        assert_eq!(s.sync_server("lab", Some(&new), &now).unwrap(), 0, "idempotent");
+        let held = s.get("lab", "a").unwrap().unwrap();
+        assert_eq!((held.state, held.reason.as_str()), (TrustState::Held, reason::DECLARATION_CHANGED));
+        assert!(s.confirm("lab", "a", &first.trusted_digest, &now).is_err(), "nothing new to confirm yet");
+        check("b", &version_b).unwrap();
+
+        // Shown for review under the new declaration, then trusted again:
+        // what was given to the old version does not come back.
+        let r = s.reconcile(after, &listed, &now).unwrap();
+        assert_eq!(names(&r), ["b"]);
+        assert_eq!(changed_fields(&r.held[0].trusted_def, &r.held[0].observed_def), ["read_only"]);
+        s.confirm("lab", "a", &r.held[0].observed_digest, &now).unwrap();
+        assert_eq!(names(&s.reconcile(after, &listed, &now).unwrap()), ["a", "b"]);
+        assert!(check("a", &version).is_err());
+    }
+}
+
+/// Without a sync first, a listing under the new declaration finds the same.
+#[test]
+fn a_listing_shows_a_changed_declaration() {
+    let db = Db::open_in_memory().unwrap();
+    let s = TrustStore::new(&db);
+    let now = hatch_core::time::now();
+    let plain = config(true, &[]);
+    let declared = McpServerConfig { read_only_tools: vec!["a".into()], ..plain.clone() };
+    let listed = [tool("a", "x"), tool("b", "y")];
+    s.reconcile(&plain, &listed, &now).unwrap();
+    let r = s.reconcile(&declared, &listed, &now).unwrap();
+    assert_eq!(names(&r), ["b"]);
+    assert_eq!(r.held[0].reason, reason::DECLARATION_CHANGED);
 }

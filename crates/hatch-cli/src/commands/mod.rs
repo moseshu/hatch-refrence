@@ -12,7 +12,6 @@ pub mod approvals;
 pub mod artifact;
 pub mod brief;
 pub mod browser;
-pub mod calendar;
 pub mod chat;
 pub(crate) mod wake;
 #[cfg(test)]
@@ -95,6 +94,7 @@ pub(crate) mod task_gaps;
 #[cfg(test)]
 #[path = "../../tests/unit/commands/task_gaps_tests.rs"]
 mod task_gaps_tests;
+pub(crate) mod task_pending;
 #[cfg(test)]
 #[path = "../../tests/unit/commands/task_subtask_tests.rs"]
 mod task_subtask_tests;
@@ -118,18 +118,17 @@ mod task_turn_approval_tests;
 #[path = "../../tests/unit/commands/task_budget_tests.rs"]
 mod task_budget_tests;
 #[cfg(test)]
+#[path = "../../tests/unit/commands/task_read_only_tests.rs"]
+mod task_read_only_tests;
+#[cfg(test)]
+#[path = "../../tests/unit/commands/task_tools_tests.rs"]
+mod task_tools_tests;
+#[cfg(test)]
 #[path = "../../tests/unit/commands/task_submission_tests.rs"]
 mod task_submission_tests;
 pub mod task_edit;
 pub mod task_gather;
-pub mod task_gmail;
-#[cfg(test)]
-#[path = "../../tests/unit/commands/task_gmail_drill.rs"]
-mod task_gmail_drill;
 pub mod task_invite;
-#[cfg(test)]
-#[path = "../../tests/unit/commands/task_invite_calendar_drill.rs"]
-mod task_invite_calendar_drill;
 #[cfg(test)]
 #[path = "../../tests/unit/commands/task_invite_drill.rs"]
 mod task_invite_drill;
@@ -140,6 +139,7 @@ mod task_list_drill;
 #[path = "../../tests/unit/commands/task_pause_drill.rs"]
 mod task_pause_drill;
 pub mod task_kinds;
+pub(crate) mod task_may_propose;
 #[cfg(test)]
 #[path = "../../tests/unit/commands/task_compression_drill.rs"]
 mod task_compression_drill;
@@ -185,7 +185,6 @@ pub mod task_run_params_child;
 #[cfg(test)]
 #[path = "../../tests/unit/commands/task_run_params_tests.rs"]
 mod task_run_params_tests;
-pub mod task_run_params_gmail;
 pub mod task_steps;
 pub(crate) mod task_turn;
 pub(crate) mod task_version;
@@ -196,5 +195,4 @@ pub mod task_worker;
 mod task_drill;
 pub mod tools;
 pub mod transport;
-pub mod triage;
 pub mod vault;

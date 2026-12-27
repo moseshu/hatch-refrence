@@ -79,3 +79,44 @@ fn surfaces_unsafe_login_rejection() {
     assert_eq!(literal_len("* 1 FETCH (BODY[] {42}\r\n"), Some(42));
     assert_eq!(literal_len("* OK done\r\n"), None);
 }
+
+/// The caller continues after the last mail it was given, so a batch starts
+/// with the oldest ones: whatever is left out comes later.
+#[test]
+fn a_full_batch_leaves_out_only_later_mail() {
+    for after in [None, Some(4)] {
+        let mut server = String::from("* OK hi\r\nh1 OK\r\nh2 OK\r\n* SEARCH 9 5 7 6\r\nh3 OK\r\n");
+        for (tag, uid) in [(4, 5), (5, 6)] {
+            let m = mail(uid, "s");
+            server.push_str(&format!("* 1 FETCH (UID {uid} BODY[] {{{}}}\r\n{m})\r\nh{tag} OK\r\n", m.len()));
+        }
+        server.push_str("h6 OK\r\n");
+        let source = ImapSource::new(
+            ImapConfig { host: "imap.corp.example".into(), port: 993, username: "alex".into(), mailbox: "INBOX".into(), send_id: false },
+            "x".into(),
+        );
+        let stream = Scripted { input: Cursor::new(server.into_bytes()), written: vec![] };
+        let mails = source.fetch_over(stream, after, 2, &hatch_core::time::now()).unwrap();
+        assert_eq!(mails.iter().filter_map(|m| m.uid).collect::<Vec<_>>(), [5, 6], "{after:?}");
+    }
+}
+
+#[test]
+fn a_broken_mail_is_reported_and_keeps_none_back() {
+    let good = mail(6, "fine");
+    let server = format!(
+        "* OK hi\r\nh1 OK\r\nh2 OK\r\n* SEARCH 5 6\r\nh3 OK\r\n\
+         * 1 FETCH (UID 5 BODY[] {{0}}\r\n)\r\nh4 OK\r\n\
+         * 2 FETCH (UID 6 BODY[] {{{}}}\r\n{good})\r\nh5 OK\r\nh6 OK\r\n",
+        good.len()
+    );
+    let source = ImapSource::new(
+        ImapConfig { host: "imap.corp.example".into(), port: 993, username: "alex".into(), mailbox: "INBOX".into(), send_id: false },
+        "x".into(),
+    );
+    let stream = Scripted { input: Cursor::new(server.into_bytes()), written: vec![] };
+    let mails = source.fetch_over(stream, None, 10, &hatch_core::time::now()).unwrap();
+    assert_eq!(mails.iter().map(|m| m.uid).collect::<Vec<_>>(), [Some(5), Some(6)]);
+    assert!(mails[0].body.contains("无法解析"), "{:?}", mails[0]);
+    assert_eq!(mails[1].subject, "fine");
+}

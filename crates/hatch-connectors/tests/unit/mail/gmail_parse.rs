@@ -20,9 +20,11 @@ fn message_list_ids_parse_and_tolerate_empty() {
         "resultSizeEstimate": 2
     })
     .to_string();
-    assert_eq!(parse_message_list_ids(&text), vec!["a1", "b2"]);
-    assert!(parse_message_list_ids("{\"resultSizeEstimate\": 0}").is_empty());
-    assert!(parse_message_list_ids("not json").is_empty());
+    assert_eq!(parse_message_list_ids(&text).unwrap(), vec!["a1", "b2"]);
+    assert!(parse_message_list_ids("{\"resultSizeEstimate\": 0}").unwrap().is_empty());
+    for damaged in ["not json", "[]", r#"{"messages": "a1"}"#, r#"{"messages": [{}]}"#] {
+        assert!(parse_message_list_ids(damaged).is_err(), "{damaged}");
+    }
 }
 
 #[test]

@@ -15,7 +15,8 @@ use hatch_llm::{Router, Workload};
 use hatch_policy::{Approval, ApprovalQueue, ApprovalStatus, Gatekeeper, PolicyConfig};
 use hatch_store::Db;
 use hatch_tools::builtin::ask_user::ASK_KIND;
-use hatch_tools::builtin::{add_general_tools, default_registry, GeneralTools};
+use hatch_office::office_registry;
+use hatch_tools::builtin::{add_general_tools, GeneralTools};
 use hatch_tools::web::{FetchLimits, SearchBackend};
 use hatch_tools::ws_exec::WritePayload;
 use hatch_tools::{
@@ -130,13 +131,14 @@ fn run_web_eval_with_fetch(
     let db = Db::open_in_memory()?;
     let log = Arc::new(WebLog::default());
     let oracle_router;
-    let (router, mode_name, fetch, search, truth): (
-        &Router,
-        &str,
+    type WebRun<'a> = (
+        &'a Router,
+        &'a str,
         Arc<dyn hatch_tools::ActionExecutor>,
         Option<Arc<dyn SearchBackend>>,
         Truth,
-    ) = match mode {
+    );
+    let (router, mode_name, fetch, search, truth): WebRun<'_> = match mode {
         offline @ (WlMode::Pipeline | WlMode::PipelineReplay(_)) => {
             let (pages, truth) = world.load_fixture_truth()?;
             let model = match offline {
@@ -181,7 +183,7 @@ fn run_web_eval_with_fetch(
         }));
     }
     let tools = add_general_tools(
-        default_registry(),
+        office_registry(),
         &GeneralTools {
             workspace: Some(crate::isolation::workspace(&project, None)?),
             web_fetch: true,

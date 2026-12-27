@@ -14,7 +14,8 @@ use hatch_plan::{latest_plan_approval, PlanApproveExecutor, PlanStatus, PlanStor
 use hatch_policy::{ApprovalQueue, ApprovalStatus};
 use hatch_store::Db;
 use hatch_tasks::{EventLog, TaskApprovals, TaskStatus, TaskStore, UnitStore};
-use hatch_tools::{execute_approved, ExecutorRegistry, SendEmailExecutor};
+use hatch_office::SendEmailExecutor;
+use hatch_tools::{execute_approved, ExecutorRegistry};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tempfile::TempDir;

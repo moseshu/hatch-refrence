@@ -130,7 +130,7 @@ fn denied_entry_blocks_approve_and_plan_stays_pending() {
     assert_eq!(plan.status, PlanStatus::PendingApproval);
     // And the plan still cannot run.
     let gate = Gatekeeper::new(PolicyConfig::default());
-    let reg = hatch_tools::builtin::default_registry();
+    let reg = hatch_office::office_registry();
     let exec = ExecutorRegistry::new();
     let deps = RunDeps {
         db: &db,

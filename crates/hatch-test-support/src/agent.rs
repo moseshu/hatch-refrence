@@ -6,7 +6,7 @@ use hatch_llm::{Router, ToolCall};
 use hatch_memory::{MemoryStore, NewClaim};
 use hatch_policy::{Gatekeeper, PolicyConfig};
 use hatch_store::Db;
-use hatch_tools::builtin::default_registry;
+use hatch_office::office_registry;
 use hatch_tools::ExecutorRegistry;
 
 pub fn call(id: &str, name: &str, args: serde_json::Value) -> ToolCall {
@@ -38,7 +38,7 @@ impl Harness {
     pub fn with_policy(policy: PolicyConfig) -> Self {
         Harness {
             db: Db::open_in_memory().unwrap(),
-            tools: default_registry(),
+            tools: office_registry(),
             exec: ExecutorRegistry::new(),
             gate: Gatekeeper::new(policy),
         }

@@ -25,7 +25,7 @@ use hatch_plan::{
 };
 use hatch_policy::{ActionClass, ApprovalQueue, NewApproval};
 use hatch_test_support::agent::{call, Harness};
-use hatch_tools::builtin::default_registry;
+use hatch_office::office_registry;
 use hatch_tools::{
     execute_approved, ActionExecutor, CurrentVersion, ExecContext, ExecOutcome, ExecutorRegistry,
     PlannedAction, Tool, ToolContext, ToolOutput,
@@ -150,7 +150,7 @@ impl ActionExecutor for BoardExec {
 fn harness(ending: fn() -> Result<ToolOutput>) -> (Harness, Arc<AtomicUsize>) {
     let runs = Arc::new(AtomicUsize::new(0));
     let mut h = Harness::new();
-    h.tools = default_registry()
+    h.tools = office_registry()
         .with(Arc::new(Ledger {
             runs: runs.clone(),
             ending,
@@ -1836,7 +1836,8 @@ fn replan_only(h: &Harness, plan_id: &str, step: &str, args: Value) -> hatch_pla
 #[test]
 fn a_local_replan_never_repeats_an_unchanged_write() {
     let entry = json!({"entry": "Q3 close"});
-    let endings: [(&str, fn() -> Result<ToolOutput>); 3] = [
+    type Ending = (&'static str, fn() -> Result<ToolOutput>);
+    let endings: [Ending; 3] = [
         ("chat", quoted_envelope),
         ("chat", unknown_outcome),
         ("plan", unknown_outcome),

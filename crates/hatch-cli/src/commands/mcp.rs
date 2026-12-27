@@ -35,11 +35,11 @@ use crate::app::App;
 use anyhow::{anyhow, bail, Result};
 use clap::Subcommand;
 use hatch_mcp::{
-    is_read_only_tool, registry_path, AnyClient, ClientRegistry, HttpServer, HttpServerConfig,
+    registry_path, AnyClient, ClientRegistry, HttpServer, HttpServerConfig,
     McpServerConfig, OAuthSession, Server,
 };
 use hatch_tools::builtin::browser::add_browser_tools;
-use hatch_tools::builtin::{add_general_tools, default_registry};
+use hatch_tools::builtin::add_general_tools;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -80,13 +80,14 @@ pub enum McpCmd {
     /// `<home>/mcp-oauth/<server>/tokens.json`（0600）。登录一次后
     /// `test`/`call` 与对话里的工具调用会自动刷新 token。
     Login { server: String },
-    /// 调用一个服务器的工具（只读工具直接执行；写入类需要 --approve）
+    /// 调用一个服务器的工具（配置里 read_only_tools 声明的只读工具直接执行，
+    /// 其余都需要 --approve）
     Call {
         server: String,
         tool: String,
         /// JSON 参数对象，如 '{"query": "x"}'
         args: String,
-        /// 确认执行写入类调用（会在输出里明确写出确认）
+        /// 确认执行没有声明为只读的调用（会在输出里明确写出确认）
         #[arg(long)]
         approve: bool,
     },
@@ -207,7 +208,11 @@ fn print_tools(app: &App, cfg: &McpServerConfig, tools: &[hatch_mcp::ToolInfo], 
         .map_err(|e| anyhow!("{e}"))?;
     for t in tools {
         let state = if reconciled.trusted.iter().any(|x| x.name == t.name) {
-            "已信任".to_string()
+            if cfg.read_only_tools.contains(&t.name) {
+                "已信任，按配置只读".to_string()
+            } else {
+                "已信任".to_string()
+            }
         } else {
             let why = reconciled
                 .held
@@ -248,6 +253,7 @@ fn review(app: &App, server: Option<&str>) -> Result<()> {
             trust::reason::NEW => "新接入，尚未确认",
             trust::reason::CHANGED => "定义已变化",
             trust::reason::SERVER_CHANGED => "同名服务器的启动方式或地址已变化",
+            trust::reason::DECLARATION_CHANGED => "你在配置里的只读声明已变化",
             trust::reason::READDED => "曾被删除后重新出现",
             other => other,
         };
@@ -267,11 +273,12 @@ fn review(app: &App, server: Option<&str>) -> Result<()> {
                 "  确认过的版本 {} → 当前版本 {}；变化：{}",
                 hatch_core::digest::short(&r.trusted_digest),
                 hatch_core::digest::short(&r.observed_digest),
-                if fields.is_empty() { "无（仅曾被删除）".to_string() } else { fields.join("、") }
+                if fields.is_empty() { "无（曾被撤下）".to_string() } else { fields.join("、") }
             );
             for f in fields {
                 let pick = |def: &Value| match f.strip_prefix("tool.") {
                     Some(k) => def.get("tool").and_then(|t| t.get(k)).cloned().unwrap_or(Value::Null),
+                    None if f == "read_only" => Value::Bool(def["read_only"] == true),
                     None => def.get("server").cloned().unwrap_or(Value::Null),
                 };
                 println!("  - {f} 原：{}", pretty(&pick(&r.trusted_def)));
@@ -326,7 +333,22 @@ pub(crate) fn call_checked(
         };
         bail!("{why}，未调用。运行 `hatch mcp review {server}` 查看。");
     }
-    client.call_tool(tool, args).map_err(|e| anyhow!("{e}"))
+    // What the server itself reports as unknown is judged as for an approved
+    // call ([`hatch_mcp::outcome_unknown`]).
+    let reads = cfg.read_only_tools.iter().any(|t| t == tool);
+    let settled = client.call_tool(tool, args).and_then(|reply| {
+        if hatch_mcp::outcome_unknown(&reply, reads) {
+            return Err(hatch_core::Error::UnknownOutcome(reply.to_string()));
+        }
+        Ok(reply)
+    });
+    settled.map_err(|e| match e {
+        hatch_core::Error::NotAttempted { reason, .. } => anyhow!("未执行：调用没有发出（{reason}）"),
+        hatch_core::Error::UnknownOutcome(why) => {
+            anyhow!("结果未知：调用已发出，但不能确定它的结果，它可能已经生效。请先核对，不要直接重试（{why}）")
+        }
+        other => anyhow!("{other}"),
+    })
 }
 
 /// Sync every persisted trust record with the configuration on disk
@@ -453,8 +475,11 @@ pub fn run(home: Option<&Path>, cmd: McpCmd) -> Result<()> {
             let cfg = enabled_server(&servers, &server)?;
             let args: Value =
                 serde_json::from_str(&args).map_err(|e| anyhow!("参数不是合法 JSON：{e}"))?;
-            if !is_read_only_tool(&tool) && !approve {
-                bail!("MCP 调用 {server}.{tool} 可能是写入类操作，需要你明确确认：请加 --approve 再运行（确认后会在输出里写明）。只读工具（list/get/read/search/fetch/echo/query 开头）不需要 --approve。");
+            // Only the user's own declaration makes a call a read, never what
+            // the tool is called. It is part of the version checked below.
+            let read_only = cfg.read_only_tools.contains(&tool);
+            if !read_only && !approve {
+                bail!("MCP 调用 {server}.{tool} 可能会改动内容，需要你明确确认：请加 --approve 再运行（确认后会在输出里写明）。只有配置里 read_only_tools 声明的工具不需要 --approve，工具名字像读取不算。");
             }
             let mut client = connect(&app, &cfg)?;
             // Same trust boundary as the assistant, checked against a fresh
@@ -492,8 +517,8 @@ pub fn run(home: Option<&Path>, cmd: McpCmd) -> Result<()> {
                 }
                 _ => bail!("MCP 工具 {server}/{tool} 的信任记录与刚取得的定义不一致，未调用；请重试或运行 `hatch mcp review {server}`"),
             };
-            if !is_read_only_tool(&tool) {
-                println!("已确认：执行写入类 MCP 调用 {server}.{tool}（--approve），参数：{args}");
+            if !read_only {
+                println!("已确认：执行 MCP 调用 {server}.{tool}（--approve），参数：{args}");
             }
             let result = call_checked(&app, &cfg, &mut client, &tool, &version, args)?;
             println!("{result}");
@@ -513,7 +538,7 @@ pub fn run(home: Option<&Path>, cmd: McpCmd) -> Result<()> {
             // `mcp_*` client tools (they need a live client and would
             // nest approvals) and skill-management tools (turn-scoped).
             let general = app.general_tools(None)?;
-            let mut tools = add_general_tools(default_registry(), &general);
+            let mut tools = add_general_tools(app.base_tools(), &general);
             if let Some(b) = app.browser() {
                 tools = add_browser_tools(tools, b);
             }
@@ -524,7 +549,7 @@ pub fn run(home: Option<&Path>, cmd: McpCmd) -> Result<()> {
             for t in app.artifact_tools() {
                 tools = tools.with(t);
             }
-            let executors = app.executors(false)?;
+            let executors = app.executors()?;
             let gate_config = app.policy()?.config.clone();
             let transport = if stdio {
                 "stdio".to_string()

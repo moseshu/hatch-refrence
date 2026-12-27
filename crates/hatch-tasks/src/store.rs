@@ -810,11 +810,12 @@ impl<'a> TaskStore<'a> {
             BlockedKind::Paused
                 | BlockedKind::Model
                 | BlockedKind::Confirm
+                | BlockedKind::Connection
                 | BlockedKind::MissingInfo
         );
         if task.status != TaskStatus::Blocked || !resumable {
             return Err(Error::Invalid(format!(
-                "task {} 处于 {}（{}），不能恢复（只有用户暂停、等待模型、等待确认或等待人工处理的任务可以恢复）",
+                "task {} 处于 {}（{}），不能恢复（只有用户暂停、等待模型、等待连接、等待确认或等待人工处理的任务可以恢复）",
                 task.id,
                 task.status.as_str(),
                 task.blocked_kind.as_str(),

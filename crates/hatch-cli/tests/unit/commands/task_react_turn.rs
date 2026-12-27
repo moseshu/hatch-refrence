@@ -1,3 +1,4 @@
+use hatch_office::office_registry;
 use super::*;
 use crate::commands::react_script::{first_url, unwrap_fence};
 
@@ -55,6 +56,35 @@ fn turn_conclusion_refuses_verification_blocked_text() {
     assert!(turn_conclusion(&empty, None, "b", "没有产出").is_err());
 }
 
+/// Only what is known to be unfinished keeps its text back: a report whose
+/// proposals await approval is delivered, with a pointer to the approvals.
+#[test]
+fn turn_conclusion_delivers_the_text_behind_a_pending_notice() {
+    let notice = "已有 1 项动作等待审批或执行";
+    let report = |stop| TurnReport {
+        answer: Some(notice.into()),
+        withheld: Some("结论：已经替你回信。".into()),
+        stop,
+        ..Default::default()
+    };
+    for stop in [StopReason::Answered, StopReason::Budget("收尾".into())] {
+        let text = turn_conclusion(&report(stop), Some(notice.into()), "b", "m").unwrap();
+        assert!(text.starts_with("结论：已经替你回信。"), "{text}");
+        assert!(text.contains("以审批列表为准"), "{text}");
+        assert!(!text.contains(notice), "{text}");
+    }
+    for stop in [
+        StopReason::VerificationBlocked("x".into()),
+        StopReason::VerifiedFailure("x".into()),
+        StopReason::ModelError("x".into()),
+    ] {
+        assert!(turn_conclusion(&report(stop), Some(notice.into()), "b", "m").is_err());
+    }
+    // Something else is unverified too: the notice stays in place.
+    let held = TurnReport { withheld: None, ..report(StopReason::Answered) };
+    assert_eq!(turn_conclusion(&held, Some(notice.into()), "b", "m").unwrap(), notice);
+}
+
 #[test]
 fn react_tools_include_browser_only_with_broker() {
     let names = |reg: &Registry| {
@@ -64,7 +94,7 @@ fn react_tools_include_browser_only_with_broker() {
             .collect::<Vec<_>>()
     };
     // Without a broker the bounded turn keeps the fetch-only set.
-    let without = names(&react_tools(None));
+    let without = names(&react_tools(office_registry(), None));
     assert!(without.contains(&"web_fetch".to_string()), "{without:?}");
     assert!(!without.contains(&"browser_open".to_string()), "{without:?}");
     // With a broker (the `[browser]` default), every browser tool
@@ -72,7 +102,7 @@ fn react_tools_include_browser_only_with_broker() {
     // looking at the page. Broker construction launches nothing.
     let dir = tempfile::tempdir().unwrap();
     let broker = Arc::new(Broker::new(hatch_browser::BrowserConfig::new(dir.path())));
-    let with = names(&react_tools(Some(broker)));
+    let with = names(&react_tools(office_registry(), Some(broker)));
     for t in hatch_tools::builtin::browser::BROWSER_TOOLS {
         assert!(with.contains(&t.to_string()), "missing {t}: {with:?}");
     }

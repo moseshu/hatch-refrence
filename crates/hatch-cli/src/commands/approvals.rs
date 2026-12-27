@@ -21,7 +21,7 @@ pub enum ApprovalsCmd {
         id: String,
         #[arg(long, default_value = "")]
         note: String,
-        /// 只写入 outbox，不真正发送
+        /// 只在模拟环境里执行；没有模拟方式的动作不会执行，审批保持待决
         #[arg(long)]
         dry_run: bool,
     },
@@ -140,13 +140,13 @@ pub fn run(home: Option<&Path>, cmd: ApprovalsCmd) -> Result<()> {
         ApprovalsCmd::Approve { id, note, dry_run } => {
             // P0 (approval unification): the CLI, the HTTP API and
             // the worker recovery path share one service — the plan
-            // version check, the cancellation guard and the Gmail
-            // sender selection live there now, not in each caller.
+            // version check, the cancellation guard and the executor
+            // selection live there now, not in each caller.
             use super::approval_service::{ApprovalService, ServiceOutcome};
             match ApprovalService::new(&app).approve_and_execute(&id, &note, dry_run, &now)? {
                 ServiceOutcome::Executed(r) => println!("已执行：{r}"),
                 ServiceOutcome::AlreadyDone(r) => println!("此前已执行过，未重复：{r}"),
-                ServiceOutcome::Ambiguous(r) => println!("未执行：{r}"),
+                ServiceOutcome::Ambiguous(r) => println!("结果未知，可能已经生效，请先核对，不要直接重做：{r}"),
                 ServiceOutcome::Failed(r) => println!("执行失败：{r}"),
                 ServiceOutcome::Invalidated(r) => println!("未执行，审批已失效：{r}"),
                 ServiceOutcome::Refused(r) => println!("{r}"),

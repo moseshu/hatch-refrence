@@ -5,12 +5,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use chrono_tz::Tz;
 use hatch_agent::ChildRegistry;
 use hatch_browser::{Broker, BrowserConfig};
-use hatch_connectors::calendar::google::GoogleCalendar;
-use hatch_connectors::mail::fixture::{FileOutbox, FixtureMailbox};
-use hatch_connectors::mail::gmail::{GmailConfig, GmailSender};
-use hatch_connectors::mail::imap::{ImapConfig, ImapSource};
-use hatch_connectors::mail::smtp::{SmtpConfig, SmtpSender};
-use hatch_connectors::{MailSender, MailSource};
+use hatch_connectors::mail::fixture::FileOutbox;
 use hatch_core::time::{to_rfc3339, Timestamp};
 use hatch_llm::provider::{AnthropicMessages, Gemini, OpenAiCompatible, OpenAiResponses};
 use hatch_llm::{ChatModel, Router, Workload};
@@ -22,10 +17,15 @@ use hatch_skills::{registry::SkillRegistry, Skill};
 use hatch_store::{params, Db};
 use hatch_tools::builtin::GeneralTools;
 use hatch_tools::web::{FetchLimits, SearxBackend};
+use hatch_office::{
+    CreateEventExecutor,
+    SendEmailExecutor,
+    SimulatedExecutor,
+};
 use hatch_tools::{
-    BrowserClickExecutor, BrowserOpenExecutor, ConnectorCallExecutor, CreateEventExecutor,
-    CreateGoogleEventExecutor, ExecCommandExecutor, ExecutorRegistry, FetchUrlExecutor,
-    SendEmailExecutor, WebSearchExecutor, Workspace, WriteFileExecutor,
+    BrowserClickExecutor, BrowserOpenExecutor, ConnectorCallExecutor,
+    ExecCommandExecutor, ExecutorRegistry, FetchUrlExecutor, WebSearchExecutor, Workspace,
+    WriteFileExecutor,
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -152,7 +152,7 @@ fn sync_notes(report: Vec<(String, usize, bool)>) -> Vec<String> {
         .into_iter()
         .map(|(server, n, configured)| {
             if configured {
-                format!("MCP 服务器 {server} 的启动方式或地址已变化，其 {n} 个工具已撤下，重新连接后需复核")
+                format!("MCP 服务器 {server} 的启动方式、地址或只读声明已变化，其 {n} 个工具已撤下，重新连接后需复核")
             } else {
                 format!("MCP 服务器 {server} 已不在配置中（或已停用），其 {n} 个工具已撤下；重新启用后需复核")
             }
@@ -211,7 +211,7 @@ impl McpSetup {
         let epoch = self.trusted_epoch(server, info)?;
         let client = self.clients.lock().ok()?.get(server).cloned()?;
         let identity = self.identities.get(server)?.clone();
-        Some(hatch_mcp::mcp_tool(server, identity, info.clone(), epoch, client))
+        Some(Arc::new(hatch_mcp::McpTool::new(server, identity, info.clone(), epoch, client)))
     }
 
     /// Registry tools for every offered server tool, in listing order.
@@ -395,28 +395,6 @@ pub fn build_router(config: &AppConfig, home: &Path, limits: Limits) -> Result<R
     Ok(router)
 }
 
-/// Which mail sender `[mail] sender` selects. Anything unrecognized
-/// (including the default `"outbox"`) stays on the local outbox, so
-/// real mail only ever leaves when the user explicitly configures
-/// `"smtp"` or `"gmail"`; a dry run (`force_outbox`) overrides both.
-#[derive(Debug, PartialEq, Eq)]
-enum SenderKind {
-    Outbox,
-    Smtp,
-    Gmail,
-}
-
-fn sender_kind(force_outbox: bool, configured: &str) -> SenderKind {
-    if force_outbox {
-        return SenderKind::Outbox;
-    }
-    match configured {
-        "smtp" => SenderKind::Smtp,
-        "gmail" => SenderKind::Gmail,
-        _ => SenderKind::Outbox,
-    }
-}
-
 impl App {
     pub fn open(home_override: Option<&Path>) -> Result<App> {
         let home = home_dir(home_override);
@@ -449,11 +427,7 @@ impl App {
     }
 
     pub fn user_email(&self) -> String {
-        if !self.config.user.email.is_empty() {
-            self.config.user.email.clone()
-        } else {
-            self.config.mail.username.clone()
-        }
+        self.config.user.email.clone()
     }
 
     pub fn router(&self, limits: Limits) -> Result<Router> {
@@ -512,46 +486,6 @@ impl App {
         }
     }
 
-    fn mail_password(&self) -> Result<String> {
-        let var = &self.config.mail.password_env;
-        std::env::var(var).ok().filter(|v| !v.is_empty()).ok_or_else(|| {
-            anyhow!("环境变量 {var} 未设置。126/163 邮箱请使用“授权码”（设置 → POP3/SMTP/IMAP 中生成），不是登录密码")
-        })
-    }
-
-    pub fn outbox_dir(&self) -> PathBuf {
-        let d = PathBuf::from(&self.config.mail.outbox_dir);
-        if d.is_absolute() {
-            d
-        } else {
-            self.home.join(d)
-        }
-    }
-
-    /// Mail sender. `force_outbox` (dry-run) guarantees nothing leaves the machine.
-    pub fn sender(&self, force_outbox: bool) -> Result<Arc<dyn MailSender>> {
-        let m = &self.config.mail;
-        match sender_kind(force_outbox, &m.sender) {
-            SenderKind::Outbox => Ok(Arc::new(FileOutbox::new(
-                &self.outbox_dir(),
-                &self.user_email(),
-            )?)),
-            SenderKind::Smtp => Ok(Arc::new(SmtpSender::new(
-                SmtpConfig {
-                    host: m.smtp_host.clone(),
-                    port: m.smtp_port,
-                    username: m.username.clone(),
-                    from: self.user_email(),
-                },
-                self.mail_password()?,
-            ))),
-            // Real Gmail via the gws helper (same sender the M2 Gmail
-            // task path injects). Still approval-gated: only the
-            // SendEmailExecutor ever calls it, after user approval.
-            SenderKind::Gmail => Ok(Arc::new(GmailSender::new(GmailConfig::cli_path()))),
-        }
-    }
-
     /// P2 ranking knobs from `[agent] salience_half_life_days`.
     pub fn ranking_config(&self) -> hatch_memory::RankingConfig {
         hatch_memory::RankingConfig::from_days(self.config.agent.salience_half_life_days)
@@ -598,9 +532,15 @@ impl App {
             .unwrap_or_else(|| Arc::new(Broker::new(self.browser_config())))
     }
 
-    /// Skill registry over `$HATCH_HOME/skills` and `./skills`.
+    /// Every installed skill, over `$HATCH_HOME/skills` and `./skills`.
     pub fn skill_registry(&self) -> SkillRegistry {
         SkillRegistry::from_home(&self.home)
+    }
+
+    /// The tools every turn has. What reaches an outside account is added
+    /// by the MCP servers and connectors the user enables.
+    pub fn base_tools(&self) -> hatch_tools::Registry {
+        hatch_tools::builtin::default_registry()
     }
 
     /// Skills active for this turn: `[skills] load` from config plus
@@ -723,7 +663,7 @@ impl App {
         // Confirmed by this reading: record it now, from this reading.
         self.record_mcp_observation(&cfg.name, now.as_ref(), &seen)?;
         bail!(
-            "MCP 服务器 {} 的配置在请求期间已变化（删除、停用或改了启动方式），这条连接返回的内容未被使用",
+            "MCP 服务器 {} 的配置在请求期间已变化（删除、停用、改了启动方式或只读声明），这条连接返回的内容未被使用",
             cfg.name
         )
     }
@@ -875,6 +815,14 @@ impl App {
                                 let arc = Arc::new(std::sync::Mutex::new(client));
                                 self.mcp_executor.register(&cfg.name, identity.clone(), arc.clone());
                                 identities.insert(cfg.name.clone(), identity);
+                                for name in &current.read_only_tools {
+                                    if !listed_all.iter().any(|(s, t)| *s == cfg.name && t.name == *name) {
+                                        warnings.push(format!(
+                                            "MCP 服务器 {}：read_only_tools 里的 {name} 不是它提供的工具",
+                                            cfg.name
+                                        ));
+                                    }
+                                }
                                 clients.insert(cfg.name.clone(), arc);
                             }
                             Err(e) => warnings.push(format!(
@@ -947,31 +895,20 @@ impl App {
         Ok(out)
     }
 
-    pub fn executors(&self, force_outbox: bool) -> Result<ExecutorRegistry> {
-        self.executors_with_sender(force_outbox, None)
+    /// Executors for a run over a made-up world: mail lands in an outbox of
+    /// its own, events in `data`. Nothing leaves this machine.
+    pub fn fixture_executors(&self, data: Arc<Db>) -> Result<ExecutorRegistry> {
+        let from = self.user_email();
+        let outbox = FileOutbox::new(&self.home.join("outbox").join("fixtures"), &from)?;
+        Ok(self
+            .executors()?
+            .with(Arc::new(SendEmailExecutor::new(Arc::new(outbox), &from)))
+            .with(Arc::new(SimulatedExecutor::new(Arc::new(CreateEventExecutor), data))))
     }
 
-    /// Like `executors`, but the send executor uses the given sender
-    /// instead of the configured one. M2: an approval bound to a
-    /// Gmail task is executed with a `GmailSender`, so the invite is
-    /// really sent — the default sender is the fixture outbox, which
-    /// would silently swallow it into a file. The sender comes with the
-    /// account its mail is from, which need not be the configured user's.
-    pub fn executors_with_sender(
-        &self,
-        force_outbox: bool,
-        sender: Option<(Arc<dyn MailSender>, String)>,
-    ) -> Result<ExecutorRegistry> {
-        let (sender, from) = match sender {
-            Some(s) => s,
-            None => (self.sender(force_outbox)?, self.user_email()),
-        };
+    /// Executors for approved actions.
+    pub fn executors(&self) -> Result<ExecutorRegistry> {
         let mut reg = ExecutorRegistry::new()
-            .with(Arc::new(SendEmailExecutor::new(sender, &from)))
-            .with(Arc::new(CreateEventExecutor))
-            .with(Arc::new(CreateGoogleEventExecutor::new(Arc::new(
-                GoogleCalendar::new(hatch_connectors::gws_cli::cli_path()),
-            ))))
             .with(Arc::new(WriteFileExecutor))
             .with(Arc::new(ExecCommandExecutor {
                 sandbox: Arc::new(self.sandbox()?),
@@ -1131,35 +1068,6 @@ impl App {
                 .then(|| format!("searxng:{}", self.config.web.search_url)),
             max_command_timeout_secs: self.config.sandbox.max_timeout_secs,
         })
-    }
-
-    pub fn source(&self, fixture: Option<&Path>) -> Result<Box<dyn MailSource>> {
-        let m = &self.config.mail;
-        let fixture = fixture.map(Path::to_path_buf).or_else(|| {
-            (m.source == "fixture" && !m.fixture_path.is_empty())
-                .then(|| PathBuf::from(&m.fixture_path))
-        });
-        if let Some(p) = fixture {
-            let account = if self.user_email().is_empty() {
-                "fixture".to_string()
-            } else {
-                self.user_email()
-            };
-            return Ok(Box::new(FixtureMailbox::load(&account, &p)?));
-        }
-        if m.username.is_empty() {
-            bail!("[mail] username 未配置");
-        }
-        Ok(Box::new(ImapSource::new(
-            ImapConfig {
-                host: m.imap_host.clone(),
-                port: m.imap_port,
-                username: m.username.clone(),
-                mailbox: m.mailbox.clone(),
-                send_id: ImapConfig::needs_id(&m.imap_host),
-            },
-            self.mail_password()?,
-        )))
     }
 }
 

@@ -48,7 +48,7 @@ fn copy_world(src: &PathBuf, dst: &PathBuf) -> PathBuf {
 }
 
 /// Run one brief task to completion (script model): run, approve the
-/// artifact approval, run again. Returns the total model calls.
+/// artifact approval, run again. Returns the total calls the script answered.
 fn run_brief_to_done(db: &Arc<Db>, world: &Path, out: &Path, task_id: &str) -> u64 {
     let mut calls = 0;
     for _ in 0..2 {
@@ -57,7 +57,7 @@ fn run_brief_to_done(db: &Arc<Db>, world: &Path, out: &Path, task_id: &str) -> u
             ..Default::default()
         };
         let report = run_worker(db, world, out, opts).unwrap();
-        calls += report.model_calls;
+        calls += report.simulated_calls;
         let status = TaskStore::new(db).get(task_id).unwrap().unwrap().status;
         if status == TaskStatus::Done {
             break;
@@ -178,7 +178,7 @@ fn delegated_parallel_vs_single_agent_comparison() {
         ..Default::default()
     };
     let join_report = run_worker(&db, &world, &dir.path().join("out-join"), opts).unwrap();
-    delegated_calls += join_report.model_calls;
+    delegated_calls += join_report.model_calls + join_report.simulated_calls;
     let delegated_elapsed = delegated_start.elapsed();
     let parent_status = TaskStore::new(&db).get(&parent.id).unwrap().unwrap().status;
     assert_eq!(parent_status, TaskStatus::Done, "父任务应在汇合后完成");
@@ -226,6 +226,7 @@ fn delegated_parallel_vs_single_agent_comparison() {
     );
     assert_eq!(delegated_done, 3);
     assert_eq!(single_done, 3);
+    assert!(single_calls > 0);
     assert_eq!(
         delegated_calls, single_calls,
         "同一批工作，委派不应多花模型调用（汇合是代码，不是生成）"

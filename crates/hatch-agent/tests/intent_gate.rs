@@ -7,7 +7,7 @@ use hatch_test_support::agent::{call, model, Harness};
 use hatch_agent::AgentConfig;
 use hatch_llm::{ChatResponse, Role};
 use hatch_policy::{ActionClass, Autonomy, PolicyConfig};
-use hatch_tools::builtin::default_registry;
+use hatch_office::office_registry;
 use hatch_tools::{IntentGateMode, Tool, ToolContext, ToolOutput};
 use serde_json::json;
 use std::sync::Arc;
@@ -40,7 +40,7 @@ fn bridged_call_is_judged_as_inner_action() {
     let mut policy = PolicyConfig::default();
     policy.set(ActionClass::WriteCalendar, Autonomy::ActNotify);
     let mut h = Harness::with_policy(policy);
-    h.tools = default_registry().with(Arc::new(DirectEvent));
+    h.tools = office_registry().with(Arc::new(DirectEvent));
     let (router, _seen) = model(|req| {
         if req.json_mode {
             // The intent judge's isolated call.

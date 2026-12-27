@@ -8,7 +8,7 @@ use hatch_llm::{ChatResponse, Role, Router, ToolCall};
 use hatch_memory::MemoryStore;
 use hatch_policy::{ApprovalQueue, ApprovalStatus, Gatekeeper, PolicyConfig};
 use hatch_store::Db;
-use hatch_tools::builtin::default_registry;
+use hatch_office::office_registry;
 use hatch_tools::ExecutorRegistry;
 use serde_json::json;
 use std::sync::Arc;
@@ -41,7 +41,7 @@ fn rig() -> Rig {
         db: Db::open_in_memory().unwrap(),
         exec: ExecutorRegistry::new(),
         gate: Gatekeeper::new(PolicyConfig::default()),
-        tools: default_registry(),
+        tools: office_registry(),
     }
 }
 

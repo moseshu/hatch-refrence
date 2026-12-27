@@ -97,7 +97,7 @@ fn resume_with_prompt(
     judge: &CaptureJudge,
     prompt: &str,
 ) -> Result<usize> {
-    let tools = hatch_tools::builtin::default_registry();
+    let tools = hatch_office::office_registry();
     let now = hatch_core::time::now();
     resume_pending_calls(
         db,
@@ -143,6 +143,7 @@ fn resume_keeps_batch_start_taint_without_results() {
         batch_taint: true,
         batch_step: 0,
         origin: "chat:sess-1".into(),
+        simulated: false,
     };
     let (db, task_id, lease, seq, specs) = setup(&ctx);
     let judge = capture_judge();
@@ -199,6 +200,7 @@ fn resume_uses_recorded_intent_with_clarifications() {
         batch_taint: false,
         batch_step: 0,
         origin: "chat:sess-1".into(),
+        simulated: false,
     };
     let (db, task_id, lease, seq, specs) = setup(&ctx);
     let judge = capture_judge();
@@ -221,6 +223,7 @@ fn resume_refuses_intent_digest_mismatch() {
         batch_taint: false,
         batch_step: 0,
         origin: "chat:sess-1".into(),
+        simulated: false,
     };
     let (db, task_id, lease, seq, specs) = setup(&ctx);
     let judge = capture_judge();
@@ -311,13 +314,14 @@ fn resume_redispatches_a_pending_browser_call() {
                 batch_taint: false,
                 batch_step: 0,
                 origin: "chat:sess-1".into(),
+                simulated: false,
             },
             &now,
         )
         .unwrap();
     // The normal path's registry: default + web_fetch + browser
     // tools backed by the same broker.
-    let tools = super::super::task_react_turn::react_tools(Some(broker.clone()));
+    let tools = super::super::task_react_turn::react_tools(hatch_office::office_registry(), Some(broker.clone()));
     resume_pending_calls(
         &db,
         &task.id,
@@ -394,6 +398,7 @@ fn record_event(
         lease,
         current_unit,
         answer,
+        None,
         ev,
         origin,
         now,
@@ -617,7 +622,7 @@ fn resume_after_ask_user_answer_dispatches_calendar_action() {
     resume_pending_calls(
         &db,
         &task_id,
-        &hatch_tools::builtin::default_registry(),
+        &hatch_office::office_registry(),
         &specs,
         &lease,
         2,
@@ -750,6 +755,7 @@ fn resume_reuses_recorded_origin_for_answered_question() {
                 batch_taint: false,
                 batch_step: 0,
                 origin: origin.into(),
+                simulated: false,
             },
             &now,
         )
@@ -762,7 +768,7 @@ fn resume_reuses_recorded_origin_for_answered_question() {
     resume_pending_calls(
         &db,
         &task_id,
-        &hatch_tools::builtin::default_registry(),
+        &hatch_office::office_registry(),
         &specs,
         &lease,
         unit.unit_seq,
@@ -819,7 +825,7 @@ fn resume_reuses_recorded_origin_for_browser_session() {
     let origin = "chat:sess-1";
     // Open the page under the turn's origin, through the same
     // dispatch path the normal turn uses.
-    let tools = super::super::task_react_turn::react_tools(Some(broker.clone()));
+    let tools = super::super::task_react_turn::react_tools(hatch_office::office_registry(), Some(broker.clone()));
     let exec = react_executors(Some(broker.clone()));
     let gate = Gatekeeper::new(PolicyConfig::default());
     let ctx = hatch_tools::ToolContext {
@@ -875,6 +881,7 @@ fn resume_reuses_recorded_origin_for_browser_session() {
                 batch_taint: false,
                 batch_step: 0,
                 origin: origin.into(),
+                simulated: false,
             },
             &now,
         )
@@ -998,7 +1005,7 @@ fn legacy_question_survives_upgrade_and_reaches_the_next_steps_judge() {
     assert_eq!(state.origin, origin);
     let pos = state.resume.as_ref().unwrap();
     let seq = pos.unit_seq.unwrap();
-    let tools = hatch_tools::builtin::default_registry();
+    let tools = hatch_office::office_registry();
     resume_pending_calls(
         &db,
         &task_id,

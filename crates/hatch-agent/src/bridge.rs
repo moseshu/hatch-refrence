@@ -32,10 +32,9 @@ pub const USE_USAGE: &str = "use_tool needs { \"name\": \"the exact tool name\",
 ///
 /// Chosen from the registry as actually registered for a chat turn
 /// (`default_registry` + general + browser + artifact + skill tools):
-/// memory and mail are the assistant's core surfaces; shell and the file
+/// memory is the assistant's core surface; shell and the file
 /// tools are the workhorses for workspace work; web fetch/search cover
-/// lookup; the two `propose_*` tools are outbound actions, listed so they
-/// are always called by their own name; `approval_status` is how the
+/// lookup; `approval_status` is how the
 /// model checks the pending queue. Core browser interaction primitives
 /// (`browser_open`, `browser_read`, `browser_click`, `browser_type`,
 /// `browser_select`) are listed too: every web workflow needs them, and
@@ -46,6 +45,10 @@ pub const USE_USAGE: &str = "use_tool needs { \"name\": \"the exact tool name\",
 /// `browser_*` tools (`browser_back`, `browser_find`, `browser_close`,
 /// `browser_downloads`, …), the artifact tools (UI cards, rare in chat),
 /// MCP and connector tools (variable set).
+///
+/// The mail and calendar names belong to fixture worlds: no other registry
+/// has these tools, and real mail and calendars come over MCP. They go when
+/// the fixture worlds do.
 pub const HOT_TOOLS: &[&str] = &[
     "memory_search",
     "memory_add",

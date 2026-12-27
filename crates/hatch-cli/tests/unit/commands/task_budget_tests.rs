@@ -4,9 +4,10 @@
 
 use super::p1_submit_drill::{setup, sweep_detail};
 use super::task_control::{cancel_task, pause_task, resume_task, resume_task_with_budget};
-use super::task_driver_tests::{answering, research, submit, task, world_dir};
+use super::task_driver_tests::{answering, count, research, submit, task, world_dir};
 use super::task_resident::ResidentWorker;
 use super::task_run_params::RunParams;
+use super::task_view::{detail, render_detail};
 use super::task_worker::{run_worker, KillPoint, WorkerOpts};
 use hatch_core::time::now;
 use hatch_llm::scripted::FnModel;
@@ -210,5 +211,34 @@ fn a_task_the_user_stopped_makes_no_further_model_call() {
             assert_eq!(task(&app, &id).status, TaskStatus::Done, "{}", sweep_detail(&app, &id));
             assert_eq!(recorded(), made(), "每次调用只记一次");
         }
+    }
+}
+
+/// The budget is for calls to a model. The offline script makes none: what
+/// it answered is shown apart and holds nothing up.
+#[test]
+fn an_offline_run_uses_none_of_the_budget() {
+    for kind in ["meeting-brief", "weekly-report"] {
+        let (app, _home) = setup();
+        let id = submit(
+            &app,
+            json!({"goal": "准备会议", "kind": kind, "max_model_calls": 1, "driver": "scripted",
+                   "world": world_dir().to_string_lossy()}),
+        );
+        let (factory, calls) = answering();
+        assert!(ResidentWorker::with_routers(&app, Some(factory)).sweep_once());
+        assert_eq!(task(&app, &id).status, TaskStatus::Done, "{}", sweep_detail(&app, &id));
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "{kind}");
+        assert_eq!(count(&app, "SELECT COUNT(*) FROM usage_log"), 0, "{kind}");
+
+        let detail = detail(&app.db, &id).unwrap();
+        assert_eq!((detail.model_calls, detail.max_model_calls), (0, 1), "{kind}");
+        assert!(detail.simulated_calls > 1, "{kind}");
+        let shown = render_detail(&detail);
+        assert!(shown.contains("模型调用：0 次"), "{shown}");
+        assert!(
+            shown.contains(&format!("离线模拟调用：{} 次", detail.simulated_calls)),
+            "{shown}"
+        );
     }
 }

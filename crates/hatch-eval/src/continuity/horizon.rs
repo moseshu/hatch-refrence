@@ -11,7 +11,8 @@ use hatch_policy::{
 };
 use hatch_store::Db;
 use hatch_tools::builtin::ask_user::{answer_question, AskUserPayload, Choice, ASK_KIND};
-use hatch_tools::builtin::{add_general_tools, default_registry, GeneralTools};
+use hatch_office::office_registry;
+use hatch_tools::builtin::{add_general_tools, GeneralTools};
 use hatch_tools::{
     execute_approved, AskUserExecutor, ExecOutcome, ExecutorRegistry, Workspace, WriteFileExecutor,
 };
@@ -238,7 +239,7 @@ pub(super) fn run(
     std::fs::create_dir(&project)?;
     let workspace = crate::isolation::workspace(&project, None)?;
     let tools = add_general_tools(
-        default_registry(),
+        office_registry(),
         &GeneralTools {
             workspace: Some(workspace.clone()),
             web_fetch: false,

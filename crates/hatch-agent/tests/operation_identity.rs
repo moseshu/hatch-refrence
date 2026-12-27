@@ -25,7 +25,7 @@ use hatch_plan::{
 };
 use hatch_policy::{ActionClass, ApprovalQueue, ApprovalStatus, ClaimStatus, NewApproval};
 use hatch_test_support::agent::{call, Harness};
-use hatch_tools::builtin::default_registry;
+use hatch_office::office_registry;
 use hatch_tools::operation::SEPARATE_FROM_ARG;
 use hatch_tools::{
     execute_approved, ActionExecutor, ConnectorTool, ExecContext, ExecOutcome, ExecutorRegistry,
@@ -115,7 +115,7 @@ const RESERVE: &str = "connector_stock_reserve";
 /// reservations carried out.
 fn planned(steps: Vec<PlanStep>) -> (Harness, AgentConfig, Arc<AtomicUsize>, Arc<AtomicUsize>) {
     let mut h = Harness::new();
-    h.tools = default_registry().with(Arc::new(Board)).with(Arc::new(ConnectorTool {
+    h.tools = office_registry().with(Arc::new(Board)).with(Arc::new(ConnectorTool {
         connector: "stock".into(),
         op: "reserve".into(),
         description: "Reserve units of stock".into(),

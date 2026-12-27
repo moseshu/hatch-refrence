@@ -6,7 +6,7 @@
 
 use super::approval_service::{ApprovalService, ServiceOutcome};
 use super::approval_service_drill_helpers::{email_approval, link, make_task, outbox_files};
-use super::p1_submit_drill::{setup, status, sweep_detail, sweep_until, EnvGuard};
+use super::p1_submit_drill::{setup, status, sweep_detail, sweep_until};
 use super::task_control::{resume_task, resume_task_with_driver};
 use super::task_driver::Driver;
 use super::task_instruction::of_task;
@@ -24,10 +24,9 @@ use hatch_tasks::{
 };
 use hatch_workers::RouterFactory;
 use serde_json::{json, Value};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use tempfile::TempDir;
 
 const ANSWER: &str = "结论：两种方案都可行，甲方案成本更低。";
 
@@ -301,47 +300,30 @@ fn a_child_and_its_rerun_keep_the_parents_driver() {
     assert_eq!(late.driver, None);
 }
 
-/// An app whose configured mail sender is a real account. The helper
-/// path does not exist, so a send that escaped would fail, not leave.
-pub(super) fn app_with_real_sender() -> (Arc<App>, TempDir) {
-    let home = TempDir::new().unwrap();
-    std::fs::write(
-        home.path().join("config.toml"),
-        "[user]\nemail = \"alex@corp.example\"\n[mail]\nsender = \"gmail\"\n",
-    )
-    .unwrap();
-    (Arc::new(App::open(Some(home.path())).unwrap()), home)
-}
-
+/// A made-up world has its own mail. A real request has whatever the server
+/// is given, never the made-up one.
 #[test]
-fn fixture_run_mail_lands_in_the_outbox_whatever_sender_is_configured() {
-    let _env = EnvGuard::set(&[("HATCH_GWS_CLI", Path::new("/nonexistent/hatch-gws"))]);
-    let (app, _home) = app_with_real_sender();
+fn only_a_fixture_run_sends_to_the_outbox() {
+    let (app, _home) = setup();
     let t = now();
-    let fixture = make_task(&app.db, "meeting-invite", "fixture", &t);
-    let id = email_approval(&app.db, "t02-fixture", &t);
-    link(&app.db, &fixture, &id, &t);
-    let out = ApprovalService::new(&app)
-        .approve_and_execute(&id, "", false, &t)
-        .unwrap();
+    let approve = |task: &str, key: &str| {
+        let id = email_approval(&app.db, key, &t);
+        link(&app.db, task, &id, &t);
+        let out = ApprovalService::new(&app).approve_and_execute(&id, "", false, &t).unwrap();
+        (out, ApprovalQueue::new(&app.db).get(&id).unwrap().status)
+    };
+    let (out, _) = approve(&make_task(&app.db, "meeting-invite", "fixture", &t), "t02-fixture");
     assert!(matches!(out, ServiceOutcome::Executed(_)), "{out:?}");
     assert_eq!(outbox_files(&app), 1);
 
-    // A chat task without a world is a real request: it still uses the
-    // configured sender (here broken), not the outbox.
-    let real = submit(&app, research());
-    let id = email_approval(&app.db, "t02-real", &t);
-    link(&app.db, &real, &id, &t);
-    let out = ApprovalService::new(&app)
-        .approve_and_execute(&id, "", false, &t)
-        .unwrap();
-    assert!(!matches!(out, ServiceOutcome::Executed(_)), "{out:?}");
+    let (out, status) = approve(&submit(&app, research()), "t02-real");
+    assert!(matches!(out, ServiceOutcome::Refused(_)), "{out:?}");
+    assert_eq!(status, ApprovalStatus::Pending);
     assert_eq!(outbox_files(&app), 1);
 }
 
 #[test]
 fn fixture_run_cannot_write_a_real_calendar() {
-    let _env = EnvGuard::set(&[("HATCH_GWS_CLI", Path::new("/nonexistent/hatch-gws"))]);
     let (app, _home) = setup();
     let t = now();
     let fixture = make_task(&app.db, "plan", "fixture", &t);
@@ -372,6 +354,6 @@ fn fixture_run_cannot_write_a_real_calendar() {
     assert!(matches!(out, ServiceOutcome::Refused(_)), "{out:?}");
     assert_eq!(
         ApprovalQueue::new(&app.db).get(&id).unwrap().status,
-        ApprovalStatus::Invalidated
+        ApprovalStatus::Pending
     );
 }

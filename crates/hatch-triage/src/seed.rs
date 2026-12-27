@@ -1,4 +1,4 @@
-//! Helpers that put data where the workers read it — used by tests and the
+//! Helpers that put mail and events where the office workers read them — used by tests and the
 //! scheduler evaluation world. Real data arrives through triage, calendar
 //! import and the approval queue.
 
@@ -7,8 +7,8 @@ use hatch_connectors::{CalendarRepo, Event, MailRepo, ParsedMail};
 use hatch_core::time::Timestamp;
 use hatch_core::Result;
 use hatch_policy::{ActionClass, ApprovalQueue, NewApproval, Priority};
-use hatch_triage::repo::TriageRepo;
-use hatch_triage::{Category, TriageResult};
+use crate::repo::TriageRepo;
+use crate::{Category, TriageResult};
 
 pub struct SeedMail<'a> {
     pub message_id: &'a str,

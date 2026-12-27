@@ -2,25 +2,29 @@
 //!
 //! The rule that work stays with the identity it was begun as is in
 //! [`super::task_identity`]. Here are the identities themselves, how the
-//! task records them ([`record`]), and how an approved mail leaves
-//! ([`mail_route`]). An approval is executed later, possibly by another
-//! process, from what the task records.
+//! task records them ([`record`]). An approval is executed later, possibly
+//! by another process, from what the task records. A fixture's data stays
+//! apart from the user's ([`data_of`]).
 
-use super::task_driver::is_fixture_run;
-use super::task_gmail::GmailRun;
 use super::task_identity::{refuse_open_work, Identity};
 use super::task_run_params::RunParams;
-use hatch_connectors::mail::gmail::{GmailConfig, GmailSender};
-use hatch_connectors::MailSender;
+use hatch_connectors::mail::fixture::FileOutbox;
+use hatch_connectors::MailRepo;
 use hatch_core::time::Timestamp;
 use hatch_core::Result;
+use hatch_eval::runner::seed_world;
 use hatch_eval::World;
+use hatch_office::{simulated_registry, CreateEventExecutor, SendEmailExecutor, SimulatedExecutor};
 use hatch_store::Db;
-use hatch_tasks::{Task, TaskStore};
+use hatch_tasks::{ExecStatus, Task, TaskStore, UnitStore};
+use hatch_tools::builtin::default_registry;
+use hatch_tools::{ExecutorRegistry, Registry};
+use hatch_triage::repo::TriageRepo;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// A Gmail account, by its address.
+/// A Gmail account, by its address: recorded by an earlier version, which
+/// ran tasks over one. No run is one any more.
 const GMAIL: &str = "gmail";
 /// A fixture world, by its directory: nothing leaves this machine.
 const FIXTURE: &str = "fixture";
@@ -28,8 +32,16 @@ const FIXTURE: &str = "fixture";
 /// configured executors.
 const SERVER: &str = "server";
 
+/// Why a task cannot be run over `source`.
+pub(crate) fn no_such_source(source: &str) -> String {
+    match source {
+        GMAIL => "source gmail 已停用：外部账户改由 MCP 连接器提供，请启用对应的连接器后在对话里提出".into(),
+        other => format!("未知来源 {other}（只有 fixture）"),
+    }
+}
+
 /// One mailbox whatever the case it is written in.
-pub(crate) fn gmail(address: &str) -> Identity {
+fn gmail(address: &str) -> Identity {
     Identity::new(GMAIL, &address.to_ascii_lowercase())
 }
 
@@ -42,13 +54,62 @@ pub(crate) fn server() -> Identity {
     Identity::new(SERVER, "")
 }
 
-/// What a run works as. `address` is the account of a Gmail run.
-pub(crate) fn of_run(source: &str, world_dir: Option<&Path>, address: &str) -> Identity {
-    match (source, world_dir) {
-        (GMAIL, _) => gmail(address),
-        (_, Some(dir)) => fixture(dir),
-        (_, None) => server(),
+/// What a run works as.
+pub(crate) fn of_run(world_dir: Option<&Path>) -> Identity {
+    world_dir.map_or_else(server, fixture)
+}
+
+/// Whether the run is the user's own. A fixture world has a directory; a task
+/// from the chat has none.
+fn is_real(world: &World) -> bool {
+    world.dir.as_os_str().is_empty()
+}
+
+/// The database what the task works on is in: the
+/// user's own, or for a fixture world one of the task's alone. The task
+/// itself, its approvals and its usage are on record in `db` either way.
+pub(crate) fn data_of(db: &Arc<Db>, world: &World, task_id: &str) -> Result<Arc<Db>> {
+    if is_real(world) { Ok(Arc::clone(db)) } else { db.sandbox(task_id) }
+}
+
+/// Put the world where [`data_of`] says. The real user's is there already.
+pub(crate) fn prepare_data(db: &Arc<Db>, world: &World, task_id: &str, now: &Timestamp) -> Result<()> {
+    if is_real(world) {
+        return Ok(());
     }
+    let data = data_of(db, world, task_id)?;
+    seed_world(&data, world, now)?;
+    // Sorted by an earlier version, which kept fixture mail among the
+    // user's: the steps still to come look for it here.
+    let sorted = UnitStore::new(db).get_step(task_id, "triage")?.is_some_and(|s| s.status == ExecStatus::Done);
+    let (account, mails) = (&world.persona.email, MailRepo::new(&data));
+    if sorted && mails.recent(account, 1)?.is_empty() {
+        for m in &world.mailbox {
+            let (id, _) = mails.store(account, &m.to_parsed()?, now)?;
+            if let Some(result) = TriageRepo::new(db).get(&id)? {
+                TriageRepo::new(&data).save(&result, now)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The tools a turn over this world has: the server's own, or the made-up
+/// accounts in `data`.
+pub(crate) fn tools_for(data: &Arc<Db>, world: &World) -> Registry {
+    if is_real(world) { default_registry() } else { simulated_registry(data) }
+}
+
+/// What a plan or invite over a fixture world sends mail and books events
+/// with: a file in `out_dir`, and `data`. Any other run has neither.
+pub(crate) fn office_executors(data: &Arc<Db>, world: &World, out_dir: &Path) -> Result<ExecutorRegistry> {
+    if is_real(world) {
+        return Ok(ExecutorRegistry::new());
+    }
+    let from = &world.persona.email;
+    let mail = SendEmailExecutor::new(Arc::new(FileOutbox::new(out_dir, from)?), from);
+    let calendar = SimulatedExecutor::new(Arc::new(CreateEventExecutor), Arc::clone(data));
+    Ok(ExecutorRegistry::new().with(Arc::new(mail)).with(Arc::new(calendar)))
 }
 
 /// What the task records. One that has not run yet, or ran before
@@ -84,11 +145,6 @@ fn changes(recorded: Option<&Identity>, run: &Identity) -> bool {
     run.connector() != SERVER && recorded.is_none_or(|r| !r.admits(run))
 }
 
-/// The `source` column and parameter of a run that has one.
-fn source_of(run: &Identity) -> &'static str {
-    if run.connector() == GMAIL { GMAIL } else { FIXTURE }
-}
-
 /// Whether this run may work as `run` instead of what the task records.
 /// Called before the claim, so a refusal changes nothing.
 pub(crate) fn check_change(
@@ -103,41 +159,9 @@ pub(crate) fn check_change(
         return Ok(());
     }
     if let Some(driver) = params.and_then(|p| p.driver) {
-        driver.check(&task.kind, source_of(run), run.connector() == FIXTURE)?;
+        driver.check(&task.kind, FIXTURE, run.connector() == FIXTURE)?;
     }
     recorded.map_or(Ok(()), |recorded| refuse_open_work(db, task, &recorded, run, now))
-}
-
-/// How a mail approved for a task leaves.
-pub(crate) enum MailRoute {
-    /// The sender this server is configured with.
-    Configured,
-    /// A file on this machine.
-    Outbox,
-    /// The connector the task ran through, from the address it ran as.
-    Connector { sender: Arc<dyn MailSender>, from: String },
-    /// Nobody can say from which address; how the user can.
-    Unknown(String),
-}
-
-pub(crate) fn mail_route(db: &Db, task: &Task) -> Result<MailRoute> {
-    let params = RunParams::load(db, &task.id)?;
-    match recorded(task, params.as_ref()) {
-        Some(identity) if identity.connector() == GMAIL => Ok(match identity.subject() {
-            Some(from) => MailRoute::Connector {
-                sender: Arc::new(GmailSender::new(GmailConfig::cli_path())),
-                from: from.to_string(),
-            },
-            None => MailRoute::Unknown(format!(
-                "请先运行 `hatch task run --task {} --source gmail --gmail-user <邮箱> --out <目录>` 指明账户；任务已结束时请重新提交",
-                task.id
-            )),
-        }),
-        // T02: a fixture run never leaves the machine, whatever sender
-        // this server is configured with.
-        _ if is_fixture_run(db, task)? => Ok(MailRoute::Outbox),
-        _ => Ok(MailRoute::Configured),
-    }
 }
 
 /// Record what this run works as, on the task row and in its run
@@ -149,15 +173,12 @@ pub(crate) fn record(
     task: &Task,
     params: Option<RunParams>,
     run: &Identity,
-    world: &World,
     world_dir: Option<&Path>,
-    gmail: Option<&GmailRun>,
     out_dir: &Path,
     now: &Timestamp,
 ) -> Result<Option<RunParams>> {
     let recorded = recorded(task, params.as_ref());
     let changed = changes(recorded.as_ref(), run);
-    let on_gmail = run.connector() == GMAIL;
     db.transaction(|_| {
         // Again, now that the task is claimed: the worker before this one
         // may have gone on after [`check_change`].
@@ -165,7 +186,7 @@ pub(crate) fn record(
             refuse_open_work(db, task, &recorded, run, now)?;
         }
         if changed || task.source.is_empty() {
-            TaskStore::new(db).set_source(&task.id, source_of(run), now)?;
+            TaskStore::new(db).set_source(&task.id, FIXTURE, now)?;
         }
         let identity = run.to_string();
         if run.connector() != SERVER && task.run_identity != identity {
@@ -175,21 +196,9 @@ pub(crate) fn record(
             return Ok(None);
         };
         let mut p = stored.clone();
-        // What this run reads is what a retry must read, also when the
-        // task was on Gmail already and got another scope. The persona
-        // stands in only for a caller without one.
-        match (on_gmail, gmail) {
-            (true, Some(g)) => p.follow_gmail_run(g),
-            (true, None) if changed => {
-                p.gmail_user = Some(world.persona.email.clone());
-                p.gmail_name = Some(world.persona.name.clone());
-                p.timezone = world.persona.timezone.clone();
-            }
-            _ => {}
-        }
         if changed {
-            p.source = source_of(run).into();
-            p.world = world_dir.filter(|_| !on_gmail).map(absolute);
+            p.source = FIXTURE.into();
+            p.world = world_dir.map(absolute);
             // The files of this run are where a resume must look.
             p.out_dir = Some(absolute(out_dir));
         }

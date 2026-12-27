@@ -14,7 +14,7 @@ use std::path::Path;
 pub enum JobsCmd {
     /// 新建任务
     Add {
-        /// 任务种类：daily_brief / triage_sync / memory_flush / daily_feed
+        /// 任务种类：daily_brief / memory_flush / daily_feed / agent_prompt
         #[arg(long)]
         kind: String,
         /// 调度：`daily 08:30`、`weekly MON,FRI 09:00`、`every 30m`、`once <RFC3339>`、`cron <5 段>`

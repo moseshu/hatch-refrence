@@ -15,7 +15,7 @@ use hatch_store::{params, Db};
 use hatch_triage::Category;
 use hatch_workers::brief::{facts::Fact, KIND};
 use hatch_workers::memory_flush::similarity::normalise;
-use hatch_workers::seed::{self, SeedMail};
+use hatch_triage::seed::{self, SeedMail};
 use hatch_workers::{BriefStore, BriefWorker, RouterFactory};
 use serde::Serialize;
 use serde_json::json;
@@ -205,7 +205,7 @@ pub fn run(
             ..Default::default()
         },
         user_name: world.spec.persona.name.clone(),
-        mail_configured: true,
+        sources: vec![Arc::new(hatch_triage::OfficeFacts)],
     };
     let e = Engine::new(&db, world.tz).register(KIND, Arc::new(worker));
     let local = now.with_timezone(&world.tz);
@@ -345,7 +345,7 @@ pub fn run(
             ..Default::default()
         },
         user_name: world.spec.persona.name.clone(),
-        mail_configured: true,
+        sources: vec![Arc::new(hatch_triage::OfficeFacts)],
     };
     let e2 = Engine::new(&empty, world.tz).register(KIND, Arc::new(w2));
     JobStore::new(&empty).add(

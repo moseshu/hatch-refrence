@@ -190,7 +190,7 @@ enum Subject {
     Execution {
         execution: String,
         intent: Option<OpenIntent>,
-        claim: Option<StepClaim>,
+        claim: Option<Box<StepClaim>>,
     },
 }
 
@@ -255,7 +255,7 @@ fn resolve(db: &Db, key: &str, owner: Option<&str>) -> Result<Subject> {
     Ok(Subject::Execution {
         execution,
         intent: intents.pop(),
-        claim,
+        claim: claim.map(Box::new),
     })
 }
 
@@ -345,7 +345,7 @@ fn reconcile_in(
                 key,
                 &execution,
                 intent.as_ref(),
-                claim.as_ref(),
+                claim.as_deref(),
                 applied,
                 &note,
                 now,

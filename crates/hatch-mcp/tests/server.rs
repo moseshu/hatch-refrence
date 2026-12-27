@@ -10,10 +10,12 @@ use hatch_llm::ToolSpec;
 use hatch_mcp::Server;
 use hatch_policy::{ActionClass, ApprovalQueue, ApprovalStatus, NewApproval, PolicyConfig};
 use hatch_store::Db;
-use hatch_tools::builtin::{add_general_tools, default_registry, GeneralTools};
+use hatch_office::office_registry;
+use hatch_tools::builtin::{add_general_tools, GeneralTools};
+use hatch_office::{CreateEventExecutor, EmailPayload, SendEmailExecutor};
 use hatch_tools::{
-    execute_approved, CreateEventExecutor, EmailPayload, ExecutorRegistry, PlannedAction,
-    SendEmailExecutor, Tool, ToolContext, ToolOutput, Workspace, WriteFileExecutor,
+    execute_approved, ExecutorRegistry, PlannedAction, Tool, ToolContext, ToolOutput, Workspace,
+    WriteFileExecutor,
 };
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -35,7 +37,7 @@ fn env_with(extra: Vec<Arc<dyn Tool>>) -> Env {
     let db = Arc::new(Db::open_in_memory().unwrap());
     let ws = Workspace::new(dir.path()).unwrap();
     let mut reg = add_general_tools(
-        default_registry(),
+        office_registry(),
         &GeneralTools {
             workspace: Some(ws),
             web_fetch: false,
@@ -252,7 +254,7 @@ fn read_only_call_succeeds() {
     );
     assert_eq!(r["result"]["structuredContent"]["status"], "ok");
     assert_eq!(r["result"]["structuredContent"]["trust"], "system");
-    assert_eq!(r["result"]["content"][0]["text"], "No relevant memory found. Before asking the user, also check the other sources you have: mail, calendar, and workspace files (e.g. fs_grep for the name or role).");
+    assert_eq!(r["result"]["content"][0]["text"], "No relevant memory found. Before asking the user, also check the other sources your tools can read, such as workspace files (e.g. fs_grep for the name or role).");
     assert_eq!(r["result"]["isError"], false);
 }
 

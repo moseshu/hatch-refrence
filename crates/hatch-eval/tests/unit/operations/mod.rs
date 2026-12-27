@@ -266,7 +266,7 @@ fn bounded_scored_run_keeps_the_answer_when_drafts_follow_writes() {
             })
             .collect()
     };
-    let steps = vec![calls(0, false), calls(1, true), calls(1, false)];
+    let steps = [calls(0, false), calls(1, true), calls(1, false)];
     assert!(steps.iter().all(|step| !step.is_empty()));
     let answer = tape["answer"].to_string();
     let router = Router::single(Arc::new(FnModel::new(

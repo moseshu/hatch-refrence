@@ -8,7 +8,9 @@ use crate::subagent::Delegation;
 use chrono_tz::Tz;
 use hatch_core::{CancelToken, Trust};
 use hatch_llm::{StreamSink, ToolCall, Workload};
+use hatch_store::Db;
 use hatch_plan::acceptance::AcceptanceItem;
+use std::sync::Arc;
 
 #[derive(Clone, Debug)]
 pub struct AgentConfig {
@@ -45,6 +47,10 @@ pub struct AgentConfig {
     /// recalled claims). A sub-agent running in its own process has an
     /// empty local bank, so the parent hands it the relevant context.
     pub memory_context: Vec<String>,
+    /// Where the user's memory is recalled from; `None` is the agent's own
+    /// database. A turn over a made-up world must neither see the real
+    /// user's memory nor mix with it.
+    pub memory_db: Option<Arc<Db>>,
     /// Loaded skill bodies, rendered as a stable context layer.
     pub skills: Vec<String>,
     /// When Some, the model may only call these tools (plus list_skills /
@@ -184,6 +190,7 @@ impl Default for AgentConfig {
             depth: 0,
             agent_id: "main".into(),
             memory_context: Vec::new(),
+            memory_db: None,
             skills: Vec::new(),
             skill_tools: None,
             salience_half_life_days: 90.0,

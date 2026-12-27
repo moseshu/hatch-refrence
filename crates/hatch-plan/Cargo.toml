@@ -20,5 +20,6 @@ chrono.workspace = true
 chrono-tz.workspace = true
 
 [dev-dependencies]
+hatch-office.workspace = true
 tempfile.workspace = true
 hatch-connectors.workspace = true
