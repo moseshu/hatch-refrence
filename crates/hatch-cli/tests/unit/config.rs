@@ -152,3 +152,14 @@ fn a_file_with_retired_sections_loads() {
     assert_eq!(retired_sections(old), ["mail", "caldav"]);
     assert!(retired_sections("[user]\nname = \"mail\"\n").is_empty());
 }
+
+#[test]
+fn forbidden_tools_are_named_in_full() {
+    let c = AppConfig::parse("[tools]\nforbidden = [\"mcp:orders/direct_write\", \"connector_legacy_submit\"]\n").unwrap();
+    c.validate().unwrap();
+    assert_eq!(c.tools.forbidden.len(), 2);
+    // A setting that would silently forbid nothing is refused.
+    let vague = AppConfig::parse("[tools]\nforbidden = [\"direct_write\"]\n").unwrap();
+    assert!(vague.validate().unwrap_err().to_string().contains("[tools] forbidden"));
+    assert!(AppConfig::parse("[tools]\nforbiden = []\n").is_err());
+}

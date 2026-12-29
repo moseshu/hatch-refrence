@@ -118,7 +118,7 @@ pub fn bridge_call_with_facts(
     ctx: &ToolContext,
     before_run: &mut dyn FnMut(BeforeRun) -> Result<hatch_tools::RunBasis>,
 ) -> BridgeOutcome {
-    let bridge = ToolBridge::from_specs(allowed_specs(tools, allowlist));
+    let bridge = ToolBridge::from_specs(allowed_specs(&tools.permitted(&gate.config), allowlist));
     let call = resolved.outer();
     let own = call.name.as_str();
     let invalid = || DispatchFacts::not_executed(None, Some("invalid".into()));

@@ -22,7 +22,7 @@
 use hatch_core::time::Timestamp;
 use hatch_core::{CancelToken, Error, Result};
 use crate::write_gate::{self, WriteTarget};
-use hatch_policy::{ActionLedger, Approval, ApprovalQueue, ApprovalStatus, LedgerState, WritePlace};
+use hatch_policy::{ActionLedger, Approval, ApprovalQueue, ApprovalStatus, LedgerState, PolicyConfig, WritePlace};
 use hatch_store::Db;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -126,6 +126,11 @@ pub trait ActionExecutor: Send + Sync {
     fn correction_target(&self, _payload: &Value) -> Option<Vec<String>> {
         None
     }
+    /// The [`crate::Tool::subject`] of the tool that made this payload, for
+    /// executors that run many tools; `None` where nothing tells.
+    fn tool_subject(&self, _payload: &Value) -> Option<String> {
+        None
+    }
     /// Independent read-only check. Never execute the action from here.
     fn verify(
         &self,
@@ -171,6 +176,7 @@ pub trait Upstream: Send + Sync {
 pub struct ExecutorRegistry {
     map: HashMap<String, Arc<dyn ActionExecutor>>,
     upstream: Option<Arc<dyn Upstream>>,
+    policy: PolicyConfig,
 }
 
 impl ExecutorRegistry {
@@ -186,6 +192,12 @@ impl ExecutorRegistry {
     /// Have every write admitted by `upstream` too.
     pub fn with_upstream(mut self, upstream: Arc<dyn Upstream>) -> Self {
         self.upstream = Some(upstream);
+        self
+    }
+
+    /// Run nothing `policy` forbids, whenever it was approved.
+    pub fn with_policy(mut self, policy: PolicyConfig) -> Self {
+        self.policy = policy;
         self
     }
 
@@ -363,6 +375,13 @@ fn execute_approved_inner(
         Some("done" | "reported_error" | "in_progress")
     );
     if !attempted {
+        // Forbidden since it was proposed: no approval lifts that.
+        if exec.tool_subject(&a.payload).is_some_and(|tool| reg.policy.forbids(&tool)) {
+            let why = "该工具已被配置禁止使用";
+            q.invalidate(approval_id, why, now)?;
+            db.audit(&a.origin, "approval_forbidden", &format!("{approval_id} — {why}"))?;
+            return Ok(ExecOutcome::Invalidated(format!("授权依据已失效：{why}")));
+        }
         exec.permitted(&a.payload, &ctx)?;
         if let Some(outcome) = apply_version_gate(db, &a, version_gate(&*exec, &a.payload, &ctx), now)? {
             return Ok(outcome);

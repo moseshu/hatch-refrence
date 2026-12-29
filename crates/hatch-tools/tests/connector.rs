@@ -313,3 +313,16 @@ fn correction_link_is_split_from_arguments_and_scoped_to_the_op() {
     assert_ne!(target("write_note", "a"), target("list_notes", "a"));
     assert_eq!(exec.correction_target(&json!({"op": "write_note"})), None);
 }
+
+/// An approved payload is recognised by the name its tool was offered under,
+/// which is how the configuration forbids it.
+#[test]
+fn an_approved_payload_names_the_tool_it_came_from() {
+    let exec = ConnectorCallExecutor::new(std::path::Path::new("/nonexistent"));
+    let tool = ConnectorTool::new(&manifest(), "write_note").unwrap();
+    let payload = json!({"connector": "notes", "op": "write_note", "arguments": {}});
+    assert_eq!(exec.tool_subject(&payload), Some(tool.subject()));
+    let mut policy = hatch_policy::PolicyConfig::default();
+    policy.forbid("connector_notes_write_note").unwrap();
+    assert!(policy.forbids(&tool.subject()));
+}

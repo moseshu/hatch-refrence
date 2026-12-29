@@ -250,6 +250,10 @@ impl Tool for McpTool {
         }
     }
 
+    fn description(&self) -> String {
+        self.info.description.clone()
+    }
+
     /// The full original definition's digest (not the rendered spec's:
     /// truncation and envelopes never change a tool's version), within the
     /// trust epoch the tool was offered under.
@@ -448,6 +452,10 @@ impl ActionExecutor for McpCallExecutor {
     /// configuration still declares it one.
     fn only_reads(&self, payload: &Value) -> bool {
         payload[PAYLOAD_READ_ONLY_KEY] == true
+    }
+
+    fn tool_subject(&self, payload: &Value) -> Option<String> {
+        Some(tool_subject_for(payload.get("server")?.as_str()?, payload.get("tool")?.as_str()?))
     }
 
     fn correction_target(&self, payload: &Value) -> Option<Vec<String>> {

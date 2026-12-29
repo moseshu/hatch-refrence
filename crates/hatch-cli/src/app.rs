@@ -497,6 +497,20 @@ impl App {
         Ok(Gatekeeper::new(cfg))
     }
 
+    /// Refuse a tool `[tools] forbidden` names, by its
+    /// [`hatch_tools::Tool::subject`]. For commands that call a third party
+    /// directly: `--approve` confirms a call, it does not lift the
+    /// configuration. Whoever may run it may also edit that.
+    pub fn check_not_forbidden(&self, subject: &str) -> Result<()> {
+        if self.policy_config()?.0.forbids(subject) {
+            anyhow::bail!(
+                "{} 已在 config.toml 的 [tools] forbidden 中禁用，未调用；--approve 不能跳过。确实要用时，先从配置中移除",
+                subject.trim_start_matches("tool:")
+            );
+        }
+        Ok(())
+    }
+
     /// The configured policy, and one note per setting lowered to its cap.
     pub fn policy_config(&self) -> Result<(PolicyConfig, Vec<String>)> {
         let mut notes = Vec::new();
@@ -508,6 +522,9 @@ impl App {
             if got != want {
                 notes.push(format!("提示：{k} 的自主度上限为 {got:?}，已从 {want:?} 下调"));
             }
+        }
+        for tool in &self.config.tools.forbidden {
+            cfg.forbid(tool)?;
         }
         Ok((cfg, notes))
     }
@@ -945,6 +962,7 @@ impl App {
     /// Executors for approved actions.
     pub fn executors(&self) -> Result<ExecutorRegistry> {
         let mut reg = ExecutorRegistry::new()
+            .with_policy(self.policy_config()?.0)
             .with(Arc::new(WriteFileExecutor))
             .with(Arc::new(ExecCommandExecutor {
                 sandbox: Arc::new(self.sandbox()?),

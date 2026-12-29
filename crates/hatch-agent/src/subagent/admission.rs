@@ -138,7 +138,7 @@ impl Relay<'_> {
             if q.by_key(&key)?.is_some() {
                 return Ok(Err("本次委派中已经登记过这个动作".to_string()));
             }
-            let write = Write { kind: &w.kind, class, origin: &w.origin, id: None, place };
+            let write = Write { kind: &w.kind, class, origin: &w.origin, id: None, place, payload: &w.payload };
             if let Some(risk) = write_gate::risks(self.db, None, &write)?.into_iter().next() {
                 return Ok(Err(risk.say));
             }
@@ -324,7 +324,7 @@ fn replay_one(db: &Db, run_id: &str, w: &ApprovalWire, now: &Timestamp) -> Resul
             (&w.place, &out)
         {
             // The user is told what stands against it as seen from here.
-            let write = Write { kind: &w.kind, class, origin: &w.origin, id: Some(&id), place };
+            let write = Write { kind: &w.kind, class, origin: &w.origin, id: Some(&id), place, payload: &w.payload };
             write_gate::show(&q, &id, &write_gate::risks(db, None, &write)?, now)?;
         }
         Ok(id)

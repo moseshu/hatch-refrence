@@ -394,7 +394,7 @@ pub fn with_corrects_approval_param(schema: &Value) -> Value {
                 CORRECTS_APPROVAL_ARG.into(),
                 serde_json::json!({
                     "type": "string",
-                    "description": "Optional approval ID (e.g. apr_...) of an earlier executed call that returned an error and is being corrected by this call."
+                    "description": "Optional approval ID (e.g. apr_...) of a failed call whose inputs you are correcting. Repeating the same request is a retry, even with this ID. Respect any limit on attempts."
                 }),
             );
         }

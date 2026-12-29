@@ -141,7 +141,55 @@ impl ApprovalQueue<'_> {
         Ok(open)
     }
 
-    fn write_place(&self, id: &str) -> Result<Option<WritePlace>> {
+    /// The approvals still waiting for the user as of `now`, oldest first,
+    /// of the conversation `origin` acts for, whichever work of it proposed
+    /// them; only those of `origin` itself when its source cannot be told.
+    pub fn waiting(&self, origin: &str, now: &Timestamp) -> Result<Vec<Approval>> {
+        let mut waiting = self.of_conversation(origin, Some(ApprovalStatus::Pending))?;
+        waiting.retain(|a| a.status_at(now) == ApprovalStatus::Pending);
+        Ok(waiting)
+    }
+
+    /// Every approval of the conversation `origin` acts for, or those with
+    /// this status, told apart as in [`Self::waiting`]. Oldest first.
+    pub fn of_conversation(&self, origin: &str, status: Option<ApprovalStatus>) -> Result<Vec<Approval>> {
+        let source = self.source_of(origin)?;
+        let mut sources: HashMap<String, bool> = HashMap::new();
+        let mut found = Vec::new();
+        for a in self.list(status)? {
+            let ours = match sources.get(&a.origin) {
+                Some(ours) => *ours,
+                None => {
+                    let ours = lineage::same_work(&a.origin, origin)
+                        || (source.is_some() && self.source_of(&a.origin)? == source);
+                    sources.insert(a.origin.clone(), ours);
+                    ours
+                }
+            };
+            if ours {
+                found.push(a);
+            }
+        }
+        found.reverse();
+        Ok(found)
+    }
+
+    /// Whether approval `id` was proposed after `than`. Their times are kept
+    /// to the second, which does not tell two of one turn apart.
+    pub fn proposed_after(&self, id: &str, than: &str) -> Result<bool> {
+        self.db()
+            .conn()
+            .query_row(
+                "SELECT COALESCE((SELECT rowid FROM approvals WHERE id = ?1) \
+                               > (SELECT rowid FROM approvals WHERE id = ?2), 0)",
+                params![id, than],
+                |r| r.get(0),
+            )
+            .db()
+    }
+
+    /// Where the write `id` went, if that was recorded.
+    pub fn write_place(&self, id: &str) -> Result<Option<WritePlace>> {
         let row: Option<(String, String)> = self
             .db()
             .conn()

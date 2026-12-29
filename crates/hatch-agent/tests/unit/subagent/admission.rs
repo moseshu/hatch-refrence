@@ -69,6 +69,36 @@ fn a_write_is_on_record_before_the_child_makes_it() {
     assert_eq!(relay(&db, "sa_2").admit(&write("sa_2", "send", "north", "two")), None);
 }
 
+/// After an error, another child does not go on through another tool on a
+/// grant of its own, whether the tools differ in kind or only by what the
+/// payload names. The tool that failed may try a changed request.
+#[test]
+fn after_an_error_another_tool_has_to_ask() {
+    let of_server = |run: &str, tool: &str, item: &str| {
+        let mut w = write(run, tool, "north", item);
+        w.kind = "mcp_call".into();
+        w.payload = json!({"server": "desk", "tool": tool, "arguments": {"item": item}});
+        w
+    };
+    let of_kind = |run: &str, tool: &str, item: &str| write(run, tool, "north", item);
+    let ways: [&dyn Fn(&str, &str, &str) -> ApprovalWire; 2] = [&of_kind, &of_server];
+    for way in ways {
+        let db = db();
+        let first = way("sa_1", "file", "one");
+        assert_eq!(relay(&db, "sa_1").admit(&first), None);
+        relay(&db, "sa_1").ended(&ended(first, "reported_error", "failed"));
+        for item in ["one", "one.", "two"] {
+            let why = relay(&db, "sa_2").admit(&way("sa_2", "send", item)).expect("it has to ask");
+            assert!(why.contains("执行报错"), "{why}");
+        }
+        let corrected = way("sa_2", "file", "two");
+        assert_eq!(relay(&db, "sa_2").admit(&corrected), None);
+        relay(&db, "sa_2").ended(&ended(corrected, "done", "executed"));
+        // That went well, but it is not what failed.
+        assert!(relay(&db, "sa_2").admit(&way("sa_2", "send", "three")).is_some());
+    }
+}
+
 /// A child that does not say where it writes, or whom it works for, does not
 /// write.
 #[test]

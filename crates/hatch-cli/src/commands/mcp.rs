@@ -312,6 +312,7 @@ pub(crate) fn call_checked(
     args: Value,
 ) -> Result<Value> {
     let server = cfg.name.as_str();
+    app.check_not_forbidden(&hatch_mcp::trust::tool_subject_for(server, tool))?;
     let store = hatch_mcp::TrustStore::new(&app.db);
     let identity = cfg.identity_value();
     let seen = store.seen(Some(server)).map_err(|e| anyhow!("{e}"))?;
@@ -473,6 +474,8 @@ pub fn run(home: Option<&Path>, cmd: McpCmd) -> Result<()> {
             approve,
         } => {
             let cfg = enabled_server(&servers, &server)?;
+            // Before the server is even started; asked again as the call goes out.
+            app.check_not_forbidden(&hatch_mcp::trust::tool_subject_for(&server, &tool))?;
             let args: Value =
                 serde_json::from_str(&args).map_err(|e| anyhow!("参数不是合法 JSON：{e}"))?;
             // Only the user's own declaration makes a call a read, never what

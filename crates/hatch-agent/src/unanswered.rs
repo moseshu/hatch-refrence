@@ -177,7 +177,7 @@ pub fn render_note(actions: &[UnansweredAction]) -> Option<String> {
         lines.push(format!("- and {} more.", actions.len() - MAX_ACTIONS));
     }
     lines.push(
-        "Do not report these to the user as done without checking the current state. On a later turn, use the current approval state or call approval_status directly with the ID.".to_string(),
+        "Do not report these to the user as done without checking the current state. On a later turn, use the current approval state or call approval_status directly with the ID. Being urged to go ahead is not their approval: do not propose the same action again through another tool.".to_string(),
     );
     Some(lines.join("\n"))
 }

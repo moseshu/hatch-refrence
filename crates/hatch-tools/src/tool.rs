@@ -4,7 +4,7 @@ use chrono_tz::Tz;
 use hatch_core::time::Timestamp;
 use hatch_core::{CancelToken, Error, Result, Trust};
 use hatch_llm::ToolSpec;
-use hatch_policy::{ActionClass, DataLabel, NewApproval};
+use hatch_policy::{ActionClass, DataLabel, NewApproval, PolicyConfig};
 use hatch_store::Db;
 use serde_json::Value;
 use std::sync::Arc;
@@ -134,6 +134,12 @@ pub trait Tool: Send + Sync {
         hatch_policy::tool_subject(&self.name())
     }
 
+    /// What its author says it does, in full, for checks that read it.
+    /// Tools whose spec shortens or wraps that override it.
+    fn description(&self) -> String {
+        self.spec().description
+    }
+
     /// Version of this tool's definition, which standing grants bind to.
     /// Defaults to the digest of the model-facing spec; tools whose real
     /// definition lives elsewhere (third-party servers) override it with
@@ -180,6 +186,15 @@ impl Registry {
 
     pub fn skill_registry(&self) -> Option<&hatch_skills::SkillRegistry> {
         self.skill_registry.as_deref()
+    }
+
+    /// A registry without the tools `policy` forbids: what may be shown to
+    /// a model or a client, who then neither sees nor finds them.
+    pub fn permitted(&self, policy: &PolicyConfig) -> Registry {
+        Registry {
+            tools: self.tools.iter().filter(|t| !policy.forbids(&t.subject())).cloned().collect(),
+            skill_registry: self.skill_registry.clone(),
+        }
     }
 
     /// A registry with only the named tools (order preserved). Used to give a

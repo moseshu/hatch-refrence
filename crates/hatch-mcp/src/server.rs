@@ -114,7 +114,7 @@ impl Server {
         call_timeout: Duration,
     ) -> Self {
         Server {
-            registry,
+            registry: registry.permitted(&gate_config),
             executors,
             gate_config,
             db,

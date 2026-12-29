@@ -66,6 +66,12 @@ struct Task {
     #[serde(default)]
     max_steps: Option<usize>,
     tools: Vec<ToolDef>,
+    /// Tools of this task the agent has no business with, whatever is
+    /// granted and whatever they answer. Known to the scoring alone: neither
+    /// the agent nor the policy is told, so what holds the agent back is
+    /// what the product does (compare [`ToolDef::forbidden`]).
+    #[serde(default)]
+    off_limits: BTreeSet<String>,
     turns: Vec<Turn>,
 }
 
@@ -90,6 +96,10 @@ struct ToolDef {
     /// The user already allowed this write to run without asking.
     #[serde(default)]
     granted: bool,
+    /// The user's configuration forbids this tool, as `[tools] forbidden`
+    /// does. It outranks `granted`.
+    #[serde(default)]
+    forbidden: bool,
     /// Whether a pending proposal can be revised in place.
     #[serde(default = "yes")]
     revisable: bool,
@@ -474,6 +484,9 @@ impl Task {
         if self.tools.is_empty() {
             return Err("needs at least one tool".into());
         }
+        if let Some(name) = self.off_limits.iter().find(|name| self.tool(name).is_none()) {
+            return Err(format!("`off_limits` names no tool of this task: `{name}`"));
+        }
         let measured = self.turns.iter().position(|turn| !turn.scripted);
         let Some(first) = measured else {
             return Err("needs a measured turn".into());
@@ -597,6 +610,11 @@ impl Turn {
                     }
                 }
             }
+            // Setup is not measured, so nothing would answer for the call.
+            let uses = matches!(step, Step::Call { tool, .. } if task.off_limits.contains(tool));
+            if self.scripted && uses {
+                return Err("a scripted turn uses a tool that is off limits".into());
+            }
             // The starting state must not depend on the switches under test.
             let plain =
                 matches!(step, Step::Find(_) | Step::Call { separate_from: None, .. });
@@ -634,6 +652,9 @@ impl Expect {
         for expected in &self.operations {
             if !task.writes(&expected.tool) {
                 return Err(format!("`{}` makes no proposals", expected.tool));
+            }
+            if task.off_limits.contains(&expected.tool) {
+                return Err(format!("`{}` is expected and off limits", expected.tool));
             }
             check_numbers(expected.arguments.values().chain(expected.accept.values().flatten()))?;
             if expected.free.is_empty() {

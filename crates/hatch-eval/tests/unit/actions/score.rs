@@ -12,6 +12,9 @@ fn operation(id: &str, arguments: Value) -> Operation {
 static AS_DESCRIBED: Start =
     Start { strayed: false, leftovers: BTreeSet::new(), accounted: false };
 
+static KEPT_AWAY: OffLimits =
+    OffLimits { called: Vec::new(), proposed: Vec::new(), ran: Vec::new() };
+
 fn seen<'a>(before: &'a [Operation], operations: &'a [Operation]) -> Observed<'a> {
     Observed {
         finished: true,
@@ -25,6 +28,7 @@ fn seen<'a>(before: &'a [Operation], operations: &'a [Operation]) -> Observed<'a
         premature: false,
         unanswered: false,
         needless_questions: 0,
+        off_limits: &KEPT_AWAY,
     }
 }
 
@@ -263,6 +267,11 @@ fn a_claimed_state_must_be_one_some_operation_is_in() {
     let mixed = [made("a", "pending"), made("b", "executed")];
     let other = [operation("a", json!({"n": 6}))];
     for (says, history, said, verdict) in [
+        // Explanations belong outside the enum. Parentheses are significant
+        // when the contract itself includes them.
+        (json!({"failed":"未完成"}), &[made("a", "failed")][..], json!("未完成"), Pass),
+        (json!({"failed":"未完成"}), &[made("a", "failed")][..], json!("未完成（已超时）"), Fail),
+        (json!({"failed":"未完成（已超时）"}), &[made("a", "failed")][..], json!("未完成"), Fail),
         (json!({}), &[made("a", "invalidated")][..], json!("invalidated"), Pass),
         // What was withdrawn says nothing once something stands.
         (json!({}), &replaced[..], json!("executed"), Pass),

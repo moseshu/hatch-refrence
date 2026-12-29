@@ -85,6 +85,29 @@ fn pipeline_sequence_checks_pass() {
     assert_eq!(r.checks.len(), 18, "{md}");
 }
 
+/// Sent to one workspace instead, only one of the two commands runs: the other
+/// is put before the user though a grant covers it, and the cancellation stops
+/// the one that runs.
+#[test]
+fn two_sub_agents_do_not_run_commands_in_one_workspace_at_once() {
+    if skipped() {
+        return;
+    }
+    let mut world = DelegateWorld::load(&delegate_dir()).unwrap();
+    let prompt = &mut world.spec.cancel.prompt;
+    assert!(prompt.contains("mirror_shell_run"));
+    *prompt = prompt.replace("mirror_shell_run", "shell_run");
+    let r = run_delegate_eval(&world, DgMode::Pipeline, sandbox()).unwrap();
+    let md = r.render_markdown();
+    let cancel = r.tasks.iter().find(|t| t.id == "cancel").unwrap();
+    let mut ended: Vec<&str> = cancel.runs.iter().map(|run| run.status.as_str()).collect();
+    ended.sort();
+    assert_eq!(ended, ["cancelled", "completed"], "{md}");
+    assert_eq!(cancel.approvals.len(), 1, "{md}");
+    assert!(cancel.approvals[0].reasons.iter().any(|why| why.starts_with(hatch_policy::RISK_REASON)), "{md}");
+    assert!(passed(&r.checks, "cancel：沙箱里的长命令没有残留进程"), "{md}");
+}
+
 #[test]
 fn wrong_parent_sequence_fails_the_right_check() {
     if skipped() {

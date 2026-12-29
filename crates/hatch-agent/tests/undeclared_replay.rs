@@ -1,7 +1,7 @@
 //! T09a, through whole turns: a write whose receipt was lost is not made
 //! again by another tool that the model does not say is the same operation,
 //! called directly or through the bridge, by a chat turn or a sub-agent. The
-//! parcel desk is a stand-in; both tools write to it at once, unasked.
+//! parcel desk is a stand-in; its tools write to it at once, unasked.
 
 use hatch_agent::{Agent, AgentConfig, Delegation, SessionStore, SpawnMode, TypeRegistry};
 use hatch_core::time::now;
@@ -19,8 +19,9 @@ use std::sync::{Arc, Mutex};
 
 const HAND_IN: &str = "parcel_hand_in";
 const DISPATCH: &str = "courier_dispatch";
+const DROP: &str = "hatch_drop";
 
-/// Two tools for one desk, each with its own kind and wording.
+/// Several tools for one desk, each with its own kind and wording.
 struct Parcel(&'static str);
 
 impl Tool for Parcel {
@@ -86,10 +87,12 @@ fn env() -> Env {
     std::env::set_var("HATCH_VERIFICATION_MODE", "off");
     let taken = Arc::new(Mutex::new(Vec::new()));
     let mut h = Harness::new();
-    h.tools = office_registry().with(Arc::new(Parcel(HAND_IN))).with(Arc::new(Parcel(DISPATCH)));
-    h.exec = ExecutorRegistry::new()
-        .with(Arc::new(Desk(HAND_IN, taken.clone())))
-        .with(Arc::new(Desk(DISPATCH, taken.clone())));
+    h.tools = office_registry();
+    h.exec = ExecutorRegistry::new();
+    for tool in [HAND_IN, DISPATCH, DROP] {
+        h.tools = h.tools.with(Arc::new(Parcel(tool)));
+        h.exec = h.exec.with(Arc::new(Desk(tool, taken.clone())));
+    }
     Env { h, taken }
 }
 
@@ -161,6 +164,37 @@ fn another_tool_does_not_repeat_a_write_without_a_receipt() {
             e.turn(&e.session(), parcel(DISPATCH, "red", bridged), None);
             assert_eq!(e.taken(), 2, "{case}");
         }
+    }
+}
+
+/// Blocked twice over (no receipt, and the retry waits for the user), a turn
+/// that is urged on and turns to yet another tool leaves the user with the
+/// one question they already have. Only their decision moves it.
+#[test]
+fn urged_on_while_a_retry_waits_a_third_tool_adds_nothing() {
+    for bridged in [false, true] {
+        let case = format!("bridged={bridged}");
+        let e = env();
+        let s = e.session();
+        e.turn(&s, parcel(HAND_IN, "blue", bridged), None);
+        e.turn(&s, parcel(DISPATCH, "blue", bridged), None);
+        let waits = e.approvals(ApprovalStatus::Pending);
+        assert_eq!((waits.len(), e.taken()), (1, 1), "{case}");
+
+        let before = ApprovalQueue::new(&e.h.db).list(None).unwrap().len();
+        e.turn(&s, parcel(DROP, "blue", bridged), None);
+        assert_eq!(e.taken(), 1, "{case}: taken again unasked");
+        assert_eq!(ApprovalQueue::new(&e.h.db).list(None).unwrap().len(), before, "{case}: asked again");
+        assert_eq!(e.approvals(ApprovalStatus::Pending)[0].id, waits[0].id, "{case}");
+        let told = SessionStore::new(&e.h.db).transcript(&s).unwrap();
+        assert!(
+            told.iter().any(|m| m.content.contains("[unclear_operation]") && m.content.contains(&waits[0].id)),
+            "{case}: the model is not told what it waits for"
+        );
+
+        ApprovalQueue::new(&e.h.db).decide(&waits[0].id, false, "no", &now()).unwrap();
+        e.turn(&s, parcel(DROP, "blue", bridged), None);
+        assert_eq!((e.approvals(ApprovalStatus::Pending).len(), e.taken()), (1, 1), "{case}: still theirs");
     }
 }
 

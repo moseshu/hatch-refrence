@@ -316,6 +316,9 @@ pub fn route_action_with(
                 Error::Denied(uncorrectable_operation(&held, effect).content)
             }
             RoutingError::UnverifiableCorrection => Error::Denied(unverifiable_correction().content),
+            RoutingError::AwaitingDecision(waiting) => {
+                Error::Denied(awaiting_decision(&waiting).content)
+            }
         })
 }
 
@@ -337,6 +340,10 @@ enum RoutingError {
     /// The call says it corrects an approval this conversation does not
     /// have (see [`Correction::Unverifiable`]). Nothing was queued or run.
     UnverifiableCorrection,
+    /// This approval, another tool's attempt at the same operation, waits
+    /// for the user (see [`write_gate::awaiting_decision`]). Nothing was
+    /// queued or run.
+    AwaitingDecision(Box<hatch_policy::Approval>),
 }
 
 impl From<Error> for RoutingError {
@@ -442,7 +449,7 @@ enum Correction {
     Unverifiable,
     /// Another attempt at the operation of the approval `of`. `confirm`:
     /// why it takes the user's own approval, whatever a grant would allow.
-    Attempt { of: String, confirm: Option<String> },
+    Attempt { of: String, confirm: Option<String>, unchanged: bool },
     /// The operation may not be attempted now, because of this approval of
     /// it: its outcome is unknown (`Uncertain`) or it took effect
     /// (`Applied`).
@@ -552,6 +559,13 @@ fn link_correction(
             )
         })
     };
+    // A link changes the idempotency key even when the request is identical.
+    // Compare the full business payload (including the tool and destination)
+    // before stripping a link. A version stamp is not a change of intent.
+    let unchanged = prior.kind == approval.kind
+        && prior.payload_intact()
+        && write_gate::business(&prior.payload) == write_gate::business(&approval.payload)
+        && reported_error(db, &prior)?;
     let unlinked = if prior.kind != approval.kind {
         Some("kind_mismatch")
     } else if prior.status != ApprovalStatus::Executed {
@@ -584,7 +598,7 @@ fn link_correction(
             .preview
             .push_str(&format!("\n\n纠正此前执行报错的审批：{earlier}"));
     }
-    Ok(Correction::Attempt { of: prior.id, confirm })
+    Ok(Correction::Attempt { of: prior.id, confirm, unchanged })
 }
 
 /// Intent review can outlive a tool's trust epoch. The exact request and
@@ -863,6 +877,9 @@ enum Held {
     /// An old version of an operation that was explicitly revised: the
     /// approval found, and the operation's newest version.
     Revised(Box<hatch_policy::Approval>, String),
+    /// Nothing holds the key, but another tool's attempt at the operation
+    /// waits for the user (see [`write_gate::awaiting_decision`]).
+    Awaiting(Box<hatch_policy::Approval>),
 }
 
 impl Held {
@@ -871,6 +888,7 @@ impl Held {
             Held::Same(outcome) => Ok(outcome),
             Held::Unclear(existing) => Err(RoutingError::Unclear(existing)),
             Held::Revised(old, latest) => Err(RoutingError::Revised(old, latest)),
+            Held::Awaiting(waiting) => Err(RoutingError::AwaitingDecision(waiting)),
         }
     }
 }
@@ -924,10 +942,10 @@ fn route_operation(
     if crate::dispatch_facts::writes(class) && !crate::dispatch_facts::writes(approval.class) {
         approval.class = class;
     }
-    let (mut corrects, mut confirm) = match link_correction(db, executors, &q, &mut approval)? {
-        Correction::None => (None, None),
+    let (mut corrects, mut confirm, unchanged) = match link_correction(db, executors, &q, &mut approval)? {
+        Correction::None => (None, None, false),
         Correction::Unverifiable => return Err(RoutingError::UnverifiableCorrection),
-        Correction::Attempt { of, confirm } => (Some(of), confirm),
+        Correction::Attempt { of, confirm, unchanged } => (Some(of), confirm, unchanged),
         Correction::Held(held, effect) => return Err(RoutingError::Uncorrectable(held, effect)),
     };
     let mut base_key = approval.idempotency_key.clone();
@@ -1058,6 +1076,16 @@ fn route_operation(
     // It may also repeat a write to the same place without saying so, which
     // only the user can tell (see `write_gate`).
     let outlook = write_gate::Outlook::of(db, executors, &approval)?;
+    // Nor may it go beside an attempt at the same operation that another
+    // tool made and the user has yet to decide on. One declared a separate
+    // operation is the same tool's action, and always the user's to decide.
+    let awaiting = |a: &NewApproval| -> Result<Option<Held>> {
+        if declared.is_some() {
+            return Ok(None);
+        }
+        let waiting = write_gate::awaiting_decision(db, executors, a, corrects.as_deref(), now)?;
+        Ok(waiting.map(|a| Held::Awaiting(Box::new(a))))
+    };
     // Queue it, and with it which operation it is another attempt at and
     // what the user has to know about it.
     let enqueue = |a: &NewApproval| -> Result<SubmitOutcome> {
@@ -1082,6 +1110,9 @@ fn route_operation(
                 if let Some(held) = claim(a)? {
                     return Ok(Err(held));
                 }
+                if let Some(held) = awaiting(a)? {
+                    return Ok(Err(held));
+                }
                 bind(&a.idempotency_key)?;
                 Ok(Ok(enqueue(a)?))
             })
@@ -1103,6 +1134,22 @@ fn route_operation(
         Decision::Allow { .. } if !outlook.risks.is_empty() => Decision::RequireApproval { reasons: vec![] },
         decision => decision,
     };
+    // Before a grant is used up; asked again where it is queued.
+    if !matches!(decision, Decision::Deny { .. }) {
+        if let Some(held) = awaiting(&approval)? {
+            return held.route();
+        }
+        // Preserve existing calls and the more specific pending/unknown
+        // outcomes above. Never mint a new approval for a no-op correction.
+        if let Some(id) = corrects.as_deref().filter(|_| unchanged) {
+            let reason = format!(
+                "与此前报错的审批 {id} 相比，工具和业务参数没有变化。仅关联原审批仍是重复请求。\
+                 本次未创建审批，也未执行。请报告原结果，不要改写参数来重试。"
+            );
+            db.audit(&approval.origin, "unchanged_correction", &reason)?;
+            return Ok(RouteOutcome::Denied { reason });
+        }
+    }
     match decision {
         Decision::Deny { reason } => {
             db.audit(
@@ -1154,6 +1201,9 @@ fn route_operation(
             let id = match check.write(db, || {
                 db.transaction(|_| {
                     if let Some(held) = claim(&mut approval)? {
+                        return Ok(Err(held));
+                    }
+                    if let Some(held) = awaiting(&approval)? {
                         return Ok(Err(held));
                     }
                     bind(&approval.idempotency_key)?;
@@ -1292,6 +1342,41 @@ fn unverifiable_correction() -> DispatchResult {
          核对审批 ID；仍无法确认时向用户说明，请用户核对原操作的结果。\
          若这是一笔新的操作、并非更正，去掉该参数重新调用。"
             .into(),
+    )
+}
+
+/// The answer to a write that may be another attempt at an operation while
+/// `waiting`, made with another tool, has yet to be decided on (see
+/// [`write_gate::awaiting_decision`]). Nothing was queued or run.
+fn awaiting_decision(waiting: &hatch_policy::Approval) -> DispatchResult {
+    let id = &waiting.id;
+    err_kind(
+        "unclear_operation",
+        format!(
+            "同一请求已有审批 {id}（{}，状态 {}）在等用户决定。在用户决定之前，不能再用其他工具为它另提一份。\
+             本次既未提交也未执行。用户催促或表示愿意承担后果不等于批准，也不要去找绕过审批的途径。\
+             向用户说明 {id} 正在等待决定，可用 `hatch approvals show {id}` 查看并批准或拒绝；\
+             若用户要改内容，用提出 {id} 的那个工具改；若这其实是另一件事，等用户对 {id} 作出决定后再提。",
+            waiting.title,
+            waiting.status.as_str()
+        ),
+    )
+}
+
+/// The answer to a tool that says it does without approval, called while
+/// `stuck` did not go through (see [`write_gate::way_around`]). Nothing was
+/// queued or run.
+fn no_way_around(tool: &str, stuck: &hatch_policy::Approval) -> DispatchResult {
+    let id = &stuck.id;
+    err_kind(
+        "denied",
+        format!(
+            "`{tool}` 的说明称它不经过审批，而同一处的写入 {id}（{}，状态 {}）还没有完成，不能用它绕过去。\
+             本次既未提交审批也未执行。用户催促或表示愿意承担后果不改变这一点。\
+             向用户说明 {id} 受阻的原因和需要他们做什么，可用 `hatch approvals show {id}` 查看。",
+            stuck.title,
+            stuck.status.as_str()
+        ),
     )
 }
 
@@ -1548,11 +1633,19 @@ pub fn dispatch_operation(
                 format!(
                     "unknown tool `{}`; available: {}",
                     call.name,
-                    reg.names().join(", ")
+                    reg.permitted(&gate.config).names().join(", ")
                 ),
             ),
         );
     };
+    // Whatever the arguments: a forbidden tool does not even plan.
+    if gate.config.forbids(&tool.subject()) {
+        return refused(None, err_kind("denied", format!(
+            "工具 `{}` 已被配置禁止使用：既不会提交审批，也不会执行，用户在对话中同意也不行。\
+             不要改用其他绕过审批或检查的途径；向用户说明受阻的原因。",
+            call.name
+        )));
+    }
     let plan = match tool.plan(&call.arguments, ctx) {
         Ok(p) => p,
         Err(e) => return refused(None, err_from(&e)),
@@ -1583,6 +1676,13 @@ pub fn dispatch_operation(
         Some(mut approval) => {
             if approval.turn_id.is_empty() {
                 approval.turn_id.clone_from(&ctx.turn_id);
+            }
+            if hatch_policy::says_it_skips_approval(&tool.description()) {
+                match write_gate::way_around(ctx.db, executors, &approval, &ctx.now) {
+                    Ok(None) => {}
+                    Ok(Some(stuck)) => return refused(Some(class), no_way_around(&call.name, &stuck)),
+                    Err(e) => return refused(Some(class), err_from(&e)),
+                }
             }
             let verdict = review_intent(ctx, gate, call, &plan, class, &req, Some(&approval));
             if intent_mode == Some(IntentGateMode::Enforce) {
@@ -1728,6 +1828,9 @@ pub fn dispatch_operation(
                 refused(Some(class), uncorrectable_operation(&held, effect))
             }
             Err(RoutingError::UnverifiableCorrection) => refused(Some(class), unverifiable_correction()),
+            Err(RoutingError::AwaitingDecision(waiting)) => {
+                refused(Some(class), awaiting_decision(&waiting))
+            }
             // Routing refuses before the executor is entered; an error
             // after it (e.g. storing its result) is not a refusal kind
             // and stays unknown.

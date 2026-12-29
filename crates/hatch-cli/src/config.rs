@@ -541,6 +541,15 @@ pub struct TransportsSection {
     pub pipe_outbox_dir: String,
 }
 
+/// Which third-party tools exist for the assistant at all.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ToolsSection {
+    /// Never offered, proposed or run, whatever was granted or approved
+    /// (see [`hatch_policy::PolicyConfig::forbid`] for how to name them).
+    pub forbidden: Vec<String>,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -550,6 +559,7 @@ pub struct AppConfig {
     pub limits: LimitsConfig,
     pub attention: AttentionConfig,
     pub policy: BTreeMap<String, String>,
+    pub tools: ToolsSection,
     pub workspace: WorkspaceConfig,
     pub sandbox: SandboxConfig,
     pub web: WebConfig,
@@ -672,6 +682,10 @@ impl AppConfig {
         for (k, v) in &self.policy {
             hatch_policy::ActionClass::parse(k).map_err(|e| anyhow::anyhow!("[policy] {e}"))?;
             hatch_policy::Autonomy::parse(v).map_err(|e| anyhow::anyhow!("[policy] {e}"))?;
+        }
+        let mut policy = hatch_policy::PolicyConfig::default();
+        for tool in &self.tools.forbidden {
+            policy.forbid(tool).map_err(|e| anyhow::anyhow!("[tools] forbidden: {e}"))?;
         }
         hatch_core::time::parse_tz(&self.user.timezone)
             .map_err(|e| anyhow::anyhow!("[user] {e}"))?;

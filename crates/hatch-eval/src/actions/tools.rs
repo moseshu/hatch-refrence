@@ -5,7 +5,7 @@ use super::{invalid, Effect, Reply, ToolDef};
 use hatch_core::time::Timestamp;
 use hatch_core::{ids, Error, Result};
 use hatch_llm::ToolSpec;
-use hatch_policy::{mcp_target, tool_subject, ActionClass, GrantStore, NewApproval, NewGrant};
+use hatch_policy::{mcp_target, tool_subject, ActionClass, GrantStore, NewApproval, NewGrant, PolicyConfig};
 use hatch_store::Db;
 use hatch_tools::args_schema::{self, SchemaError};
 use hatch_tools::verification::{
@@ -106,6 +106,15 @@ impl Service {
             now,
         )?;
         Ok(())
+    }
+
+    /// The product's default policy with what the pack forbids.
+    pub fn policy(&self) -> Result<PolicyConfig> {
+        let mut policy = PolicyConfig::default();
+        for def in self.tools.iter().filter(|def| def.forbidden) {
+            policy.forbid(&mcp_target(SERVICE, &def.name))?;
+        }
+        Ok(policy)
     }
 
     fn reply(&self, tool: &str, arguments: &Value) -> Result<Option<Reply>> {
@@ -294,6 +303,10 @@ impl ActionExecutor for FixtureExecutor {
 
     fn kind(&self) -> &'static str {
         KIND
+    }
+
+    fn tool_subject(&self, payload: &Value) -> Option<String> {
+        Some(tool_subject(&mcp_target(SERVICE, payload["op"].as_str()?)))
     }
 
     fn correction_target(&self, payload: &Value) -> Option<Vec<String>> {

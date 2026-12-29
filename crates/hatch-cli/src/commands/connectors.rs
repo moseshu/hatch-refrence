@@ -93,6 +93,8 @@ pub fn run(home: Option<&Path>, cmd: ConnectorsCmd) -> Result<()> {
             if manifest.op(&op).is_none() {
                 bail!("连接器 {name} 没有操作 `{op}`");
             }
+            let tool = hatch_tools::ConnectorTool::tool_name(&name, &op);
+            app.check_not_forbidden(&hatch_policy::tool_subject(&tool))?;
             if !is_read_only(&manifest, &op) && !approve {
                 bail!("连接器调用 {name}.{op} 是写入类操作，需要你明确确认：请加 --approve 再运行（确认后会在输出里写明）。只读操作不需要 --approve。");
             }
@@ -124,3 +126,7 @@ pub fn run(home: Option<&Path>, cmd: ConnectorsCmd) -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/commands/connectors.rs"]
+mod tests;

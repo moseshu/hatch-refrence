@@ -201,6 +201,12 @@ impl ActionExecutor for ConnectorCallExecutor {
         "connector_call"
     }
 
+    fn tool_subject(&self, payload: &Value) -> Option<String> {
+        let connector = payload.get("connector")?.as_str()?;
+        let op = payload.get("op")?.as_str()?;
+        Some(hatch_policy::tool_subject(&ConnectorTool::tool_name(connector, op)))
+    }
+
     fn correction_target(&self, payload: &Value) -> Option<Vec<String>> {
         let connector = payload.get("connector")?.as_str()?;
         let op = payload.get("op")?.as_str()?;

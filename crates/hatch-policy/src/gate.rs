@@ -3,6 +3,7 @@
 //! The decision is a pure function of the configured autonomy, the request and
 //! the active grants. Rules, in order:
 //!
+//! 0. A tool the user's configuration forbids → **Deny**, whatever grants say.
 //! 1. Carrying a `Secret` label → **Deny**.
 //! 2. Autonomy `Suggest` (payments by default and by ceiling) → **Deny** (suggest only).
 //! 3. Collect approval reasons:
@@ -23,19 +24,26 @@
 //! Moses <moseshu25@gmail.com>
 
 use crate::action::{ActionClass, Autonomy, DataLabel};
-use crate::grants::{Grant, POLICY_SUBJECT};
+use crate::grants::{tool_subject, third_party_pattern_matches, valid_third_party_pattern, Grant, POLICY_SUBJECT};
 use hatch_core::time::Timestamp;
+use hatch_core::{Error, Result};
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Debug, Serialize)]
 pub struct PolicyConfig {
     autonomy: BTreeMap<ActionClass, Autonomy>,
+    /// See [`PolicyConfig::forbid`].
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    forbidden: BTreeSet<String>,
 }
 
 impl Default for PolicyConfig {
     fn default() -> Self {
-        PolicyConfig { autonomy: ActionClass::ALL.into_iter().map(|c| (c, c.default_autonomy())).collect() }
+        PolicyConfig {
+            autonomy: ActionClass::ALL.into_iter().map(|c| (c, c.default_autonomy())).collect(),
+            forbidden: BTreeSet::new(),
+        }
     }
 }
 
@@ -46,6 +54,8 @@ impl PolicyConfig {
 
     /// Version of this configuration: changes whenever any class's
     /// autonomy (or the policy code's version) changes. Grants bind to it.
+    /// What is forbidden is left out: it outranks every grant, and forbidding
+    /// one tool is no reason to void the grants of the others.
     pub fn version(&self) -> String {
         hatch_core::digest::version_digest(
             "hatch.policy",
@@ -58,6 +68,33 @@ impl PolicyConfig {
         let eff = level.min(c.autonomy_ceiling());
         self.autonomy.insert(c, eff);
         eff
+    }
+
+    /// Never offer, propose or run these third-party tools: one MCP tool
+    /// (`mcp:<server>/<tool>`), a server's (`mcp:<server>/*`), or one
+    /// connector operation by its tool name (`connector_<name>_<op>`).
+    ///
+    /// Only the user's configuration says so. A tool's own description never
+    /// does, neither to forbid it nor to lift this. Built-in tools are set by
+    /// class, with [`PolicyConfig::set`].
+    pub fn forbid(&mut self, tool: &str) -> Result<()> {
+        let connector = tool.strip_prefix("connector_").is_some_and(|rest| {
+            !rest.is_empty() && !rest.contains(|c: char| c.is_whitespace() || c == '*')
+        });
+        if tool.trim() != tool || tool == "*" || !(connector || valid_third_party_pattern(tool)) {
+            return Err(Error::Invalid(format!(
+                "`{tool}` names no third-party tool: use mcp:<server>/<tool>, mcp:<server>/* or connector_<name>_<op>"
+            )));
+        }
+        self.forbidden.insert(tool.to_string());
+        Ok(())
+    }
+
+    /// Whether the tool with this [`tool_subject`] is forbidden.
+    pub fn forbids(&self, subject: &str) -> bool {
+        self.forbidden.iter().any(|f| {
+            subject.strip_prefix("tool:").is_some_and(|tool| f == tool || third_party_pattern_matches(f, tool))
+        })
     }
 }
 
@@ -141,6 +178,11 @@ impl Gatekeeper {
         let Some(class) = req.class else {
             return Decision::Deny { reason: "action has no class".into() };
         };
+        let named = class == ActionClass::ThirdPartyCall
+            && req.recipients.iter().any(|target| self.config.forbids(&tool_subject(target)));
+        if named || req.versions.keys().any(|subject| self.config.forbids(subject)) {
+            return Decision::Deny { reason: "该工具已被配置禁止使用".into() };
+        }
         if req.labels.contains(&DataLabel::Secret) {
             return Decision::Deny { reason: "包含密码/验证码等秘密信息，禁止外发或存储".into() };
         }

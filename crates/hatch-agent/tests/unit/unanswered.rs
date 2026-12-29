@@ -102,6 +102,7 @@ fn render_note_names_actions_and_caps_the_list() {
         note.contains("Do not report these to the user as done"),
         "{note}"
     );
+    assert!(note.contains("not their approval"), "{note}");
     let many: Vec<UnansweredAction> = (0..12)
         .map(|i| UnansweredAction {
             id: format!("a{i}"),

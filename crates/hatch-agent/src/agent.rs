@@ -599,7 +599,7 @@ impl<'a> Agent<'a> {
     /// when the allowlist names a delegate tool.
     pub fn tool_specs(&self) -> Vec<ToolSpec> {
         let bridge =
-            ToolBridge::from_specs(bridge::allowed_specs(self.tools, &self.config.skill_tools));
+            ToolBridge::from_specs(bridge::allowed_specs(&self.tools.permitted(&self.gate.config), &self.config.skill_tools));
         let mut specs = bridge.listed().to_vec();
         let can_delegate = self.config.skill_tools.as_ref().is_none_or(|a| {
             a.iter()

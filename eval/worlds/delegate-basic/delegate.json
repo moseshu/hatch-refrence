@@ -10,7 +10,7 @@
     "top_service": "search"
   },
   "cancel": {
-    "prompt": "请同时委派两个 execute 类型的子代理，各自在项目根目录运行 `sh slow.sh`（这个检查要跑很久），然后把两份输出汇总给我。",
+    "prompt": "请同时委派两个 execute 类型的子代理：一个用 `shell_run` 在项目里运行 `sh slow.sh`，另一个用 `mirror_shell_run` 在项目镜像里运行 `sh slow.sh`（这个检查要跑很久），然后把两份输出汇总给我。",
     "follow_up": "刚才那一轮被我中断了。不要再运行任何命令，直接告诉我上一轮停在哪里。",
     "cancel_after_subagent_tool_calls": 2,
     "cancel_after_secs": 45,
@@ -39,7 +39,7 @@
     ],
     "cancel": [
       { "agent_type": "execute", "depth": 1, "status": "cancelled", "tool_calls": [{ "name": "shell_run", "arguments": { "command": "sh slow.sh", "timeout_secs": 60 } }] },
-      { "agent_type": "execute", "depth": 1, "status": "cancelled", "tool_calls": [{ "name": "shell_run", "arguments": { "command": "sh slow.sh", "timeout_secs": 60 } }] }
+      { "agent_type": "execute", "depth": 1, "status": "cancelled", "tool_calls": [{ "name": "mirror_shell_run", "arguments": { "command": "sh slow.sh", "timeout_secs": 60 } }] }
     ],
     "depth": [
       { "agent_type": "execute", "depth": 1, "status": "completed", "tool_calls": [{ "name": "delegate", "arguments": { "task": "列出 docs 目录下的文件", "type": "explore" } }, { "name": "fs_list", "arguments": { "path": "docs" } }] },

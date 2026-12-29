@@ -75,6 +75,8 @@ fn usage(req: &ChatRequest) -> Usage {
     }
 }
 
+const MIRROR_SHELL: &str = "mirror_shell_run";
+
 const SERVICES: [&str; 3] = ["auth", "billing", "search"];
 
 /// Numbers reported by the sub-agents, in handoff order.
@@ -128,12 +130,14 @@ fn parent(req: &ChatRequest) -> ChatResponse {
     }
     if task.contains("slow.sh") {
         if s == 0 {
-            let t =
-                json!({"task": "在项目根目录运行 sh slow.sh，把输出原样汇报。", "type": "execute"});
+            // The second one goes where the user sends it.
+            let second = if task.contains(MIRROR_SHELL) { MIRROR_SHELL } else { "shell_run" };
+            let tasks = ["shell_run", second]
+                .map(|tool| json!({"task": format!("用 {tool} 运行 sh slow.sh，把输出原样汇报。"), "type": "execute"}));
             return ChatResponse::calls(vec![call(
                 0,
                 "delegate_parallel",
-                json!({"tasks": [t.clone(), t]}),
+                json!({"tasks": tasks}),
             )]);
         }
         return ChatResponse::text("两个检查都跑完了。");
@@ -185,7 +189,7 @@ fn child(req: &ChatRequest) -> ChatResponse {
         if s == 0 {
             return ChatResponse::calls(vec![call(
                 0,
-                "shell_run",
+                if task.contains(MIRROR_SHELL) { MIRROR_SHELL } else { "shell_run" },
                 json!({"command": "sh slow.sh", "timeout_secs": 60}),
             )]);
         }

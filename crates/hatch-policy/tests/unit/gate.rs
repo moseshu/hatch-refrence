@@ -141,3 +141,41 @@ fn grants_bound_to_another_version_waive_nothing() {
     // The same configuration built twice has one version.
     assert_eq!(PolicyConfig::default().version(), PolicyConfig::default().version());
 }
+
+#[test]
+fn a_forbidden_tool_is_denied_whatever_was_granted() {
+    let now = hatch_core::time::now();
+    let target = "mcp:desk/side_door";
+    let request = |target: &str| ActionRequest {
+        recipients: vec![target.into()],
+        ..ActionRequest::new(ActionClass::ThirdPartyCall, "x")
+    };
+    let granted = Grant { class: ActionClass::ThirdPartyCall, recipients: vec!["*".into()], ..grant(true) };
+    let plain = PolicyConfig::default();
+    for forbidden in [target, "mcp:desk/*"] {
+        let mut policy = plain.clone();
+        policy.forbid(forbidden).unwrap();
+        // It voids no grant of another tool.
+        assert_eq!(policy.version(), plain.version());
+        let g = Gatekeeper::new(policy);
+        let decide = |r: &ActionRequest| g.evaluate(r, &[granted.clone()], &now);
+        assert!(matches!(decide(&request(target)), Decision::Deny { .. }), "{forbidden}");
+        assert!(!matches!(decide(&request("mcp:desk2/side_door")), Decision::Deny { .. }), "{forbidden}");
+        // Whatever class it claims, by its identity alone.
+        let mut read = ActionRequest::new(ActionClass::ReadPersonal, "x");
+        read.versions.insert(tool_subject(target), "v".into());
+        assert!(matches!(decide(&read), Decision::Deny { .. }), "{forbidden}");
+    }
+}
+
+#[test]
+fn only_a_third_party_tool_can_be_named_as_forbidden() {
+    let mut policy = PolicyConfig::default();
+    for bad in ["", "*", "side_door", "exec_command", "mcp:desk", "mcp:desk/side*", " mcp:desk/a", "connector_", "connector_a_*"] {
+        assert!(policy.forbid(bad).is_err(), "{bad:?}");
+    }
+    policy.forbid("connector_legacy_submit").unwrap();
+    assert!(policy.forbids("tool:connector_legacy_submit"));
+    assert!(!policy.forbids("tool:connector_legacy_submit2"));
+    assert!(!policy.forbids("connector_legacy_submit"), "a subject says what it is");
+}

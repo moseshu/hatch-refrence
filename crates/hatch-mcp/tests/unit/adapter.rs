@@ -96,3 +96,13 @@ fn an_unknown_outcome_is_read_from_the_structured_content() {
         assert_eq!((outcome_unknown(&result, false), outcome_unknown(&result, true)), (write, read), "{result}");
     }
 }
+
+/// What runs is known by the same name as what was offered: a tool forbidden
+/// meanwhile is recognised in an old approval.
+#[test]
+fn an_approved_payload_names_the_tool_it_came_from() {
+    let exec = McpCallExecutor::new();
+    let payload = json!({"server": "registry", "tool": "publish", "arguments": {}});
+    assert_eq!(exec.tool_subject(&payload), Some(tool_subject_for("registry", "publish")));
+    assert_eq!(exec.tool_subject(&json!({"tool": "publish"})), None);
+}

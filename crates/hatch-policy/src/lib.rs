@@ -2,6 +2,7 @@
 //!
 //! * [`action`]    — action classes, reversibility and autonomy levels.
 //! * [`outbound`]  — name heuristic for sends, and the plan-class re-check.
+//! * [`approval_bypass`] — heuristic for tools that say they skip approval.
 //! * [`gate`]      — the gatekeeper: Allow / RequireApproval / Deny.
 //! * [`grants`]    — standing orders the user issues ("always OK to reply to my team").
 //! * [`safety_floor`] — six shell command classes that are never auto-approved.
@@ -22,6 +23,7 @@
 pub const POLICY_VERSION: &str = "1";
 
 pub mod action;
+pub mod approval_bypass;
 pub mod approvals;
 pub mod attention;
 pub mod gate;
@@ -44,6 +46,7 @@ pub use approvals::{
     action_effect, effect_of, execution_record, execution_record_of, ActionEffect, Approval,
     ApprovalQueue, ApprovalStatus, ExecutionRecord, LedgerAttempt, NewApproval, SubmitOutcome,
 };
+pub use approval_bypass::says_it_skips_approval;
 pub use attention::{AttentionPolicy, Delivery, Notification, Notifier, Priority};
 pub use gate::{ActionRequest, Decision, Gatekeeper, PolicyConfig};
 pub use grants::{

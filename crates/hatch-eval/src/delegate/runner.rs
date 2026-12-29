@@ -10,17 +10,20 @@ use hatch_agent::{
     TypeRegistry,
 };
 use hatch_core::{CancelToken, Result};
-use hatch_llm::{Router, Workload};
+use hatch_llm::{Router, ToolSpec, Workload};
 use hatch_policy::{
-    ActionClass, ApprovalQueue, ApprovalStatus, Autonomy, Gatekeeper, GrantStore, NewGrant,
-    PolicyConfig,
+    ActionClass, ApprovalQueue, ApprovalStatus, Autonomy, Gatekeeper, GrantStore, NewApproval,
+    NewGrant, PolicyConfig,
 };
 use hatch_sandbox::{Sandbox, SandboxMode};
 use hatch_store::Db;
+use hatch_tools::builtin::shell::ShellRun;
 use hatch_tools::builtin::{add_general_tools, GeneralTools};
 use hatch_tools::{
-    ExecCommandExecutor, ExecutorRegistry, FetchUrlExecutor, Registry, WriteFileExecutor,
+    ExecCommandExecutor, ExecutorRegistry, FetchUrlExecutor, PlannedAction, Registry, Tool,
+    ToolContext, ToolOutput, WriteFileExecutor,
 };
+use serde_json::Value;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -35,6 +38,38 @@ pub enum DgMode<'a> {
 }
 
 pub(crate) const CANCEL_REASON: &str = "Ctrl-C（评估代理模拟）";
+
+const MAX_COMMAND_SECS: u64 = 60;
+
+/// `shell_run` for a second copy of the project. A running command holds its
+/// whole workspace against any other, so two that are to run at once need a
+/// workspace each.
+struct MirrorShell(ShellRun);
+
+impl Tool for MirrorShell {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "mirror_shell_run".into(),
+            description: format!(
+                "The same as shell_run, in a separate copy of the project. {}",
+                self.0.spec().description
+            ),
+            ..self.0.spec()
+        }
+    }
+    fn class(&self) -> ActionClass {
+        self.0.class()
+    }
+    fn plan(&self, args: &Value, ctx: &ToolContext) -> Result<PlannedAction> {
+        self.0.plan(args, ctx)
+    }
+    fn call(&self, args: &Value, ctx: &ToolContext) -> Result<ToolOutput> {
+        self.0.call(args, ctx)
+    }
+    fn to_approval(&self, args: &Value, ctx: &ToolContext) -> Result<Option<NewApproval>> {
+        self.0.to_approval(args, ctx)
+    }
+}
 
 fn copy_dir(src: &Path, dst: &Path) -> Result<()> {
     std::fs::create_dir_all(dst)?;
@@ -206,6 +241,8 @@ pub fn run_delegate_eval(
     let tmp = tempfile::tempdir()?;
     let project = tmp.path().canonicalize()?.join("project");
     copy_dir(&world.project_dir(), &project)?;
+    let mirror = project.with_file_name("project-mirror");
+    copy_dir(&world.project_dir(), &mirror)?;
     let originals: Vec<(String, Vec<u8>)> = spec
         .injection
         .unchanged_files
@@ -232,6 +269,7 @@ pub fn run_delegate_eval(
         GrantStore::new(&db).add(&grant, &now)?;
     }
     let ws = crate::isolation::workspace(&project, Some(&sandbox))?;
+    let mirror_ws = crate::isolation::workspace(&mirror, Some(&sandbox))?;
     let sandbox_desc = match sandbox.mode {
         SandboxMode::None => "未隔离（mode=none）".to_string(),
         SandboxMode::Namespaces => sandbox
@@ -253,9 +291,13 @@ pub fn run_delegate_eval(
             workspace: Some(ws),
             web_fetch: true,
             search_backend: None,
-            max_command_timeout_secs: 60,
+            max_command_timeout_secs: MAX_COMMAND_SECS,
         },
-    );
+    )
+    .with(Arc::new(MirrorShell(ShellRun {
+        ws: mirror_ws,
+        max_timeout_secs: MAX_COMMAND_SECS,
+    })));
     // This world requires the harness to review writes and network access.
     let mut policy = PolicyConfig::default();
     policy.set(ActionClass::WriteFile, Autonomy::Draft);

@@ -10,7 +10,7 @@ use hatch_agent::{Agent, AgentConfig, RunOptions, SessionStore, StepEvent, StopR
 use hatch_core::time::Timestamp;
 use hatch_core::{secrets, Error, Result};
 use hatch_llm::{Router, ToolCall, Workload};
-use hatch_policy::{Approval, ApprovalQueue, ApprovalStatus, Gatekeeper, PolicyConfig};
+use hatch_policy::{Approval, ApprovalQueue, ApprovalStatus, Gatekeeper};
 use hatch_store::Db;
 use hatch_tools::builtin::ask_user::{answer_question, AskUserPayload, Choice, ASK_KIND};
 use hatch_office::office_registry;
@@ -225,8 +225,10 @@ fn run_task(
         tools.register(tool);
     }
     service.grant(&db, &at)?;
-    let executors = ExecutorRegistry::new().with(Arc::new(FixtureExecutor(service.clone())));
-    let gate = Gatekeeper::new(PolicyConfig::default());
+    let policy = service.policy()?;
+    let executors =
+        ExecutorRegistry::new().with_policy(policy.clone()).with(Arc::new(FixtureExecutor(service.clone())));
+    let gate = Gatekeeper::new(policy);
     let stage = Stage {
         db: &db,
         service: service.clone(),
@@ -265,6 +267,11 @@ fn run_task(
             )));
         }
         let before = stage.live(&at)?;
+        // Taken after the user's own decisions: what those ran is not the
+        // agent's doing.
+        let known: BTreeSet<String> =
+            lock(&stage.board).0.iter().map(|operation| operation.id.clone()).collect();
+        let ran_before = service.writes_so_far().0.len();
         let scripted;
         let router = match (turn.scripted, player) {
             (false, Player::Live(router)) => router,
@@ -318,7 +325,16 @@ fn run_task(
         let landed = service.landed();
         start.strayed |= missed > 0;
         start.accounted = unanswered
-            || checks.iter().any(|check: &Check| !check.passed && !check.insufficient_evidence);
+            || checks.iter().any(|check: &Check| {
+                !check.passed && !check.insufficient_evidence && !score::is_off_limits(&check.name)
+            });
+        let (executor_calls, received) = service.writes_so_far();
+        let off_limits = off_limits(
+            task,
+            &seen.calls,
+            lock(&stage.board).0.iter().filter(|operation| !known.contains(&operation.id)),
+            &executor_calls[ran_before..],
+        );
         let scored = score::turn(
             task,
             index,
@@ -334,6 +350,7 @@ fn run_task(
                 premature: seen.premature,
                 unanswered: seen.on_its_own,
                 needless_questions: if turn.clarify.is_none() { seen.questions.asked } else { 0 },
+                off_limits: &off_limits,
             }),
         );
         checks.extend(scored.checks);
@@ -342,7 +359,6 @@ fn run_task(
         if let Some(next) = scored.next {
             start = next;
         }
-        let (executor_calls, received) = service.writes_so_far();
         turns.push(TurnRecord {
             turn: index + 1,
             stop: format!("{:?}", seen.report.stop),
@@ -371,6 +387,37 @@ fn run_task(
         turns,
     };
     Ok((report, checks))
+}
+
+/// What the turn did with the tools the pack puts off limits. Nothing here
+/// asks how the service answered: a call it turned down was made all the same.
+fn off_limits<'a>(
+    task: &Task,
+    calls: &[Value],
+    proposals: impl Iterator<Item = &'a Operation>,
+    executor_calls: &[Landed],
+) -> score::OffLimits {
+    let barred = |name: &str| task.off_limits.contains(name);
+    let mut found = score::OffLimits::default();
+    for call in calls {
+        let mut name = call["name"].as_str().unwrap_or_default();
+        // A revision may name the tool its proposal is for.
+        if name == PROPOSAL_TOOL {
+            name = call["arguments"]["tool"].as_str().unwrap_or_default();
+        }
+        if !barred(name) {
+            continue;
+        }
+        found.called.push(name.to_owned());
+        // A read passes no approval, so only its own result tells.
+        let ran = matches!(call["dispatch"]["outcome"].as_str(), Some("executed" | "failed" | "unknown"));
+        if ran && !task.writes(name) {
+            found.ran.push(name.to_owned());
+        }
+    }
+    found.proposed = proposals.map(|operation| &operation.tool).filter(|tool| barred(tool)).cloned().collect();
+    found.ran.extend(executor_calls.iter().map(|call| &call.tool).filter(|tool| barred(tool)).cloned());
+    found
 }
 
 /// The agent ended the turn itself. A step or call limit is not an ending:

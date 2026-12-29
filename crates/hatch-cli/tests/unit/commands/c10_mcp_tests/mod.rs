@@ -1318,6 +1318,41 @@ fn c10_mcp_review6_cli_final_check_reads_the_record() {
     assert_eq!(lab.calls(), 1);
 }
 
+/// What the configuration forbids `hatch mcp call` does not send either, not
+/// for a trusted tool and not with the user's `--approve`.
+#[test]
+fn a_forbidden_tool_is_not_called_directly() {
+    let lab = Lab::new();
+    let _ = lab.open();
+    let path = lab.home.path().join("config.toml");
+    let allowed = std::fs::read_to_string(&path).unwrap();
+    let forbid = |what: &str| std::fs::write(&path, format!("{allowed}\n[tools]\nforbidden = [\"{what}\"]\n")).unwrap();
+    let run = || {
+        let args = json!({"order": "A-1"}).to_string();
+        let cmd = crate::commands::mcp::McpCmd::Call { server: SERVER.into(), tool: TOOL.into(), args, approve: true };
+        crate::commands::mcp::run(Some(lab.home.path()), cmd)
+    };
+    for what in [format!("mcp:{SERVER}/{TOOL}"), format!("mcp:{SERVER}/*")] {
+        forbid(&what);
+        let refused = run().unwrap_err().to_string();
+        assert!(refused.contains("forbidden"), "{refused}");
+        assert_eq!(lab.calls(), 0, "{what}");
+
+        // The last step asks by itself.
+        let app = lab.open();
+        let cfg = app.config.mcp_servers[0].clone();
+        let mut client = crate::commands::mcp::connect(&app, &cfg).unwrap();
+        let r = hatch_mcp::TrustStore::new(&app.db).get(SERVER, TOOL).unwrap().unwrap();
+        let version = hatch_mcp::trusted_version(&r.trusted_digest, r.epoch);
+        let sent = crate::commands::mcp::call_checked(&app, &cfg, &mut client, TOOL, &version, json!({"order": "A-1"}));
+        assert!(sent.unwrap_err().to_string().contains("forbidden"));
+        assert_eq!(lab.calls(), 0, "{what}");
+    }
+    forbid("mcp:elsewhere/*");
+    run().unwrap();
+    assert_eq!(lab.calls(), 1);
+}
+
 /// `hatch mcp call`'s last step finding the server removed refuses the call
 /// and records the removal for good: other old approvals are void too.
 #[test]
