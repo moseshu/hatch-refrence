@@ -5,7 +5,7 @@
 //! (`gate → approval → executor`). Skipped when Chromium is unavailable.
 
 use chrono::Duration;
-use hatch_browser::testkit::MockSite;
+use hatch_browser::testkit::{MockSite, HALFWAY};
 use hatch_browser::{find_chromium, Broker, BrowserConfig, ClickExpect, ClickKind};
 use hatch_core::CancelToken;
 use hatch_llm::ToolCall;
@@ -35,6 +35,11 @@ struct Env {
 }
 
 fn env() -> Option<Env> {
+    env_waiting(std::time::Duration::from_secs(30))
+}
+
+/// `patience`: how long a page may take to load or to answer.
+fn env_waiting(patience: std::time::Duration) -> Option<Env> {
     if find_chromium(None).is_none() {
         eprintln!("SKIP: no Chromium found");
         return None;
@@ -43,6 +48,7 @@ fn env() -> Option<Env> {
     let mut cfg = BrowserConfig::new(dir.path());
     cfg.allow_loopback = true;
     cfg.ca_bundle = None;
+    cfg.nav_timeout = patience;
     let broker = Arc::new(Broker::new(cfg));
     Some(Env {
         db: Db::open_in_memory().unwrap(),
@@ -539,4 +545,339 @@ fn executed_browser_submit_adds_result_page_recovery_hint_on_renavigation() {
     let fresh = call(&e, origin, false, "browser_open", json!({"url": e.site.url("/article")}));
     assert!(fresh.content.starts_with("已执行"), "{}", fresh.content);
     assert!(!fresh.content.contains("此前已执行浏览器提交审批"), "{}", fresh.content);
+}
+
+/// What the site does with a submission.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Site {
+    /// It ends the connection without a reply.
+    HangsUp,
+    /// It takes longer than anyone waits.
+    KeepsQuiet,
+    /// It begins to answer that all went well, and gets no further.
+    StopsHalfway,
+    Answers(u16),
+}
+
+/// A page to hand something in on, by loading the answer or by a script that
+/// stays on the page.
+fn request_page(by_script: bool) -> String {
+    let script = if by_script {
+        "onsubmit=\"event.preventDefault(); fetch('/request', {method: 'POST', body: \
+         new URLSearchParams(new FormData(this))}).then(r => { document.querySelector('h1').textContent = \
+         'Reply ' + r.status; })\""
+    } else {
+        ""
+    };
+    format!(
+        "<!doctype html><html><body><h1>Repair request</h1><form action='/request' method='post' {script}>\
+         <label>Item <input name='item' type='text'></label><button type='submit'>Hand in</button>\
+         </form></body></html>"
+    )
+}
+
+/// Hands in `item` on that page, up to where it waits for the user.
+fn request(e: &Env, item: &str) -> String {
+    let origin = "chat:s1";
+    let open = call(e, origin, false, "browser_open", json!({"url": e.site.url("/request")}));
+    let session = session_of(&open.content);
+    let typed = json!({"session": session, "ref": element(&open.content, "Item"), "text": item});
+    call(e, origin, true, "browser_type", typed);
+    let submit = json!({"session": session, "ref": element(&open.content, "Hand in")});
+    call(e, origin, true, "browser_click", submit).approval_id.expect("it waits for the user")
+}
+
+fn approve(e: &Env, id: &str) -> ExecOutcome {
+    let now = hatch_core::time::now();
+    ApprovalQueue::new(&e.db).decide(id, true, "ok", &now).unwrap();
+    execute_approved(&e.db, &e.exec, id, &now).unwrap()
+}
+
+fn request_env(by_script: bool, site: Site, delay: std::time::Duration) -> Option<Env> {
+    let mut e = env_waiting(std::time::Duration::from_secs(5))?;
+    e.site = MockSite::with_routes(move |method, _, _| {
+        if method != "POST" {
+            return Some((200, request_page(by_script)));
+        }
+        std::thread::sleep(delay);
+        match site {
+            Site::HangsUp => std::panic::resume_unwind(Box::new("no reply")),
+            Site::KeepsQuiet => {
+                std::thread::sleep(std::time::Duration::from_secs(9));
+                None
+            }
+            Site::StopsHalfway => {
+                Some((200, format!("<html><body><h1>Reply</h1>{HALFWAY}<p>Taken</p></body></html>")))
+            }
+            Site::Answers(status) => Some((status, "<html><body><h1>Reply</h1></body></html>".into())),
+        }
+    })
+    .unwrap();
+    Some(e)
+}
+
+/// T09a: once clicked, a submission the site gave no usable answer to may
+/// have been taken. It is unknown, and the next one to the site is for the
+/// user, however the page sent it.
+#[test]
+fn a_submission_without_an_answer_is_unknown_and_holds_the_site() {
+    for by_script in [false, true] {
+        for site in [Site::HangsUp, Site::KeepsQuiet, Site::StopsHalfway, Site::Answers(504)] {
+            let case = format!("by_script={by_script} {site:?}");
+            let Some(e) = request_env(by_script, site, std::time::Duration::ZERO) else { return };
+            let q = ApprovalQueue::new(&e.db);
+            let first = request(&e, "one lamp");
+            let outcome = approve(&e, &first);
+            assert!(matches!(outcome, ExecOutcome::Ambiguous(_)), "{case}: {outcome:?}");
+            assert_eq!(q.get(&first).unwrap().status, ApprovalStatus::NeedsReview, "{case}");
+            // The browser itself may try a broken connection once more.
+            let posted = e.site.submissions_to("/request").len();
+            assert!(posted >= 1, "{case}");
+
+            let next = request(&e, "two lamps");
+            assert!(q.get(&next).unwrap().reasons.iter().any(|r| r.contains(&first)), "{case}");
+            assert!(matches!(approve(&e, &next), ExecOutcome::Reconfirm(_)), "{case}");
+            assert_eq!(e.site.submissions_to("/request").len(), posted, "{case}: handed in again");
+        }
+    }
+}
+
+/// An answer that takes its time is waited for, and is one.
+#[test]
+fn a_submission_with_a_late_answer_is_done() {
+    for by_script in [false, true] {
+        let late = std::time::Duration::from_millis(1500);
+        let Some(e) = request_env(by_script, Site::Answers(200), late) else { return };
+        for item in ["one lamp", "two lamps"] {
+            let outcome = approve(&e, &request(&e, item));
+            assert!(
+                matches!(&outcome, ExecOutcome::Executed(page) if page.contains("Reply")),
+                "by_script={by_script} {item}: {outcome:?}"
+            );
+        }
+        assert_eq!(e.site.submissions_to("/request").len(), 2);
+    }
+}
+
+/// A site whose page, once clicked, runs `script` instead of submitting by
+/// itself; `submit()` in it sends the form. `/request` answers with
+/// `status`, `/count` with 500, and anything else with 200.
+fn scripted_env(script: &'static str, status: u16) -> Option<Env> {
+    let mut e = env_waiting(std::time::Duration::from_secs(5))?;
+    e.site = MockSite::with_routes(move |method, path, _| {
+        if method == "POST" {
+            let status = match path {
+                "/request" => status,
+                "/count" => 500,
+                _ => 200,
+            };
+            return Some((status, "{}".into()));
+        }
+        let handler = format!(
+            "onsubmit=\"event.preventDefault(); const form = this; const submit = () => fetch('/request', \
+             {{method: 'POST', body: new URLSearchParams(new FormData(form))}}); {script}\""
+        );
+        Some((200, request_page(false).replace("method='post'", &format!("method='post' {handler}"))))
+    })
+    .unwrap();
+    Some(e)
+}
+
+/// The filled in form goes to a draft, and the draft's number to `/request`.
+const TWO_STEPS: &str = "fetch('/draft', {method: 'POST', body: new URLSearchParams(new FormData(form))}) \
+     .then(r => r.text()).then(() => fetch('/request', {method: 'POST', body: 'id=draft-1'}));";
+
+/// T09a: a page that takes its time to submit, or sends something else
+/// first, is not taken to have done so, nor to have done nothing.
+#[test]
+fn a_submission_nobody_saw_an_answer_to_is_unknown() {
+    let cases = [
+        ("late", "setTimeout(submit, 1500);", 504, 1),
+        ("checked first", "fetch('/check', {method: 'POST', body: 'step=1'}).then(() => setTimeout(submit, 1500));", 504, 1),
+        ("later than anyone waits", "setTimeout(submit, 7000);", 200, 0),
+        ("checked, then later than anyone waits", "fetch('/check', {method: 'POST', body: 'step=1'}).then(() => setTimeout(submit, 7000));", 200, 0),
+        ("never", "", 200, 0),
+        ("by the number of a draft", TWO_STEPS, 504, 1),
+        // Nothing tells that this has no part in it.
+        ("then something else fails", "submit().then(() => fetch('/count', {method: 'POST', body: 'n=1'}));", 200, 1),
+        ("while something else fails", "fetch('/count', {method: 'POST', body: 'n=1'}); submit();", 200, 1),
+    ];
+    for (case, script, status, by_then) in cases {
+        let Some(e) = scripted_env(script, status) else { return };
+        let q = ApprovalQueue::new(&e.db);
+        let first = request(&e, "one lamp");
+        let outcome = approve(&e, &first);
+        assert!(matches!(outcome, ExecOutcome::Ambiguous(_)), "{case}: {outcome:?}");
+        assert_eq!(e.site.submissions_to("/request").len(), by_then, "{case}");
+
+        let next = request(&e, "two lamps");
+        assert!(q.get(&next).unwrap().reasons.iter().any(|r| r.contains(&first)), "{case}");
+        assert!(matches!(approve(&e, &next), ExecOutcome::Reconfirm(_)), "{case}");
+    }
+}
+
+/// Seen and answered in full, as was all else the page sent, it is done,
+/// however late that was.
+#[test]
+fn a_late_submission_that_is_answered_is_done() {
+    for script in [
+        "setTimeout(submit, 1500);",
+        "fetch('/check', {method: 'POST', body: 'step=1'}).then(() => setTimeout(submit, 1500));",
+        "fetch('/check', {method: 'POST', body: 'step=1'}); submit();",
+        TWO_STEPS,
+    ] {
+        let Some(e) = scripted_env(script, 200) else { return };
+        let outcome = approve(&e, &request(&e, "one lamp"));
+        assert!(matches!(outcome, ExecOutcome::Executed(_)), "{script}: {outcome:?}");
+        assert_eq!(e.site.submissions_to("/request").len(), 1, "{script}");
+    }
+}
+
+/// The site fails on the submission, and the page then has it shown how that
+/// stands. That such a page comes, however it is asked for, settles nothing.
+#[test]
+fn a_page_shown_after_a_lost_submission_does_not_settle_it() {
+    const SHOW: &str = "const show = method => { form.onsubmit = null; form.action = '/status'; form.method = method; \
+         form.submit(); };";
+    const DRAFT: &str = "fetch('/draft', {method: 'POST', body: new URLSearchParams(new FormData(form))}) \
+         .then(() => fetch('/request', {method: 'POST', body: 'id=draft-1'}))";
+    for method in ["get", "post"] {
+        for by_draft in [true, false] {
+            let send = if by_draft { DRAFT } else { "submit()" };
+            let script: &'static str = format!("{SHOW} {send}.then(() => show('{method}'));").leak();
+            let case = format!("{method} by_draft={by_draft}");
+            let Some(e) = scripted_env(script, 504) else { return };
+            let first = request(&e, "one lamp");
+            let outcome = approve(&e, &first);
+            assert!(matches!(outcome, ExecOutcome::Ambiguous(_)), "{case}: {outcome:?}");
+            assert_eq!(e.site.submissions_to("/status").len(), usize::from(method == "post"), "{case}");
+
+            let next = request(&e, "two lamps");
+            let reasons = ApprovalQueue::new(&e.db).get(&next).unwrap().reasons;
+            assert!(reasons.iter().any(|r| r.contains(&first)), "{case}");
+            assert!(matches!(approve(&e, &next), ExecOutcome::Reconfirm(_)), "{case}");
+            assert_eq!(e.site.submissions_to("/request").len(), 1, "{case}");
+        }
+    }
+}
+
+/// The page goes elsewhere once the site has the form and is still answering
+/// it. Whether that answer is already shown by then is left to chance; either
+/// way nobody has seen it whole.
+#[test]
+fn a_submission_left_in_the_middle_of_its_answer_is_unknown() {
+    const LEAVE: &str = "method='post' onsubmit=\"fetch('/arrived').then(() => { location.href = '/receipt'; })\"";
+    for round in 0..3 {
+        let Some(mut e) = env_waiting(std::time::Duration::from_secs(5)) else { return };
+        let arrived = AtomicUsize::new(0);
+        e.site = MockSite::with_routes(move |method, path, _| {
+            if method == "POST" {
+                arrived.store(1, Ordering::SeqCst);
+                return Some((200, format!("<html><body><h1>Reply</h1>{HALFWAY}</body></html>")));
+            }
+            // Answered as soon as the form is there.
+            for _ in 0..200 {
+                if path != "/arrived" || arrived.load(Ordering::SeqCst) == 1 {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Some((200, request_page(false).replace("method='post'", LEAVE)))
+        })
+        .unwrap();
+        let first = request(&e, "one lamp");
+        let outcome = approve(&e, &first);
+        assert!(matches!(outcome, ExecOutcome::Ambiguous(_)), "{round}: {outcome:?}");
+        assert_eq!(e.site.submissions_to("/request").len(), 1, "{round}");
+        let next = request(&e, "two lamps");
+        assert!(matches!(approve(&e, &next), ExecOutcome::Reconfirm(_)), "{round}");
+    }
+}
+
+/// While the site is slow to answer the form, the page fetches a file from
+/// the same address. That file is not the answer.
+#[test]
+fn a_file_fetched_beside_the_submission_does_not_settle_it() {
+    const FETCH: &str = "method='post' onsubmit=\"setTimeout(() => { const a = document.createElement('a'); \
+         a.href = '/request'; a.download = 'copy.html'; a.click(); }, 80)\"";
+    let Some(mut e) = env_waiting(std::time::Duration::from_secs(6)) else { return };
+    let fetched = Arc::new(AtomicUsize::new(0));
+    let gets = fetched.clone();
+    e.site = MockSite::with_routes(move |method, _, _| {
+        if method == "POST" {
+            std::thread::sleep(std::time::Duration::from_millis(2400));
+            return Some((504, "<html><body>Timed out</body></html>".into()));
+        }
+        gets.fetch_add(1, Ordering::SeqCst);
+        Some((200, request_page(false).replace("method='post'", FETCH)))
+    })
+    .unwrap();
+    let open = call(&e, "chat:s1", false, "browser_open", json!({"url": e.site.url("/request")}));
+    e.broker.enable_downloads(&e.db, &session_of(&open.content)).unwrap();
+    let first = request(&e, "one lamp");
+    let before = fetched.load(Ordering::SeqCst);
+    let outcome = approve(&e, &first);
+    assert!(matches!(outcome, ExecOutcome::Ambiguous(_)), "{outcome:?}");
+    assert!(fetched.load(Ordering::SeqCst) > before, "no file was fetched");
+    assert_eq!(e.site.submissions_to("/request").len(), 1);
+}
+
+/// The page that comes as the answer submits on by itself.
+#[test]
+fn a_submission_passed_on_by_the_next_page_ends_with_the_last_one() {
+    for (status, done) in [(200, true), (504, false)] {
+        let Some(mut e) = env_waiting(std::time::Duration::from_secs(5)) else { return };
+        e.site = MockSite::with_routes(move |method, path, _| {
+            Some(match (method, path) {
+                ("POST", "/request") => (
+                    200,
+                    "<html><body onload='document.forms[0].submit()'><form action='/final' method='post'>\
+                     <input type='hidden' name='id' value='draft-1'></form></body></html>"
+                        .into(),
+                ),
+                ("POST", _) => (status, "<html><body><h1>Reply</h1></body></html>".into()),
+                _ => (200, request_page(false)),
+            })
+        })
+        .unwrap();
+        let first = request(&e, "one lamp");
+        let outcome = approve(&e, &first);
+        assert_eq!(e.site.submissions_to("/final").len(), 1, "{status}");
+        assert_eq!(matches!(outcome, ExecOutcome::Executed(_)), done, "{status}: {outcome:?}");
+        assert_eq!(matches!(outcome, ExecOutcome::Ambiguous(_)), !done, "{status}: {outcome:?}");
+    }
+}
+
+/// The browser itself would not submit it, so it is not clicked and holds
+/// nothing.
+#[test]
+fn an_incomplete_form_is_not_clicked() {
+    let Some(mut e) = env() else { return };
+    e.site = MockSite::with_routes(|_, _, _| {
+        Some((200, request_page(false).replace("</label>", "</label><label>Room <input name='room' required></label>")))
+    })
+    .unwrap();
+    let outcome = approve(&e, &request(&e, "one lamp"));
+    assert!(matches!(&outcome, ExecOutcome::Failed(why) if why.contains("Room")), "{outcome:?}");
+    assert!(e.site.submissions_to("/request").is_empty());
+    let next = request(&e, "two lamps");
+    assert!(ApprovalQueue::new(&e.db).get(&next).unwrap().reasons.iter().all(|r| !r.contains("可能重复")));
+}
+
+#[test]
+fn a_submission_refused_before_the_click_did_not_run() {
+    let Some(e) = env() else { return };
+    let origin = "chat:s1";
+    let (session, id, name, _) = queue_contact_submit(&e, origin);
+    // The page is no longer what the user approved.
+    e.broker.type_text(&e.db, &session, name as u32, "somebody else", None).unwrap();
+    let now = hatch_core::time::now();
+    let q = ApprovalQueue::new(&e.db);
+    q.decide(&id, true, "ok", &now).unwrap();
+    let outcome = execute_approved(&e.db, &e.exec, &id, &now).unwrap();
+    assert!(matches!(outcome, ExecOutcome::Failed(_)), "{outcome:?}");
+    let key = q.get(&id).unwrap().idempotency_key;
+    let ledger = hatch_policy::ActionLedger::new(&e.db);
+    assert_eq!(ledger.status(&key).unwrap().as_deref(), Some("failed"), "not a reported error");
+    assert!(e.site.submissions_to("/contact").is_empty());
 }

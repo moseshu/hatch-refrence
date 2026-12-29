@@ -588,6 +588,7 @@ fn resume_after_ask_user_answer_dispatches_calendar_action() {
         &answer,
         StepEvent::Result {
             step: 0,
+            facts: None,
             call_id: "gemini_call_0".into(),
             tool: "ask_user".into(),
             content: "{\"answered\": true, \"choice\": \"15:00\"}".into(),

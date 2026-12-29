@@ -42,6 +42,10 @@ const RESERVE: &str = "connector_stock_reserve";
 struct Recording(Arc<Mutex<Vec<Value>>>);
 
 impl ActionExecutor for Recording {
+    fn write_target(&self, payload: &Value) -> hatch_tools::WriteTarget {
+        hatch_tools::WriteTarget::at(&["connector", payload["connector"].as_str().unwrap_or("")], payload["arguments"].clone())
+    }
+
     fn kind(&self) -> &'static str {
         "connector_call"
     }

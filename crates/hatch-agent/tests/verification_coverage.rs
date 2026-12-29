@@ -67,6 +67,10 @@ impl Tool for StubBrowserSubmit {
 struct StubBrowserClickExecutor;
 
 impl ActionExecutor for StubBrowserClickExecutor {
+    fn write_target(&self, payload: &Value) -> hatch_tools::WriteTarget {
+        hatch_tools::WriteTarget::at(&["web", "shop.example"], payload.clone())
+    }
+
     fn kind(&self) -> &'static str {
         "browser_click"
     }
@@ -131,6 +135,10 @@ impl Tool for StubBrowserOpen {
 struct StubBrowserOpenExecutor;
 
 impl ActionExecutor for StubBrowserOpenExecutor {
+    fn write_target(&self, _payload: &Value) -> hatch_tools::WriteTarget {
+        hatch_tools::WriteTarget::Nothing
+    }
+
     fn kind(&self) -> &'static str {
         "browser_open"
     }

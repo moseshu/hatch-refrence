@@ -88,6 +88,30 @@ pub fn form_fields_js(reference: u32) -> String {
     ))
 }
 
+/// Of the form that contains element `ref`: `filled`, the texts typed or
+/// prefilled there (no passwords), and `refused`, the fields over which the
+/// browser itself would not submit it.
+pub fn submission_js(reference: u32) -> String {
+    wrap(&format!(
+        r#"const el = byRef({reference}); if (!el) return null; const form = el.form || el.closest('form');
+  const out = {{ filled: [], refused: [] }}; if (!form) return JSON.stringify(out);
+  const checks = el.type === 'submit' && el.form === form && !form.noValidate && !el.formNoValidate;
+  for (const f of form.querySelectorAll('input,select,textarea')) {{
+    if (checks && f.matches(':invalid')) out.refused.push(label(f) || f.name || f.tagName.toLowerCase());
+    const typed = f.tagName === 'TEXTAREA' || (f.tagName === 'INPUT' && ['text', 'email', 'tel', 'url', 'search', 'number', 'date', 'time', 'month', 'week', 'datetime-local'].includes(f.type));
+    if (typed && !f.disabled && f.value) out.filled.push(f.value);
+  }}
+  return JSON.stringify(out);"#
+    ))
+}
+
+/// What [`submission_js`] tells.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct Submission {
+    pub filled: Vec<String>,
+    pub refused: Vec<String>,
+}
+
 /// URL and payment markers of the current page, without re-tagging.
 pub fn page_info_js() -> String {
     wrap(

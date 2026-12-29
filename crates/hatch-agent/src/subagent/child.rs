@@ -22,12 +22,13 @@
 
 use anyhow::{anyhow, bail, Context, Result};
 use crate::{
+    subagent::admission::{wire, Answers, ParentLedger},
     subagent::steer::{new_steer_queue, SteerQueue},
     subagent::{ApprovalWire, ChildEvent, ChildResult, ConsumedGrant, ParentMsg, ProcessTask, SOCKET_ENV},
     Agent, AgentConfig, Delegation, Progress, RunOptions, SessionStore, SpawnMode, StopReason,
     TypeRegistry,
 };
-use hatch_core::time::{now, parse_tz, to_rfc3339};
+use hatch_core::time::{now, parse_tz};
 use hatch_llm::{Router, Workload};
 use hatch_policy::{ApprovalQueue, Gatekeeper, GrantStore, NewGrant};
 use hatch_store::Db;
@@ -73,27 +74,6 @@ pub fn agent_types(ws: Option<&Workspace>) -> (TypeRegistry, Vec<String>) {
     (types, warnings)
 }
 
-fn wire(db: &Db, a: &hatch_policy::Approval) -> ApprovalWire {
-    ApprovalWire {
-        idempotency_key: a.idempotency_key.clone(),
-        kind: a.kind.clone(),
-        class: a.class.as_str().to_string(),
-        title: a.title.clone(),
-        preview: a.preview.clone(),
-        payload: a.payload.clone(),
-        reasons: a.reasons.clone(),
-        origin: a.origin.clone(),
-        created_at: to_rfc3339(&a.created_at),
-        expires_at: to_rfc3339(&a.expires_at),
-        status: a.status.as_str().to_string(),
-        result: hatch_policy::ActionLedger::new(db)
-            .result(&a.idempotency_key)
-            .ok()
-            .flatten()
-            .unwrap_or_default(),
-    }
-}
-
 /// Connect to the parent's socket, retrying briefly: the parent binds
 /// before spawning, so the first attempt normally succeeds.
 fn connect_socket(path: &Path) -> Result<UnixStream> {
@@ -111,11 +91,12 @@ fn connect_socket(path: &Path) -> Result<UnixStream> {
 }
 
 /// Read parent→child lines after the task line: steer messages go
-/// to the queue for the next step boundary; EOF (the parent closing
+/// to the queue for the next step boundary, answers on writes to who waits
+/// for them; EOF (the parent closing
 /// the connection) means the parent is gone, so exit (130) instead
 /// of becoming an orphan — the old watchdog semantics, with parsing.
 /// Unparseable lines are ignored (forward compatibility).
-fn spawn_steer_reader<R: BufRead + Send + 'static>(mut reader: R, queue: SteerQueue) {
+fn spawn_steer_reader<R: BufRead + Send + 'static>(mut reader: R, queue: SteerQueue, answers: Answers) {
     std::thread::spawn(move || {
         let mut line = String::new();
         loop {
@@ -123,8 +104,12 @@ fn spawn_steer_reader<R: BufRead + Send + 'static>(mut reader: R, queue: SteerQu
             match reader.read_line(&mut line) {
                 Ok(0) => std::process::exit(130),
                 Ok(_) => {
-                    if let Ok(ParentMsg::Steer { text }) = serde_json::from_str::<ParentMsg>(line.trim()) {
-                        queue.lock().unwrap_or_else(|p| p.into_inner()).push_back(text);
+                    match serde_json::from_str::<ParentMsg>(line.trim()) {
+                        Ok(ParentMsg::Steer { text }) => {
+                            queue.lock().unwrap_or_else(|p| p.into_inner()).push_back(text);
+                        }
+                        Ok(ParentMsg::Admission { key, refused }) => answers.put(key, refused),
+                        Err(_) => {}
                     }
                 }
                 Err(_) => std::process::exit(130),
@@ -134,13 +119,15 @@ fn spawn_steer_reader<R: BufRead + Send + 'static>(mut reader: R, queue: SteerQu
 }
 
 /// Read the task line and return the task, the event sink, and the
-/// steering queue the reader thread feeds.
+/// steering queue and the answers the reader thread feeds; no answers when
+/// there is no parent process to give them.
 ///
 /// UDS when the parent passed `HATCH_SUBAGENT_SOCKET`, stdin/stdout
 /// otherwise (manual runs, debugging). The message shapes are the same
 /// either way: one JSON task line in, JSONL events out, steer lines in.
-fn read_task() -> Result<(ProcessTask, Box<dyn Write + Send>, SteerQueue)> {
+fn read_task() -> Result<(ProcessTask, Box<dyn Write + Send>, SteerQueue, Option<Answers>)> {
     let queue = new_steer_queue();
+    let answers = Answers::default();
     if let Some(path) = std::env::var_os(SOCKET_ENV).map(PathBuf::from) {
         let stream = connect_socket(&path)?;
         // Read the task line through an owned BufReader, then hand
@@ -156,8 +143,8 @@ fn read_task() -> Result<(ProcessTask, Box<dyn Write + Send>, SteerQueue)> {
             }
             serde_json::from_str(&line).context("解析子代理任务")?
         };
-        spawn_steer_reader(reader, queue.clone());
-        return Ok((task, Box::new(stream), queue));
+        spawn_steer_reader(reader, queue.clone(), answers.clone());
+        return Ok((task, Box::new(stream), queue, Some(answers)));
     }
     let mut reader = std::io::BufReader::new(std::io::stdin());
     let mut line = String::new();
@@ -167,8 +154,8 @@ fn read_task() -> Result<(ProcessTask, Box<dyn Write + Send>, SteerQueue)> {
     }
     let task: ProcessTask = serde_json::from_str(&line).context("解析子代理任务")?;
     // Same reader continues as the steer reader (stdin EOF → exit).
-    spawn_steer_reader(reader, queue.clone());
-    Ok((task, Box::new(std::io::stdout()), queue))
+    spawn_steer_reader(reader, queue.clone(), answers);
+    Ok((task, Box::new(std::io::stdout()), queue, None))
 }
 
 /// Run the child protocol with the host's environment. Keep its owner
@@ -176,19 +163,26 @@ fn read_task() -> Result<(ProcessTask, Box<dyn Write + Send>, SteerQueue)> {
 pub fn run<Owner>(
     setup: impl FnOnce(&ProcessTask, Arc<Db>) -> Result<(Owner, ChildEnv)>,
 ) -> Result<i32> {
-    let (task, sink, steer_queue) = read_task()?;
+    let (task, sink, steer_queue, answers) = read_task()?;
     let now = now();
     std::fs::create_dir_all(&task.scratch_dir).context("创建子代理工作区")?;
     let db = Arc::new(Db::open(&task.scratch_dir.join("hatch.db")).context("打开子代理数据库")?);
     let db_ref: &Db = &db;
-    let (_owner, env) = setup(&task, db.clone())?;
+    // What this run acts for is known to the parent's database, not here.
+    hatch_store::lineage::record(&db.conn(), &task.origin, &task.origin, &now)?;
+    let (_owner, mut env) = setup(&task, db.clone())?;
     let sink = Arc::new(Mutex::new(sink));
-    let emit = |ev: &ChildEvent| {
+    let emit = move |ev: &ChildEvent| {
         let line = serde_json::to_string(ev).unwrap_or_default();
         let mut out = sink.lock().unwrap();
         let _ = writeln!(out, "{line}");
         let _ = out.flush();
     };
+    if let Some(answers) = answers {
+        let parent = ParentLedger { tell: emit.clone(), answers };
+        env.executors = std::mem::take(&mut env.executors).with_upstream(Arc::new(parent));
+    }
+    let env = env;
     // What this child used of the grants lent to it, read from its own
     // grant records: every use is recorded there before the action runs, so
     // this is complete however the run ended. `None` when the records
@@ -375,7 +369,11 @@ pub fn run<Owner>(
     let approvals: Vec<ApprovalWire> = rep
         .approvals
         .iter()
-        .filter_map(|id| ApprovalQueue::new(db_ref).get(id).ok().map(|a| wire(db_ref, &a)))
+        .filter_map(|id| ApprovalQueue::new(db_ref).get(id).ok())
+        .map(|a| {
+            let place = hatch_tools::write_gate::place_of(&env.executors, &a.kind, a.class, &a.payload);
+            wire(db_ref, &a, place)
+        })
         .collect();
     let consumed = consumed_grants();
     emit(&ChildEvent::Result(ChildResult {

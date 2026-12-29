@@ -101,6 +101,10 @@ struct MockNotesWriteExecutor {
 }
 
 impl ActionExecutor for MockNotesWriteExecutor {
+    fn write_target(&self, payload: &Value) -> hatch_tools::WriteTarget {
+        hatch_tools::WriteTarget::at(&["notes"], payload.clone())
+    }
+
     fn kind(&self) -> &'static str {
         "mock_notes_write"
     }

@@ -75,7 +75,7 @@ use hatch_tools::executors::{CurrentVersion, ExecContext, PAYLOAD_VERSION_KEY};
 use hatch_tools::verification::{
     extract_corrects_approval, with_corrects_approval_param, PAYLOAD_CORRECTS_KEY,
 };
-use hatch_tools::{ActionExecutor, PlannedAction, Tool, ToolContext, ToolOutput};
+use hatch_tools::{ActionExecutor, PlannedAction, Tool, ToolContext, ToolOutput, WriteTarget};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -431,6 +431,14 @@ impl Default for McpCallExecutor {
 }
 
 impl ActionExecutor for McpCallExecutor {
+    fn write_target(&self, payload: &Value) -> WriteTarget {
+        if self.only_reads(payload) {
+            return WriteTarget::Nothing;
+        }
+        let server = payload["server"].as_str().unwrap_or("");
+        WriteTarget::at(&["mcp", server], payload["arguments"].clone())
+    }
+
     fn kind(&self) -> &'static str {
         "mcp_call"
     }

@@ -101,6 +101,17 @@ fn g2_same_approval_twice_runs_once() {
     let dir = tempfile::tempdir().unwrap();
     let id = write_approval(&db, "gate-g2", "task:gate2:artifact:v1", dir.path(), "g2.txt", "once");
     ApprovalQueue::new(&db).decide(&id, true, "gate", &now()).unwrap();
+    // A task nobody is known to have asked for does not write on that alone.
+    let unknown = execute_approved(&db, &exec(), &id, &now()).unwrap();
+    assert!(matches!(unknown, ExecOutcome::Reconfirm(_)), "{unknown:?}");
+    assert!(!dir.path().join("g2.txt").exists());
+
+    hatch_store::lineage::record(&db.conn(), "task:gate2", "chat:s1", &now()).unwrap();
+    let changed = hatch_tools::write_gate::objection(&db, &exec(), &id, false, &now()).unwrap();
+    assert!(changed.as_deref().is_some_and(|why| why.contains("发起会话")));
+    assert!(!dir.path().join("g2.txt").exists());
+    assert_eq!(hatch_tools::write_gate::objection(&db, &exec(), &id, false, &now()).unwrap(), None);
+    ApprovalQueue::new(&db).decide(&id, true, "gate", &now()).unwrap();
     let first = execute_approved(&db, &exec(), &id, &now()).unwrap();
     assert!(matches!(first, ExecOutcome::Executed(_)), "{first:?}");
     assert_eq!(std::fs::read_to_string(dir.path().join("g2.txt")).unwrap(), "once");

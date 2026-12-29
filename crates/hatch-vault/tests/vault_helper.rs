@@ -108,6 +108,21 @@ fn inject_missing_token_is_a_clean_error() {
     assert!(e.to_string().contains("not_found"), "{e}");
 }
 
+/// The child was running when its time was up: what it did is unknown. One
+/// that could not be started did nothing.
+#[test]
+fn inject_tells_a_child_out_of_time_from_one_that_never_ran() {
+    let home = temp_home();
+    let client = start_client(home.path());
+    client
+        .store("mock-token", StoreRequest { value: "test-token-abc".into(), ..Default::default() })
+        .unwrap();
+    let e = client.inject("mock-token", "CONNECTOR_TOKEN", "sleep", &["30".into()], "", 1).unwrap_err();
+    assert_eq!(e.kind(), "unknown_outcome", "{e}");
+    let e = client.inject("mock-token", "CONNECTOR_TOKEN", "/nonexistent/child", &[], "", 5).unwrap_err();
+    assert_eq!(e.kind(), "connector", "{e}");
+}
+
 #[test]
 fn helper_status_and_stop() {
     let home = temp_home();

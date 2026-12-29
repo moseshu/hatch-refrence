@@ -355,6 +355,10 @@ impl hatch_scheduler::JobHandler for FailAfterProposal {
 struct CountSend(Arc<AtomicUsize>, &'static str);
 
 impl hatch_tools::ActionExecutor for CountSend {
+    fn write_target(&self, payload: &Value) -> hatch_tools::WriteTarget {
+        hatch_tools::WriteTarget::at(&["mail", "me"], payload.clone())
+    }
+
     fn kind(&self) -> &'static str {
         "send_email"
     }

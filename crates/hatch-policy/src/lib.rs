@@ -9,6 +9,7 @@
 //! * [`revisions`] — replacing a pending proposal with a new version of it.
 //! * [`proposals`] — viewing a proposal with its versions, and cancelling it.
 //! * [`ledger`]    — idempotency ledger for external side effects.
+//! * [`open_writes`] — writes whose end is not known, and the risk of repeating one.
 //! * [`step_claims`] — which execution carries out each step of an approved plan.
 //! * [`reconciliation`] — a user's account of actions with an unknown outcome.
 //! * [`attention`] — interruption budget and quiet hours.
@@ -26,6 +27,7 @@ pub mod attention;
 pub mod gate;
 pub mod grants;
 pub mod ledger;
+pub mod open_writes;
 pub mod outbound;
 pub mod proposals;
 pub mod reconciliation;
@@ -49,6 +51,7 @@ pub use grants::{
     tool_subject, valid_third_party_pattern, Grant, GrantStore, NewGrant, POLICY_SUBJECT,
 };
 pub use ledger::{ActionLedger, LedgerState};
+pub use open_writes::{OpenState, OpenWrite, ShownRisk, WritePlace, AUTO_REASON, RISK_REASON};
 pub use outbound::{is_outbound_tool_name, recheck_class};
 pub use proposals::{
     outcome_of, redacted as redacted_payload, CancelRefusal, Cancellation, Cancelled, ChangeOp, FieldChange, ProposalView,

@@ -242,8 +242,7 @@ impl Helper {
                 self.tokens.lock().map_err(|_| err_pair("internal", "lock poisoned"))?;
             crate::lifecycle::usable_value(&map, &name)?
         };
-        let out = crate::spawn_capture(&command, &args, &[(env_var, value)], stdin_text, timeout)
-            .map_err(|e| ("internal".to_string(), e))?;
+        let out = crate::spawn_capture(&command, &args, &[(env_var, value)], stdin_text, timeout)?;
         Ok(json!({
             "exit_code": out.exit_code,
             "stdout": trunc(&out.stdout),

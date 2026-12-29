@@ -63,7 +63,15 @@ impl Tool for SubmitGoalTool {
         ctx: &hatch_tools::ToolContext,
     ) -> Result<ToolOutput> {
         let req = SubmitRequest::from_args(args)?;
-        let out = submit_goal(ctx.db, &req, &ctx.now)?;
+        // Before a worker can pick it up, the task is known to act for the
+        // conversation it was filed from.
+        let out = ctx.db.transaction(|c| {
+            let out = submit_goal(ctx.db, &req, &ctx.now)?;
+            if !out.duplicate {
+                hatch_store::lineage::record(c, &format!("task:{}", out.task_id), &ctx.origin, &ctx.now)?;
+            }
+            Ok(out)
+        })?;
         Ok(ToolOutput {
             content: format!(
                 "Task created: {} (mode {}, {}); the resident worker will run it automatically — check progress with task_status {}.",

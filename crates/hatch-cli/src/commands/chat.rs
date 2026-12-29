@@ -242,6 +242,7 @@ fn turn(
         let (steps, model) =
             hatch_plan::request_plan(&router, &setup.tools, ws.as_ref(), text)?;
         let plan = hatch_plan::PlanStore::new(&app.db).create(text, "", &model, steps, false, &now)?;
+        hatch_store::lineage::record(&app.db.conn(), &format!("plan:{}", plan.id), &format!("chat:{session}"), &now)?;
         app.record_usage(&router, &now)?;
         crate::commands::plan::print_plan(&plan);
         println!(

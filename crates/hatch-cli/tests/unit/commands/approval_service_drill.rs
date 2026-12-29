@@ -36,7 +36,7 @@ use std::time::Duration;
 use tempfile::TempDir;
 
 impl<'a> ApprovalService<'a> {
-    fn with_executor(app: &'a crate::app::App, executor: Arc<dyn ActionExecutor>) -> Self {
+    pub(super) fn with_executor(app: &'a crate::app::App, executor: Arc<dyn ActionExecutor>) -> Self {
         let mut service = Self::new(app);
         service.extra = Some(executor);
         service

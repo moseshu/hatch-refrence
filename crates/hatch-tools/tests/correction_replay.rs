@@ -100,6 +100,10 @@ struct Service {
 struct Exec(Arc<Service>);
 
 impl ActionExecutor for Exec {
+    fn write_target(&self, payload: &Value) -> hatch_tools::WriteTarget {
+        hatch_tools::WriteTarget::at(&["booking"], payload["arguments"].clone())
+    }
+
     fn kind(&self) -> &'static str {
         KIND
     }
@@ -738,6 +742,8 @@ fn after_an_upgrade_a_proposal_that_never_ran_does_not_hide_an_open_attempt() {
 
 /// What the user declared a separate operation, and what another
 /// conversation did, is not part of the operation after an upgrade either.
+/// The former still went to the same place in the same conversation, so with
+/// no answer to it the user is asked; the latter is not even spoken of.
 #[test]
 fn an_upgrade_keeps_separate_operations_and_conversations_apart() {
     let action = action_key(SUBMIT, "A");
@@ -757,7 +763,14 @@ fn an_upgrade_keeps_separate_operations_and_conversations_apart() {
     expected.sort();
     assert_eq!(attempts, expected);
     let (_, facts) = e.call_from("api:s1", "turn-2", SUBMIT, json!({"slot": "A"}));
-    assert_eq!(facts.outcome, DispatchOutcome::Executed);
+    assert_eq!(facts.outcome, DispatchOutcome::PendingApproval);
+    let next = facts.approval_id.unwrap();
+    let told = e.queue().get(&next).unwrap().reasons.join("\n");
+    assert!(told.contains(&separate) && !told.contains(&foreign), "{told}");
+    assert!(matches!(e.approve(&next), ExecOutcome::Reconfirm(_)));
+    assert!(e.sent().is_empty());
+    e.queue().accept_risks(&next, "cli:alex", &now()).unwrap();
+    assert!(matches!(e.approve(&next), ExecOutcome::Executed(_)));
     for id in [&separate, &foreign] {
         assert_eq!(e.queue().get(id).unwrap().status, ApprovalStatus::NeedsReview);
     }

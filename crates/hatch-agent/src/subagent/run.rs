@@ -172,6 +172,12 @@ fn prepare_one(parent: &Agent, d: &Delegation, spec: &TaskSpec, pc: &ParentCtx) 
     if let Err(e) = store.create(&run_id, &parent_ref, &top, d.depth + 1, &ty.name, &spec.task, RunStatus::Spawned, pc.now) {
         return Err(rejected(parent, d, pc, spec, &parent_ref, &top, format!("cannot record the sub-agent: {e}")));
     }
+    // What it leaves open concerns whoever this agent acts for.
+    let source = parent.config.origin.clone().unwrap_or_else(|| format!("chat:{}", pc.session));
+    let origin = format!("subagent:{run_id}");
+    if let Err(e) = hatch_store::lineage::record(&parent.db.conn(), &origin, &source, pc.now) {
+        return Err(rejected(parent, d, pc, spec, &parent_ref, &top, format!("cannot record whom the sub-agent acts for: {e}")));
+    }
     // P1: bind the run to its ledger subtask before the child starts,
     // so a crash after this write still leaves the binding for the
     // reconciliation to find. A failed bind rejects the run — a

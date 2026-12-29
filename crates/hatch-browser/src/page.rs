@@ -2,9 +2,10 @@
 //! screenshot, back. Destination checks run inside the CDP reader thread for
 //! every request the page makes while this connection is open.
 
+use crate::answer::Exchange;
 use crate::cdp::{method_of, CdpConn, Interceptor};
 use crate::error::{BResult, BrowserError};
-use crate::snapshot::{element_js, form_fields_js, page_info_js, snapshot_js, Element, FormField, Snapshot};
+use crate::snapshot::{element_js, form_fields_js, page_info_js, snapshot_js, submission_js, Element, FormField, Snapshot, Submission};
 use crate::urlpolicy::{RequestKind, UrlPolicy};
 use base64::Engine;
 use hatch_core::CancelToken;
@@ -14,6 +15,23 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const CALL_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long a page may take to act on a click, or on an answer it got.
+const REACTION: Duration = Duration::from_millis(800);
+/// How long to look for the submission itself: a page may check something
+/// first. Without one in sight it is unknown, however long this is.
+const PATIENCE: Duration = Duration::from_secs(10);
+/// Bodies up to this size are told of with their requests.
+const MAX_BODY: u32 = 1 << 20;
+
+/// A page that only looks at the status of an answer never has the rest of
+/// it loaded, and then nothing tells whether that came. So it is read along,
+/// from a copy; the page gets the answer as it is.
+const READ_ANSWERS: &str = "(() => { if (window.__hatchReadsAnswers || typeof window.fetch !== 'function') return;
+  const send = window.fetch;
+  window.fetch = function () { return send.apply(window, arguments).then(answer => {
+    try { answer.clone().arrayBuffer().catch(() => {}); } catch (e) {}
+    return answer; }); };
+  window.__hatchReadsAnswers = true; })()";
 
 /// Things the reader thread observed on our behalf.
 #[derive(Default)]
@@ -63,6 +81,8 @@ pub struct Settled {
     pub status: Option<u16>,
     /// Requests refused by the destination policy during the action.
     pub blocked: Vec<String>,
+    /// Of a submission: why it cannot be said whether the site took it.
+    pub doubt: Option<String>,
 }
 
 impl Tab {
@@ -71,7 +91,7 @@ impl Tab {
         let observed = Arc::new(Mutex::new(Observed::default()));
         let conn = CdpConn::connect(ws_url, Some(interceptor(policy, observed.clone())))?;
         conn.call("Page.enable", json!({}), CALL_TIMEOUT, None)?;
-        conn.call("Network.enable", json!({}), CALL_TIMEOUT, None)?;
+        conn.call("Network.enable", json!({"maxPostDataSize": MAX_BODY}), CALL_TIMEOUT, None)?;
         conn.call("Fetch.enable", json!({"patterns": [{"urlPattern": "*", "requestStage": "Request"}]}), CALL_TIMEOUT, None)?;
         let tree = conn.call("Page.getFrameTree", json!({}), CALL_TIMEOUT, None)?;
         let main_frame = tree.pointer("/frameTree/frame/id").and_then(Value::as_str).unwrap_or("").to_string();
@@ -143,7 +163,7 @@ impl Tab {
         if !loaded && events.iter().all(|v| method_of(v) != "Page.domContentEventFired") {
             return Err(BrowserError::Timeout(format!("{url} 在 {} 秒内没有加载完成", self.nav_timeout.as_secs())));
         }
-        Ok(Settled { navigated: true, status: self.main_status(&events), blocked })
+        Ok(Settled { navigated: true, status: self.main_status(&events), blocked, doubt: None })
     }
 
     /// After an input event: did a navigation start? If so wait for it.
@@ -154,7 +174,7 @@ impl Tab {
                     .iter()
                     .any(|m| self.main_frame_event(v, m))
             },
-            Duration::from_millis(800),
+            REACTION,
             cancel,
         )?;
         let mut navigated = false;
@@ -163,7 +183,39 @@ impl Tab {
             self.wait_loaded(cancel)?;
         }
         let events = self.conn.drain_events();
-        Ok(Settled { navigated, status: self.main_status(&events), blocked: self.take_blocked() })
+        Ok(Settled { navigated, status: self.main_status(&events), blocked: self.take_blocked(), doubt: None })
+    }
+
+    /// After a click that submits something: wait for what the site answers,
+    /// be it to the page's own request or by loading another document.
+    /// `filled` is what the submission has to carry.
+    fn settle_submission(&self, filled: &[String], cancel: Option<&CancelToken>) -> BResult<Settled> {
+        let deadline = Instant::now() + self.nav_timeout;
+        let mut exchange = Exchange::new(&self.main_frame, filled);
+        let mut events = Vec::new();
+        let mut changed_at = Instant::now();
+        loop {
+            for event in self.conn.drain_events() {
+                if exchange.feed(&event) {
+                    changed_at = Instant::now();
+                }
+                events.push(event);
+            }
+            // An answer may make the page send or load the next one, and so
+            // may a page that came as the answer.
+            let quiet = if exchange.navigated() || exchange.answered() { REACTION } else { PATIENCE };
+            let done = !exchange.waiting() && changed_at.elapsed() >= quiet;
+            if done || Instant::now() >= deadline {
+                break;
+            }
+            self.conn.wait_event(|_| false, Duration::from_millis(50), cancel)?;
+        }
+        Ok(Settled {
+            navigated: exchange.navigated(),
+            status: self.main_status(&events),
+            blocked: self.take_blocked(),
+            doubt: exchange.doubt(),
+        })
     }
 
     pub fn snapshot(&self, cancel: Option<&CancelToken>) -> BResult<Snapshot> {
@@ -191,7 +243,10 @@ impl Tab {
             .ok_or_else(|| BrowserError::ElementNotFound(format!("编号 {reference}")))
     }
 
-    pub fn click(&self, reference: u32, cancel: Option<&CancelToken>) -> BResult<Settled> {
+    /// Click `reference`. `submission` is given for one that submits
+    /// something, and set once the page may have received the click: an error
+    /// after that does not say it had no effect.
+    pub fn click(&self, reference: u32, cancel: Option<&CancelToken>, submission: Option<&mut bool>) -> BResult<Settled> {
         let js = format!(
             "(() => {{ const el = document.querySelector('[data-hatch-ref=\"{reference}\"]'); if (!el) return null;
               el.removeAttribute('target'); if (el.form) el.form.removeAttribute('target');
@@ -203,6 +258,22 @@ impl Tab {
         let (x, y) = (pos["x"].as_f64().unwrap_or(0.0), pos["y"].as_f64().unwrap_or(0.0));
         self.take_blocked();
         self.conn.clear_events();
+        let mut filled = None;
+        if submission.is_some() {
+            let v = self.eval(&submission_js(reference), cancel)?;
+            let form: Submission = v
+                .as_str()
+                .and_then(|s| serde_json::from_str(s).ok())
+                .ok_or_else(|| BrowserError::ElementNotFound(format!("编号 {reference}")))?;
+            if !form.refused.is_empty() {
+                let fields = form.refused.join("、");
+                return Err(BrowserError::PolicyDenied(format!("表单有必填项未填或格式不对（{fields}），浏览器不会提交，没有点击")));
+            }
+            self.eval(READ_ANSWERS, cancel)?;
+            filled = Some(form.filled);
+        }
+        let mut sent = false;
+        let submitted = submission.unwrap_or(&mut sent);
         for (ty, buttons) in [("mouseMoved", 0), ("mousePressed", 1), ("mouseReleased", 0)] {
             let mut p = json!({"type": ty, "x": x, "y": y});
             if ty != "mouseMoved" {
@@ -210,9 +281,15 @@ impl Tab {
                 p["clickCount"] = json!(1);
                 p["buttons"] = json!(buttons);
             }
+            if ty == "mousePressed" {
+                *submitted = true;
+            }
             self.conn.call("Input.dispatchMouseEvent", p, CALL_TIMEOUT, cancel)?;
         }
-        self.settle(cancel)
+        match filled {
+            Some(filled) => self.settle_submission(&filled, cancel),
+            None => self.settle(cancel),
+        }
     }
 
     pub fn type_text(&self, reference: u32, text: &str, cancel: Option<&CancelToken>) -> BResult<()> {
@@ -281,7 +358,7 @@ impl Tab {
         self.conn.call("Page.navigateToHistoryEntry", json!({"entryId": entry}), CALL_TIMEOUT, cancel)?;
         self.wait_loaded(cancel)?;
         let events = self.conn.drain_events();
-        Ok(Settled { navigated: true, status: self.main_status(&events), blocked: self.take_blocked() })
+        Ok(Settled { navigated: true, status: self.main_status(&events), blocked: self.take_blocked(), doubt: None })
     }
 
     /// Poll the page until its text contains `needle`.

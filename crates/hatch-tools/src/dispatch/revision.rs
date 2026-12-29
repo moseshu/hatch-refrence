@@ -33,6 +33,7 @@ use super::{
     apply_floor, enforce_block, resolve_idempotency_key, review_intent, unknown_recipients,
     SubmissionCheck,
 };
+use crate::write_gate;
 use crate::executors::ExecutorRegistry;
 use crate::intent::IntentGateMode;
 use crate::tool::{Registry, ToolContext};
@@ -183,6 +184,11 @@ pub fn revise_pending(
             )
         })
     };
+    if crate::dispatch_facts::writes(class) && !crate::dispatch_facts::writes(proposal.class) {
+        proposal.class = class;
+    }
+    // The new version may repeat another write where the old one did not.
+    let outlook = write_gate::Outlook::of(ctx.db, executors, &proposal)?;
     let check = SubmissionCheck::new(&req, &proposal)?;
     check.write(ctx.db, || {
         ctx.db.transaction(|_| {
@@ -190,7 +196,7 @@ pub fn revise_pending(
             let action_key = proposal.idempotency_key.clone();
             proposal.idempotency_key =
                 resolve_idempotency_key(ctx.db, &q, &proposal.idempotency_key, &ctx.origin, None)?;
-            q.revise(
+            let revised = q.revise(
                 &RevisionRequest {
                     approval_id: call.approval_id.to_string(),
                     expected_version: call.expected_version,
@@ -202,7 +208,11 @@ pub fn revise_pending(
                 },
                 &ctx.now,
                 &same_target,
-            )
+            )?;
+            if let Revised::Created { id, .. } = &revised {
+                outlook.record(&q, id, &ctx.now)?;
+            }
+            Ok(revised)
         })
     })
 }

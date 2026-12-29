@@ -157,6 +157,10 @@ struct Versioned {
 }
 
 impl ActionExecutor for Versioned {
+    fn write_target(&self, payload: &Value) -> hatch_tools::WriteTarget {
+        hatch_tools::WriteTarget::at(&["versioned"], payload.clone())
+    }
+
     fn kind(&self) -> &'static str {
         "versioned"
     }
@@ -308,6 +312,10 @@ struct LastMoment {
 }
 
 impl ActionExecutor for LastMoment {
+    fn write_target(&self, payload: &Value) -> hatch_tools::WriteTarget {
+        hatch_tools::WriteTarget::at(&["last_moment"], payload.clone())
+    }
+
     fn kind(&self) -> &'static str {
         "last_moment"
     }
@@ -385,6 +393,10 @@ fn a_last_moment_refusal_decides_like_the_version_gate() {
 struct ChangedBack;
 
 impl ActionExecutor for ChangedBack {
+    fn write_target(&self, payload: &Value) -> hatch_tools::WriteTarget {
+        hatch_tools::WriteTarget::at(&["changed_back"], payload.clone())
+    }
+
     fn kind(&self) -> &'static str {
         "changed_back"
     }

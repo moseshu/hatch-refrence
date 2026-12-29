@@ -6,7 +6,7 @@
 use hatch_core::{Error, Result};
 use hatch_tools::verification::{EffectContract, EvidenceCheck};
 use hatch_tools::web::FetchLimits;
-use hatch_tools::{ActionExecutor, ExecContext};
+use hatch_tools::{ActionExecutor, ExecContext, WriteTarget};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -89,6 +89,10 @@ pub struct Recording {
 }
 
 impl ActionExecutor for Recording {
+    fn write_target(&self, payload: &Value) -> WriteTarget {
+        self.inner.write_target(payload)
+    }
+
     fn kind(&self) -> &'static str {
         self.inner.kind()
     }
@@ -239,6 +243,10 @@ pub struct FixtureFetch {
 }
 
 impl ActionExecutor for FixtureFetch {
+    fn write_target(&self, _payload: &Value) -> WriteTarget {
+        WriteTarget::Nothing
+    }
+
     fn kind(&self) -> &'static str {
         "fetch_url"
     }

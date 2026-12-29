@@ -555,6 +555,10 @@ fn an_attempt_the_approval_never_recorded_is_not_reported_as_waiting() {
 fn a_lost_approval_update_after_execution_is_reported_from_the_ledger() {
     struct Counting(Arc<std::sync::atomic::AtomicUsize>);
     impl hatch_tools::ActionExecutor for Counting {
+        fn write_target(&self, payload: &serde_json::Value) -> hatch_tools::WriteTarget {
+            hatch_tools::WriteTarget::at(&["file"], payload.clone())
+        }
+
         fn kind(&self) -> &'static str {
             "write_file"
         }

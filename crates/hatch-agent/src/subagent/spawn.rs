@@ -19,14 +19,13 @@
 //! reported as failures. A [`ChildGuard`] owns the handle and the
 //! scratch dir, so every exit path — including panics — cleans up.
 
+use super::admission::{self, Relay};
 use super::process::{ChildEvent, ParentMsg, ProcessOutcome, ProcessTask};
-use super::retry::{spawn_child, SpawnFailure};
 use super::store::RunStore;
 use super::RunStatus;
 use crate::progress::{Observer, Progress, ProgressKind};
 use hatch_core::CancelToken;
 use std::io::{BufReader, Read};
-use std::path::Path;
 use std::process::Child;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -142,17 +141,27 @@ async fn run_session(
     timeout_secs: u64,
     is_paused: &dyn Fn() -> bool,
     steer_rx: Option<tokio::sync::mpsc::Receiver<String>>,
+    relay: &Relay<'_>,
 ) -> SessionEnd {
     let mut steer_rx = steer_rx;
     let end = run_session_loop(
         listener, task_json, guard, store, cancel, observer, run_id, depth, timeout_secs,
-        is_paused, &mut steer_rx,
+        is_paused, &mut steer_rx, relay,
     )
     .await;
     if let Some(rx) = steer_rx.as_mut() {
         rx.close();
     }
     end
+}
+
+/// Write one line to the child. Whether that failed shows on the read side.
+async fn tell(to: &mut tokio::net::unix::OwnedWriteHalf, msg: &ParentMsg) {
+    if let Ok(line) = serde_json::to_string(msg) {
+        let _ = to.write_all(line.as_bytes()).await;
+        let _ = to.write_all(b"\n").await;
+        let _ = to.flush().await;
+    }
 }
 
 /// One monitor session: accept, send the task, read events until the
@@ -174,6 +183,7 @@ async fn run_session_loop(
     timeout_secs: u64,
     is_paused: &dyn Fn() -> bool,
     steer_rx: &mut Option<tokio::sync::mpsc::Receiver<String>>,
+    relay: &Relay<'_>,
 ) -> SessionEnd {
     // A child that never connects is a failed spawn, not a hung turn.
     let stream = match timeout(Duration::from_secs(30), listener.accept()).await {
@@ -248,6 +258,12 @@ async fn run_session_loop(
                                     });
                                 }
                             }
+                            ChildEvent::Admit { approval } => {
+                                let refused = relay.admit(&approval);
+                                let answer = ParentMsg::Admission { key: approval.idempotency_key, refused };
+                                tell(&mut write_half, &answer).await;
+                            }
+                            ChildEvent::Ended { approval } => relay.ended(&approval),
                             ChildEvent::Result(r) => {
                                 let status = match r.status.as_str() {
                                     "completed" => RunStatus::Completed,
@@ -288,11 +304,7 @@ async fn run_session_loop(
                         // Forward one steer line to the child. A failed
                         // write means the child is gone; the read side
                         // surfaces that — drop the message, keep going.
-                        if let Ok(line) = serde_json::to_string(&ParentMsg::Steer { text }) {
-                            let _ = write_half.write_all(line.as_bytes()).await;
-                            let _ = write_half.write_all(b"\n").await;
-                            let _ = write_half.flush().await;
-                        }
+                        tell(&mut write_half, &ParentMsg::Steer { text }).await;
                     }
                     // All senders dropped (run unregistered): disable
                     // the branch so it cannot spin.
@@ -311,28 +323,12 @@ async fn run_session_loop(
     }
 }
 
-/// Run one child process to a terminal state. Returns `Err` only when
-/// the child could not be spawned at all — the caller falls back to the
-/// in-process path. Every other outcome is an `Ok` [`ProcessOutcome`].
-/// `is_paused` is never true on this path (no registry owns the child),
-/// so the synchronous run cannot be paused.
-pub fn run_child(
-    task: &ProcessTask,
-    binary: &Path,
-    store: &RunStore,
-    cancel: &CancelToken,
-    observer: Option<&Observer>,
-) -> Result<ProcessOutcome, SpawnFailure> {
-    let live = spawn_child(task, binary)?;
-    Ok(live.wait(store, cancel, observer, &|| false))
-}
-
-/// A spawned child process, not yet waited on. Split from [`run_child`]
-/// so async delegation can spawn in the turn thread (fast — spawn
+/// A spawned child process, not yet waited on. Spawning is a step of its
+/// own so async delegation can do it in the turn thread (fast — spawn
 /// failure is still known synchronously and the caller falls back to
 /// the in-process path) and wait in a monitor thread, while the
 /// synchronous path just does both in a row. The socket is bound with
-/// the standard library in [`spawn_child`]; [`LiveChild::wait`] adopts
+/// the standard library in [`spawn_child`](super::retry::spawn_child); [`LiveChild::wait`] adopts
 /// it into a throwaway current-thread Tokio runtime and drives the session.
 pub struct LiveChild {
     pub(crate) run_id: String,
@@ -347,6 +343,8 @@ pub struct LiveChild {
     /// written). Set by `start_process` after spawn, before the
     /// monitor thread takes the child.
     pub(crate) steer_rx: Option<tokio::sync::mpsc::Receiver<String>>,
+    /// The process this one works for, which admits the child's writes too.
+    pub(crate) upstream: Option<Arc<dyn hatch_tools::Upstream>>,
 }
 
 impl LiveChild {
@@ -368,7 +366,8 @@ impl LiveChild {
         observer: Option<&Observer>,
         is_paused: &dyn Fn() -> bool,
     ) -> ProcessOutcome {
-        let LiveChild { run_id, depth, timeout_secs, mut guard, listener, task_json, stderr, steer_rx } = self;
+        let LiveChild { run_id, depth, timeout_secs, mut guard, listener, task_json, stderr, steer_rx, upstream } = self;
+        let relay = Relay { db: store.db(), run_id: &run_id, upstream };
         // Drain stderr on its own thread (a chatty child must never block
         // on a full pipe); keep only the tail for failure reports.
         let stderr_tail = Arc::new(Mutex::new(String::new()));
@@ -398,6 +397,7 @@ impl LiveChild {
                             timeout_secs,
                             is_paused,
                             steer_rx,
+                            &relay,
                         )
                         .await
                     }
@@ -417,6 +417,8 @@ impl LiveChild {
             }
             let _ = c.wait();
         }
+        // It is gone, so nobody will tell how what it was doing ended.
+        let _ = admission::settle_left(store.db(), &run_id, &hatch_core::time::now());
         let _ = std::fs::remove_dir_all(&guard.scratch);
         let _ = drain.join();
         match end {

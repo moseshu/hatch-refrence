@@ -7,13 +7,13 @@ use hatch_connectors::{MailRepo, ParsedMail};
 use hatch_core::{CancelToken, Trust};
 use hatch_llm::scripted::FnModel;
 use hatch_llm::{ChatRequest, ChatResponse, Role, Router, ToolCall};
-use hatch_policy::{ActionClass, ApprovalQueue, Gatekeeper, GrantStore, NewGrant, PolicyConfig};
+use hatch_policy::{ActionClass, ApprovalQueue, ApprovalStatus, Gatekeeper, GrantStore, NewGrant, PolicyConfig};
 use hatch_sandbox::{HelperCmd, Limits, Sandbox, SandboxMode};
 use hatch_store::Db;
 use hatch_office::office_registry;
 use hatch_tools::builtin::{add_general_tools, GeneralTools};
 use hatch_office::SendEmailExecutor;
-use hatch_tools::{ExecCommandExecutor, ExecutorRegistry, Registry, Workspace};
+use hatch_tools::{ActionExecutor, ExecCommandExecutor, ExecContext, ExecutorRegistry, Registry, Workspace, WriteTarget};
 use serde_json::json;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -261,6 +261,22 @@ fn no_process_with_arg(arg: &str) -> bool {
     })
 }
 
+/// Runs commands that only pass the time. A real command may write anywhere
+/// in its workspace, so two at once would take turns.
+struct Waiting(ExecCommandExecutor);
+
+impl ActionExecutor for Waiting {
+    fn write_target(&self, _payload: &serde_json::Value) -> WriteTarget {
+        WriteTarget::Nothing
+    }
+    fn kind(&self) -> &'static str {
+        self.0.kind()
+    }
+    fn execute(&self, payload: &serde_json::Value, ctx: &ExecContext) -> hatch_core::Result<String> {
+        self.0.execute(payload, ctx)
+    }
+}
+
 #[test]
 fn cancelling_the_parent_stops_parallel_children_and_their_commands() {
     let dir = tempfile::tempdir().unwrap();
@@ -278,7 +294,7 @@ fn cancelling_the_parent_stops_parallel_children_and_their_commands() {
     GrantStore::new(&db)
         .add(&NewGrant { class: ActionClass::ExecCommand, recipients: vec!["sleep *".into()], max_uses: None, allow_when_tainted: false, expires_at: None, note: String::new() }, &now)
         .unwrap();
-    let exec = ExecutorRegistry::new().with(Arc::new(ExecCommandExecutor { sandbox: Arc::new(sandbox) }));
+    let exec = ExecutorRegistry::new().with(Arc::new(Waiting(ExecCommandExecutor { sandbox: Arc::new(sandbox) })));
     let gate = Gatekeeper::new(PolicyConfig::default());
     let tools: Registry = add_general_tools(
         Registry::new(),
@@ -327,4 +343,70 @@ fn cancelling_the_parent_stops_parallel_children_and_their_commands() {
     let approvals = ApprovalQueue::new(&db).list(None).unwrap();
     assert_eq!(approvals.len(), 2, "both commands ran via the grant");
     assert!(approvals.iter().all(|a| a.note.contains("已取消")), "{:?}", approvals.iter().map(|a| &a.note).collect::<Vec<_>>());
+}
+
+/// T09a: two children of one conversation run a command in the same
+/// workspace at once. The grant covers both, but nobody can tell whether the
+/// second repeats the first, so it waits for the user.
+#[test]
+fn parallel_children_do_not_write_to_one_place_at_once() {
+    /// Stays at it until the other child has been answered.
+    struct Slow(Arc<AtomicUsize>, ExecCommandExecutor);
+    impl ActionExecutor for Slow {
+        fn write_target(&self, payload: &serde_json::Value) -> WriteTarget {
+            self.1.write_target(payload)
+        }
+        fn kind(&self) -> &'static str {
+            self.1.kind()
+        }
+        fn execute(&self, _payload: &serde_json::Value, ctx: &ExecContext) -> hatch_core::Result<String> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let waiting = || ApprovalQueue::new(ctx.db).list(None).unwrap().iter().any(|a| a.status == ApprovalStatus::Pending);
+            while !waiting() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Ok("ran".into())
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open_in_memory().unwrap();
+    let now = hatch_core::time::now();
+    GrantStore::new(&db)
+        .add(&NewGrant { class: ActionClass::ExecCommand, recipients: vec!["make *".into()], max_uses: None, allow_when_tainted: false, expires_at: None, note: String::new() }, &now)
+        .unwrap();
+    let sandbox = Sandbox { mode: SandboxMode::None, helper: None, limits: Limits::default(), max_output: 1024 };
+    let runs = Arc::new(AtomicUsize::new(0));
+    let exec = ExecutorRegistry::new()
+        .with(Arc::new(Slow(runs.clone(), ExecCommandExecutor { sandbox: Arc::new(sandbox) })));
+    let gate = Gatekeeper::new(PolicyConfig::default());
+    let tools: Registry = add_general_tools(
+        Registry::new(),
+        &GeneralTools { workspace: Some(Workspace::new(dir.path()).unwrap()), web_fetch: false, search_backend: None, max_command_timeout_secs: 60 },
+    );
+    let (router, _) = model(|r| {
+        if is_child(r) {
+            if tool_results(r) == 0 {
+                let target = if task_of(r).contains("alpha") { "make alpha" } else { "make beta" };
+                ChatResponse::calls(vec![call("c1", "shell_run", json!({"command": target}))])
+            } else {
+                ChatResponse::text("done with it")
+            }
+        } else if tool_results(r) == 0 {
+            ChatResponse::calls(vec![call("p1", "delegate_parallel", json!({"tasks": [
+                {"task": "build alpha", "type": "execute"}, {"task": "build beta", "type": "execute"}]}))])
+        } else {
+            ChatResponse::text("both reported")
+        }
+    });
+    let agent = Agent { db: &db, router: &router, tools: &tools, executors: &exec, gate: &gate, config: config(2, 3) };
+    let s = SessionStore::new(&db).create("t", &now).unwrap();
+    agent.run(&s, "build both", &now, RunOptions::default()).unwrap();
+
+    assert_eq!(runs.load(Ordering::SeqCst), 1, "one at a time");
+    let approvals = ApprovalQueue::new(&db).list(None).unwrap();
+    let with = |status| approvals.iter().filter(|a| a.status == status).collect::<Vec<_>>();
+    let (ran, waits) = (with(ApprovalStatus::Executed), with(ApprovalStatus::Pending));
+    assert_eq!((ran.len(), waits.len()), (1, 1), "{approvals:?}");
+    assert!(waits[0].reasons.iter().any(|r| r.contains(&ran[0].id)), "{:?}", waits[0].reasons);
 }

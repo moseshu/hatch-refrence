@@ -11,6 +11,7 @@
 //! * [`dispatch`]  — gate → approval queue → executor, used by both the chat
 //!   agent and workflows, so there is exactly one way to cause an
 //!   external effect.
+//! * [`write_gate`] — holds a write that may repeat one nobody knows the end of.
 //! * [`dispatch_facts`] — what a dispatched call actually did, as structured
 //!   facts beside the text the model reads.
 
@@ -34,6 +35,7 @@ pub mod tool;
 pub mod web;
 pub mod verification;
 pub mod workspace;
+pub mod write_gate;
 pub mod ws_exec;
 
 pub use ask_exec::AskUserExecutor;
@@ -52,7 +54,7 @@ pub use dispatch_facts::{DispatchFacts, DispatchOutcome, EffectStatus, FailureSt
 pub use execution::{Admission, RunBasis, StepScope};
 pub use executors::{
     execute_approved, execute_approved_with, ActionExecutor, CurrentVersion, ExecContext,
-    ExecOutcome, ExecutorRegistry, PAYLOAD_VERSION_KEY,
+    ExecOutcome, ExecutorRegistry, Upstream, PAYLOAD_VERSION_KEY,
 };
 pub use intent::{
     Counterfactual, IntentFailure, IntentGateMode, IntentJudge, IntentJudgeInput, IntentJudgement,
@@ -61,4 +63,5 @@ pub use intent::{
 pub use schedule_exec::{CreateJobExecutor, DeleteJobExecutor};
 pub use tool::{ImageAttachment, PlannedAction, Registry, Tool, ToolContext, ToolOutput};
 pub use workspace::Workspace;
+pub use write_gate::WriteTarget;
 pub use ws_exec::{ExecCommandExecutor, FetchUrlExecutor, WebSearchExecutor, WriteFileExecutor};

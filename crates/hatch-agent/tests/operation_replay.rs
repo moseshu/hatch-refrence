@@ -125,6 +125,10 @@ struct BoardExec {
 }
 
 impl ActionExecutor for BoardExec {
+    fn write_target(&self, payload: &Value) -> hatch_tools::WriteTarget {
+        hatch_tools::WriteTarget::at(&["board"], payload.clone())
+    }
+
     fn kind(&self) -> &'static str {
         "board_set"
     }
@@ -821,12 +825,16 @@ fn claim_digest_preserves_array_order_and_ignores_object_order_and_marker() {
 
 #[test]
 fn a_run_marker_without_a_scheduler_binding_never_joins_two_turns() {
+    const ORIGIN: &str = "scheduled:daily#run:jrun_1234";
+    let config = AgentConfig { origin: Some(ORIGIN.into()), ..quiet() };
+    // Nothing tells whom the run acts for: it does not write unasked.
+    let (h, _, runs) = harness(recorded, cell_set);
+    turn(&h, &session(&h), vec![vec![board("1", json!({}))]], config.clone(), false);
+    assert_eq!(runs.load(Ordering::SeqCst), 0);
+
     let (h, _, runs) = harness(recorded, cell_set);
     let s = session(&h);
-    let config = AgentConfig {
-        origin: Some("scheduled:daily#run:jrun_1234".into()),
-        ..quiet()
-    };
+    hatch_store::lineage::record(&h.db.conn(), ORIGIN, "job:job_1", &now()).unwrap();
     turn(&h, &s, vec![vec![board("1", json!({}))]], config.clone(), false);
     turn(&h, &s, vec![vec![board("2", json!({}))]], config, false);
     assert!(last_result(&h, &s, "2").contains("unclear_operation"));

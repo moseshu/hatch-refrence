@@ -451,6 +451,10 @@ struct CountingWrite {
     apply: bool,
 }
 impl hatch_tools::ActionExecutor for CountingWrite {
+    fn write_target(&self, payload: &Value) -> hatch_tools::WriteTarget {
+        hatch_tools::ActionExecutor::write_target(&hatch_tools::WriteFileExecutor, payload)
+    }
+
     fn kind(&self) -> &'static str {
         "write_file"
     }

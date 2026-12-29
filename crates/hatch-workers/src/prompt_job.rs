@@ -70,6 +70,11 @@ impl JobHandler for PromptWorker {
             .map_err(|why| Error::Config(format!("{why}，无法执行定时任务")))?;
         let gate = Gatekeeper::scoped(self.policy.clone(), scope_classes(&ctx.job.scope)?);
         let session = job_session(ctx)?;
+        let origin = hatch_core::ids::run_origin(&format!("scheduled:{}", ctx.job.name), &ctx.operation()?);
+        // Both act for whoever asked for the job, also once the job is gone.
+        for of in [origin.as_str(), &format!("chat:{session}")] {
+            hatch_store::lineage::record(&ctx.db.conn(), of, &format!("job:{}", ctx.job.id), &ctx.now)?;
+        }
         let agent = Agent {
             db: ctx.db,
             router: &router,
@@ -89,10 +94,7 @@ impl JobHandler for PromptWorker {
                 // while the conversation (and its history) is shared. A
                 // retry of a firing carries on its operation (recorded by
                 // the engine, see `JobContext::operation`).
-                origin: Some(hatch_core::ids::run_origin(
-                    &format!("scheduled:{}", ctx.job.name),
-                    &ctx.operation()?,
-                )),
+                origin: Some(origin),
                 system_note: Some(SYSTEM_NOTE.into()),
                 // The trigger-time line is not a date the user asked for:
                 // checks of the model's actions against the user's words

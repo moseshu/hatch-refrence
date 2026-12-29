@@ -71,6 +71,10 @@ pub trait GoogleCalendarWriter: Send + Sync {
     /// All events overlapping `[start, end)` on the primary calendar, or an
     /// error: never a part of them that passes for all.
     fn list(&self, start: Timestamp, end: Timestamp) -> Result<Vec<GoogleEvent>>;
+    /// Whose calendar it is; empty when it is nobody's in particular.
+    fn account(&self) -> &str {
+        ""
+    }
 }
 
 /// The real writer: `calendar events insert` / `events get` /
@@ -91,6 +95,10 @@ impl GoogleCalendar {
 }
 
 impl GoogleCalendarWriter for GoogleCalendar {
+    fn account(&self) -> &str {
+        self.account.address()
+    }
+
     fn insert(&self, event: &NewGoogleEvent) -> Result<GoogleEvent> {
         if event.end <= event.start {
             return Err(Error::Invalid("event ends before it starts".into()));

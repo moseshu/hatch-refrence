@@ -1529,6 +1529,10 @@ fn c10_mcp_review9_late_gate_keeps_newer_consent() {
     use std::sync::Arc;
     struct Interleaved(Arc<dyn ActionExecutor>, PathBuf);
     impl ActionExecutor for Interleaved {
+        fn write_target(&self, payload: &Value) -> hatch_tools::WriteTarget {
+            self.0.write_target(payload)
+        }
+
         fn kind(&self) -> &'static str {
             "mcp_call"
         }

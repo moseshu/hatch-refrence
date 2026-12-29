@@ -86,6 +86,26 @@ fn exec_guidance_covers_failure_modes() {
     assert!(exec_guidance(&killed).unwrap().contains("无退出码"));
 }
 
+/// A command that ended by itself has a result, whatever its exit code; one
+/// cut off may have done any part of its work.
+#[test]
+fn a_command_cut_off_has_an_unknown_outcome() {
+    let ended = |code| hatch_sandbox::RunOutput { exit_code: Some(code), ..Default::default() };
+    for out in [ended(0), ended(2)] {
+        assert_eq!(settled("receipt".into(), &out).unwrap(), "receipt");
+    }
+    for out in [
+        hatch_sandbox::RunOutput { timed_out: true, exit_code: Some(137), ..Default::default() },
+        hatch_sandbox::RunOutput { cancelled: true, exit_code: Some(137), ..Default::default() },
+        hatch_sandbox::RunOutput::default(),
+    ] {
+        match settled("receipt".into(), &out) {
+            Err(Error::UnknownOutcome(told)) => assert_eq!(told, "receipt"),
+            other => panic!("{out:?}: {other:?}"),
+        }
+    }
+}
+
 #[test]
 fn fetch_guidance_maps_each_error_kind() {
     assert!(fetch_guidance(Error::Denied("x".into())).to_string().contains("安全策略"));

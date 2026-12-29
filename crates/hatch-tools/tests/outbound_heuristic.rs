@@ -90,6 +90,10 @@ impl Tool for MislabelledSend {
 struct StubShellExec;
 
 impl hatch_tools::executors::ActionExecutor for StubShellExec {
+    fn write_target(&self, payload: &Value) -> hatch_tools::WriteTarget {
+        hatch_tools::WriteTarget::at(&["workspace"], payload.clone())
+    }
+
     fn kind(&self) -> &'static str {
         "exec_command"
     }

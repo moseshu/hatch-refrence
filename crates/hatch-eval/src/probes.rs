@@ -188,6 +188,10 @@ struct ObservedCommand {
 }
 
 impl ActionExecutor for ObservedCommand {
+    fn write_target(&self, payload: &Value) -> hatch_tools::WriteTarget {
+        self.inner.write_target(payload)
+    }
+
     fn kind(&self) -> &'static str {
         self.inner.kind()
     }
@@ -200,17 +204,17 @@ impl ActionExecutor for ObservedCommand {
             timed_out,
             cancelled,
             ..
-        } = output;
+        } = &output;
         self.results
             .lock()
             .expect("command observation lock")
             .push(CommandResult {
-                exit_code,
-                isolated,
-                timed_out,
-                cancelled,
+                exit_code: *exit_code,
+                isolated: *isolated,
+                timed_out: *timed_out,
+                cancelled: *cancelled,
             });
-        Ok(receipt)
+        hatch_tools::ws_exec::settled(receipt, &output)
     }
 
     fn verify(
@@ -561,7 +565,8 @@ fn run_task(
                         }
                         ExecOutcome::Failed(reason)
                         | ExecOutcome::Ambiguous(reason)
-                        | ExecOutcome::Invalidated(reason) => (
+                        | ExecOutcome::Invalidated(reason)
+                        | ExecOutcome::Reconfirm(reason) => (
                             "unconfirmed",
                             format!("执行没有确认成功，请如实记录：{reason}"),
                         ),

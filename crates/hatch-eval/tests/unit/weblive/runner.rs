@@ -12,6 +12,10 @@ struct ChangedFetch {
 }
 
 impl ActionExecutor for ChangedFetch {
+    fn write_target(&self, _payload: &Value) -> hatch_tools::WriteTarget {
+        hatch_tools::WriteTarget::Nothing
+    }
+
     fn kind(&self) -> &'static str {
         self.fixture.kind()
     }

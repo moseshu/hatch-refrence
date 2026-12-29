@@ -5,6 +5,7 @@
 //! connection, the schema and the append-only audit log.
 
 mod corrections;
+pub mod lineage;
 mod schema;
 
 use hatch_core::time::{now, to_rfc3339};
@@ -17,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// Current schema version written to `meta`.
-pub const SCHEMA_VERSION: i64 = 36;
+pub const SCHEMA_VERSION: i64 = 37;
 
 /// Map rusqlite errors into the workspace error type.
 pub trait DbResultExt<T> {
@@ -129,6 +130,8 @@ impl Db {
         // them. Table existence alone is not proof of completed recovery.
         let had_firings = exists("job_firings")?;
         let had_corrections = exists("approval_corrections")?;
+        let had_sources = exists("origin_sources")?;
+        let had_write_sources = exists("write_sources")?;
         c.execute_batch(schema::SCHEMA).db()?;
         // Column added in schema v7: existing databases created the table
         // without it, and `CREATE TABLE IF NOT EXISTS` never alters them.
@@ -748,6 +751,17 @@ impl Db {
         if !had_corrections || self.meta(CORRECTIONS)?.as_deref() != Some("1") {
             corrections::record_old(c)?;
             self.set_meta(CORRECTIONS, "1")?;
+        }
+        const SOURCES: &str = "origin_sources_recorded_v1";
+        if !had_sources || self.meta(SOURCES)?.as_deref() != Some("1") {
+            lineage::record_old(c)?;
+            self.set_meta(SOURCES, "1")?;
+        }
+        // After the sources they are traced by.
+        const WRITE_SOURCES: &str = "write_sources_recorded_v1";
+        if !had_write_sources || self.meta(WRITE_SOURCES)?.as_deref() != Some("1") {
+            lineage::record_old_writes(c)?;
+            self.set_meta(WRITE_SOURCES, "1")?;
         }
         const RECOVERED: &str = "job_firings_recovered_v1";
         if !had_firings || self.meta(RECOVERED)?.as_deref() != Some("1") {

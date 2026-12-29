@@ -11,10 +11,12 @@ fn migrate_is_idempotent() {
     assert_eq!(db.meta("build").unwrap().as_deref(), Some(hatch_core::BUILD_TAG));
     assert_eq!(db.meta("job_firings_recovered_v1").unwrap().as_deref(), Some("1"));
     assert_eq!(db.meta("approval_corrections_recorded_v2").unwrap().as_deref(), Some("1"));
+    assert_eq!(db.meta("origin_sources_recorded_v1").unwrap().as_deref(), Some("1"));
+    assert_eq!(db.meta("write_sources_recorded_v1").unwrap().as_deref(), Some("1"));
     for t in Db::tables() {
         assert_eq!(
             db.count(t).unwrap(),
-            if *t == "meta" { 4 } else { 0 },
+            if *t == "meta" { 6 } else { 0 },
             "{t}"
         );
     }

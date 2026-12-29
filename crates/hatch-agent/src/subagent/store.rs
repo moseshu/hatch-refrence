@@ -145,6 +145,10 @@ fn row(r: &hatch_store::Row) -> hatch_store::rusqlite::Result<RunRecord> {
 }
 
 impl<'a> RunStore<'a> {
+    pub(crate) fn db(&self) -> &'a Db {
+        self.db
+    }
+
     pub fn new(db: &'a Db) -> Self {
         RunStore { db }
     }

@@ -25,6 +25,10 @@ fn ctx(db: &Db, tainted: bool) -> ToolContext<'_> {
 struct StubShellExec;
 
 impl ActionExecutor for StubShellExec {
+    fn write_target(&self, payload: &Value) -> crate::WriteTarget {
+        crate::WriteTarget::at(&["workspace"], payload.clone())
+    }
+
     fn kind(&self) -> &'static str {
         "exec_command"
     }
@@ -203,6 +207,10 @@ fn temporary_failures_are_tagged_transient() {
 struct Replying(&'static str);
 
 impl ActionExecutor for Replying {
+    fn write_target(&self, payload: &Value) -> crate::WriteTarget {
+        crate::WriteTarget::at(&["replying"], payload.clone())
+    }
+
     fn kind(&self) -> &'static str {
         "stub_reply"
     }

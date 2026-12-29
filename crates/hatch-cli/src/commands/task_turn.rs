@@ -99,10 +99,12 @@ pub(crate) fn task_turn_state(db: &Db, task_id: &str, now: &Timestamp) -> Result
                 Some(u) => parse_rfc3339(&u.created_at)?,
                 None => *now,
             };
-            match sessions.latest_with_title(&title, &at)? {
+            let session = match sessions.latest_with_title(&title, &at)? {
                 Some(id) => id,
                 None => sessions.create(&title, now)?,
-            }
+            };
+            hatch_store::lineage::record(&db.conn(), &format!("chat:{session}"), &title, now)?;
+            session
         }
     };
     let origin = recorded_origin.map_or_else(|| format!("chat:{session}"), str::to_string);

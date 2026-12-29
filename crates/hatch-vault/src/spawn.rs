@@ -13,17 +13,20 @@ pub struct SpawnOutcome {
     pub exit_code: Option<i32>,
 }
 
+/// Code of the error of a child that ran and did not answer in time.
+pub(crate) const TIMEOUT: &str = "timeout";
+
 /// Spawn `command` with `extra_env` added to the child's environment,
 /// write `stdin_text` to its stdin, and capture stdout/stderr. On timeout
 /// the whole process group is killed (unix) and an error is returned.
-/// The caller's values never appear in the error message.
+/// The error is a code and a message; the caller's values never appear in it.
 pub(crate) fn spawn_capture(
     command: &str,
     args: &[String],
     extra_env: &[(String, String)],
     stdin_text: &str,
     timeout: std::time::Duration,
-) -> std::result::Result<SpawnOutcome, String> {
+) -> std::result::Result<SpawnOutcome, (String, String)> {
     use std::io::{BufRead, BufReader};
     use std::process::{Child, Command, Stdio};
     #[cfg(unix)]
@@ -46,7 +49,7 @@ pub(crate) fn spawn_capture(
         });
     }
     let mut child: Child =
-        cmd.spawn().map_err(|e| format!("failed to spawn `{command}`: {e}"))?;
+        cmd.spawn().map_err(|e| ("internal".to_string(), format!("failed to spawn `{command}`: {e}")))?;
     let pid = child.id();
     let stdin_text = stdin_text.to_string();
     let mut stdin = child.stdin.take();
@@ -93,7 +96,7 @@ pub(crate) fn spawn_capture(
         Err(mpsc::RecvTimeoutError::Timeout) => {
             kill_group(pid);
             let _ = child.wait();
-            Err(format!("child `{command}` timed out after {}s", timeout.as_secs()))
+            Err((TIMEOUT.to_string(), format!("child `{command}` timed out after {}s", timeout.as_secs())))
         }
         Err(mpsc::RecvTimeoutError::Disconnected) => {
             // EOF with no output: still wait for exit, then report empty.

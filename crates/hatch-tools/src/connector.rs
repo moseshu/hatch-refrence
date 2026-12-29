@@ -29,7 +29,7 @@ use crate::executors::ExecContext;
 use crate::verification::{
     extract_corrects_approval, with_corrects_approval_param, PAYLOAD_CORRECTS_KEY,
 };
-use crate::{ActionExecutor, PlannedAction, Tool, ToolContext, ToolOutput};
+use crate::{ActionExecutor, PlannedAction, Tool, ToolContext, ToolOutput, WriteTarget};
 use hatch_vault::VaultClient;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -184,6 +184,19 @@ impl ConnectorCallExecutor {
 }
 
 impl ActionExecutor for ConnectorCallExecutor {
+    fn write_target(&self, payload: &Value) -> WriteTarget {
+        let connector = payload["connector"].as_str().unwrap_or("");
+        WriteTarget::at(&["connector", connector], payload["arguments"].clone())
+    }
+
+    /// The manifest: the program, and the vault token it is given.
+    fn runs_with(&self, payload: &Value) -> Option<String> {
+        let name = payload["connector"].as_str()?;
+        let (manifests, _) = framework::load_dir(&self.dir);
+        let manifest = manifests.into_iter().find(|m| m.name == name)?;
+        Some(hatch_core::digest::version_digest("connector", &serde_json::to_value(&manifest).ok()?))
+    }
+
     fn kind(&self) -> &'static str {
         "connector_call"
     }
@@ -206,6 +219,12 @@ impl ActionExecutor for ConnectorCallExecutor {
         let args = payload.get("arguments").cloned().unwrap_or_else(|| json!({}));
         let manifest = framework::find(&self.dir, connector)?;
         let (env, _missing) = framework::resolve_env(&manifest);
+        // A read that got no answer changed nothing: it has simply failed.
+        let reads = manifest.op(op).is_some_and(|op| op.read_only);
+        let failed = |e: Error| match e {
+            Error::UnknownOutcome(why) if reads => Error::Connector(why),
+            e => e,
+        };
         let result = match &manifest.token_ref {
             Some(token_name) => {
                 // Revoked authorization blocks the call here, before any
@@ -231,11 +250,11 @@ impl ActionExecutor for ConnectorCallExecutor {
                     &manifest.args,
                     &line,
                     manifest.timeout().as_secs(),
-                )?;
+                ).map_err(failed)?;
                 // The child must have answered with one protocol line.
-                framework::parse_stdout(&out.stdout, &out.stderr)?
+                framework::parse_stdout(&out.stdout, &out.stderr).map_err(failed)?
             }
-            None => framework::call(&manifest, op, &args, &env)?,
+            None => framework::call(&manifest, op, &args, &env).map_err(failed)?,
         };
         // NOTE: the returned string is untrusted connector output.
         // Callers must treat it as Trust::Untrusted; this executor does

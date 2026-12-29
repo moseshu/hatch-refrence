@@ -12,7 +12,7 @@
 use crate::executors::EventPayload;
 use hatch_connectors::calendar::google::{GoogleCalendarWriter, NewGoogleEvent};
 use hatch_core::{Error, Result};
-use hatch_tools::{ActionExecutor, ExecContext};
+use hatch_tools::{ActionExecutor, ExecContext, WriteTarget};
 use serde_json::Value;
 use std::sync::Arc;
 
@@ -27,6 +27,14 @@ impl CreateGoogleEventExecutor {
 }
 
 impl ActionExecutor for CreateGoogleEventExecutor {
+    fn write_target(&self, payload: &Value) -> WriteTarget {
+        crate::executors::event_target(payload, "google")
+    }
+
+    fn runs_with(&self, _payload: &Value) -> Option<String> {
+        Some(self.writer.account().to_string())
+    }
+
     fn verify(
         &self,
         payload: &Value,

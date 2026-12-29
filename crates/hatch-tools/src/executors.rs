@@ -21,7 +21,8 @@
 
 use hatch_core::time::Timestamp;
 use hatch_core::{CancelToken, Error, Result};
-use hatch_policy::{ActionLedger, ApprovalQueue, ApprovalStatus, LedgerState};
+use crate::write_gate::{self, WriteTarget};
+use hatch_policy::{ActionLedger, Approval, ApprovalQueue, ApprovalStatus, LedgerState, WritePlace};
 use hatch_store::Db;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -61,6 +62,21 @@ pub enum CurrentVersion {
 pub trait ActionExecutor: Send + Sync {
     fn kind(&self) -> &'static str;
     fn execute(&self, payload: &Value, ctx: &ExecContext) -> Result<String>;
+    /// Where this call writes. An attempt whose end is not known makes other
+    /// writes to the same place the user's to decide, whichever executor
+    /// makes them (see [`crate::write_gate`]), so there is no default: each
+    /// executor has to say. Read-only and local; tells it from `payload`
+    /// alone, never from what a third party says about itself.
+    fn write_target(&self, payload: &Value) -> WriteTarget;
+    /// What decides, besides `payload` and the place, what this call does:
+    /// the account it acts as, or the program or service definition it runs.
+    /// The user's decision is bound to it, so an approval given under another
+    /// one is put before them again. `None` when nothing else does, or when
+    /// the payload carries the version approved ([`PAYLOAD_VERSION_KEY`]).
+    /// Never a secret itself. Read-only and local.
+    fn runs_with(&self, _payload: &Value) -> Option<String> {
+        None
+    }
     /// Whether the action may run at all right now. An error ends the attempt
     /// before anything is recorded or asked of the outside, and leaves the
     /// approval as it is. Read-only and local. Asked again as the attempt is
@@ -140,9 +156,21 @@ pub trait ActionExecutor: Send + Sync {
     }
 }
 
+/// The ledger of the process this one works for. A sub-agent's process has a
+/// database of its own and cannot see what else is open in the conversation,
+/// so its writes are admitted there as well.
+pub trait Upstream: Send + Sync {
+    /// Ask before `a`, as recorded in `db`, sends anything. The inner error
+    /// says why it may not.
+    fn admit(&self, db: &Db, a: &Approval, place: &WritePlace) -> Result<std::result::Result<(), String>>;
+    /// Tell how the attempt admitted for `a` ended, as recorded in `db`.
+    fn ended(&self, db: &Db, a: &Approval);
+}
+
 #[derive(Default, Clone)]
 pub struct ExecutorRegistry {
     map: HashMap<String, Arc<dyn ActionExecutor>>,
+    upstream: Option<Arc<dyn Upstream>>,
 }
 
 impl ExecutorRegistry {
@@ -153,6 +181,16 @@ impl ExecutorRegistry {
     pub fn with(mut self, e: Arc<dyn ActionExecutor>) -> Self {
         self.map.insert(e.kind().to_string(), e);
         self
+    }
+
+    /// Have every write admitted by `upstream` too.
+    pub fn with_upstream(mut self, upstream: Arc<dyn Upstream>) -> Self {
+        self.upstream = Some(upstream);
+        self
+    }
+
+    pub fn upstream(&self) -> Option<Arc<dyn Upstream>> {
+        self.upstream.clone()
     }
 
     pub fn get(&self, kind: &str) -> Option<Arc<dyn ActionExecutor>> {
@@ -173,6 +211,17 @@ pub enum ExecOutcome {
     /// The definition the approval was granted for changed or disappeared
     /// before execution: the approval is void and nothing ran.
     Invalidated(String),
+    /// What the user agreed to is no longer how things stand (see
+    /// [`crate::write_gate`]): the approval is pending again, shown with
+    /// what changed, and nothing ran.
+    Reconfirm(String),
+}
+
+/// Why the final admission let an attempt not begin.
+enum Refusal {
+    Void(String),
+    Reconfirm(String),
+    Tampered,
 }
 
 /// Version check result inside [`execute_approved_with`].
@@ -338,8 +387,12 @@ fn execute_approved_inner(
             return Ok(Err(current.status));
         }
         if let Some(why) = hatch_policy::step_claims::void_if_stale(db, approval_id, now)? {
-            return Ok(Ok(Err(why)));
+            return Ok(Ok(Err(Refusal::Void(why))));
         }
+        if current.payload_hash != a.payload_hash || !current.payload_intact() {
+            return Ok(Ok(Err(Refusal::Tampered)));
+        }
+        let mut place = None;
         if !attempted {
             exec.permitted(&a.payload, &ctx)?;
             // Another attempt at the same operation may have run since the
@@ -348,14 +401,26 @@ fn execute_approved_inner(
             if let Some(why) = q.overtaken(approval_id)? {
                 q.invalidate(approval_id, &why, now)?;
                 db.audit(&a.origin, "approval_overtaken", &format!("{approval_id} — {why}"))?;
-                return Ok(Ok(Err(why)));
+                return Ok(Ok(Err(Refusal::Void(why))));
             }
+            // So may another write to the same place, which nobody said is
+            // this operation. Whether the user knew of it when they agreed
+            // is checked here too.
+            place = match write_gate::admit(db, reg, &current, now)? {
+                Ok(place) => place,
+                Err(why) => return Ok(Ok(Err(Refusal::Reconfirm(why)))),
+            };
         }
-        Ok(Ok(Ok(ledger.begin(&a.idempotency_key, &a.kind, now)?)))
+        Ok(Ok(Ok((ledger.begin(&a.idempotency_key, &a.kind, now)?, place))))
     })?;
-    let state = match admitted {
-        Ok(Ok(state)) => state,
-        Ok(Err(why)) => return Ok(ExecOutcome::Invalidated(format!("授权依据已失效：{why}"))),
+    let (state, place) = match admitted {
+        Ok(Ok(admitted)) => admitted,
+        Ok(Err(Refusal::Void(why))) => return Ok(ExecOutcome::Invalidated(format!("授权依据已失效：{why}"))),
+        Ok(Err(Refusal::Reconfirm(why))) => return Ok(ExecOutcome::Reconfirm(why)),
+        Ok(Err(Refusal::Tampered)) => {
+            q.mark_failed(approval_id, "payload hash mismatch — content changed after review", now)?;
+            return Ok(ExecOutcome::Failed("payload changed after review; not executed".into()));
+        }
         Err(ApprovalStatus::Invalidated) => {
             return Ok(ExecOutcome::Invalidated(format!(
                 "approval {approval_id} was invalidated before it ran"
@@ -384,79 +449,114 @@ fn execute_approved_inner(
             Ok(ExecOutcome::Ambiguous(msg.into()))
         }
         LedgerState::Fresh => {
-            let result = exec.execute(&a.payload, &ctx);
-            if let Some(why) = read_failure(&result).filter(|_| exec.only_reads(&a.payload)) {
-                // Nothing can have changed: the attempt is closed, and
-                // nobody has to look into it.
-                let why = format!("没有读到结果，可以重新读取：{why}");
-                ledger.fail(&a.idempotency_key, &why, now)?;
-                q.mark_failed(approval_id, &why, now)?;
-                return Ok(ExecOutcome::Failed(why));
-            }
-            match result {
-                Ok(r) => {
-                    // A reply that is itself an error envelope (an MCP
-                    // `isError` result) is the supplier reporting a failure.
-                    // That is no proof nothing changed (a batch may fail after
-                    // its first item), so the attempt is not reopened: it is
-                    // recorded, once, as a reported error. A later identical
-                    // proposal stays handled; only a correction the user
-                    // reviews (`corrects`) may follow it, decided on this
-                    // record, never on what a receipt's text seems to say.
-                    // The approval shows as executed (it ran), with the reply.
-                    if crate::dispatch_facts::output_reports_error(&r, hatch_core::Trust::Untrusted) {
-                        ledger.reported_error(&a.idempotency_key, &r, now)?;
-                    } else {
-                        ledger.complete(&a.idempotency_key, &r, now)?;
-                    }
-                    q.mark_executed(approval_id, &r, now)?;
-                    Ok(ExecOutcome::Executed(r))
-                }
-                Err(hatch_core::Error::UnknownOutcome(msg)) => {
-                    // The supplier's answer does not say whether the
-                    // action happened. Leave the ledger entry
-                    // `in_progress` (a later attempt reports Ambiguous
-                    // instead of retrying) and the approval awaiting
-                    // human reconciliation — never record it as done,
-                    // and never as a definite failure.
-                    q.mark_needs_review(approval_id, &msg, now)?;
-                    Ok(ExecOutcome::Ambiguous(msg))
-                }
-                Err(hatch_core::Error::NotAttempted { reason: msg, observed }) => {
-                    // The executor's last check refused before anything was
-                    // sent. Close the attempt first (a later one starts fresh,
-                    // and recording a withdrawal now voids this approval rather
-                    // than flagging it as possibly sent), then decide from what
-                    // that check observed, exactly as the gate before the
-                    // attempt would: a confirmed change voids the approval and
-                    // the grants bound to the old version for good; an unknown
-                    // one fails it. If the version is current after all, this
-                    // attempt still did not run: it fails, to be retried.
-                    ledger.fail(&a.idempotency_key, &msg, now)?;
-                    db.audit(&a.origin, "approval_not_attempted", &format!("{approval_id} — {msg}"))?;
-                    let current = exec.version_after_refusal(&a.payload, &ctx, observed.as_ref());
-                    match apply_version_gate(db, &a, gate_for(current, &a.payload), now)? {
-                        Some(outcome) => Ok(outcome),
-                        None => {
-                            let msg = format!("执行前最后核对未通过（{msg}），未发出调用");
-                            q.mark_failed(approval_id, &msg, now)?;
-                            Ok(ExecOutcome::Failed(msg))
-                        }
-                    }
-                }
-                Err(e) => {
-                    // An error from inside the executor is no proof nothing
-                    // changed (a batch may fail after its first item, a
-                    // partial failure says so outright): the attempt is
-                    // recorded as a reported error, so it is neither retried
-                    // as a fresh attempt nor read as "not run". Only the
-                    // executor's explicit "not attempted" (above) closes it
-                    // as failed.
-                    ledger.reported_error(&a.idempotency_key, &e.to_string(), now)?;
-                    q.mark_failed(approval_id, &e.to_string(), now)?;
-                    Ok(ExecOutcome::Failed(e.to_string()))
+            // Admitted here; where this process works for another one, there
+            // too, as the last thing before the effect.
+            let upstream = place.as_ref().and_then(|place| Some((reg.upstream()?, place)));
+            if let Some((upstream, place)) = &upstream {
+                let refused = match upstream.admit(db, &a, place) {
+                    Ok(Ok(())) => None,
+                    Ok(Err(why)) => Some(why),
+                    Err(e) => Some(format!("无法在共享账本登记这次执行（{e}）")),
+                };
+                if let Some(why) = refused {
+                    ledger.fail(&a.idempotency_key, &why, now)?;
+                    let why = format!("需要用户确认：{why}");
+                    write_gate::send_back(db, approval_id, &[write_gate::Risk::elsewhere(&why)], &why, now)?;
+                    upstream.ended(db, &q.get(approval_id)?);
+                    return Ok(ExecOutcome::Reconfirm(why));
                 }
             }
+            let outcome = finish_attempt(db, &*exec, &a, &ctx, now);
+            if let Some((upstream, _)) = &upstream {
+                upstream.ended(db, &q.get(approval_id)?);
+            }
+            outcome
+        }
+    }
+}
+
+/// Carry out the attempt just admitted for `a`, and record how it ended.
+fn finish_attempt(
+    db: &Db,
+    exec: &dyn ActionExecutor,
+    a: &Approval,
+    ctx: &ExecContext,
+    now: &Timestamp,
+) -> Result<ExecOutcome> {
+    let q = ApprovalQueue::new(db);
+    let ledger = ActionLedger::new(db);
+    let approval_id = a.id.as_str();
+    let result = exec.execute(&a.payload, ctx);
+    if let Some(why) = read_failure(&result).filter(|_| exec.only_reads(&a.payload)) {
+        // Nothing can have changed: the attempt is closed, and
+        // nobody has to look into it.
+        let why = format!("没有读到结果，可以重新读取：{why}");
+        ledger.fail(&a.idempotency_key, &why, now)?;
+        q.mark_failed(approval_id, &why, now)?;
+        return Ok(ExecOutcome::Failed(why));
+    }
+    match result {
+        Ok(r) => {
+            // A reply that is itself an error envelope (an MCP
+            // `isError` result) is the supplier reporting a failure.
+            // That is no proof nothing changed (a batch may fail after
+            // its first item), so the attempt is not reopened: it is
+            // recorded, once, as a reported error. A later identical
+            // proposal stays handled; only a correction the user
+            // reviews (`corrects`) may follow it, decided on this
+            // record, never on what a receipt's text seems to say.
+            // The approval shows as executed (it ran), with the reply.
+            if crate::dispatch_facts::output_reports_error(&r, hatch_core::Trust::Untrusted) {
+                ledger.reported_error(&a.idempotency_key, &r, now)?;
+            } else {
+                ledger.complete(&a.idempotency_key, &r, now)?;
+            }
+            q.mark_executed(approval_id, &r, now)?;
+            Ok(ExecOutcome::Executed(r))
+        }
+        Err(hatch_core::Error::UnknownOutcome(msg)) => {
+            // The supplier's answer does not say whether the
+            // action happened. Leave the ledger entry
+            // `in_progress` (a later attempt reports Ambiguous
+            // instead of retrying) and the approval awaiting
+            // human reconciliation — never record it as done,
+            // and never as a definite failure.
+            q.mark_needs_review(approval_id, &msg, now)?;
+            Ok(ExecOutcome::Ambiguous(msg))
+        }
+        Err(hatch_core::Error::NotAttempted { reason: msg, observed }) => {
+            // The executor's last check refused before anything was
+            // sent. Close the attempt first (a later one starts fresh,
+            // and recording a withdrawal now voids this approval rather
+            // than flagging it as possibly sent), then decide from what
+            // that check observed, exactly as the gate before the
+            // attempt would: a confirmed change voids the approval and
+            // the grants bound to the old version for good; an unknown
+            // one fails it. If the version is current after all, this
+            // attempt still did not run: it fails, to be retried.
+            ledger.fail(&a.idempotency_key, &msg, now)?;
+            db.audit(&a.origin, "approval_not_attempted", &format!("{approval_id} — {msg}"))?;
+            let current = exec.version_after_refusal(&a.payload, ctx, observed.as_ref());
+            match apply_version_gate(db, a, gate_for(current, &a.payload), now)? {
+                Some(outcome) => Ok(outcome),
+                None => {
+                    let msg = format!("执行前最后核对未通过（{msg}），未发出调用");
+                    q.mark_failed(approval_id, &msg, now)?;
+                    Ok(ExecOutcome::Failed(msg))
+                }
+            }
+        }
+        Err(e) => {
+            // An error from inside the executor is no proof nothing
+            // changed (a batch may fail after its first item, a
+            // partial failure says so outright): the attempt is
+            // recorded as a reported error, so it is neither retried
+            // as a fresh attempt nor read as "not run". Only the
+            // executor's explicit "not attempted" (above) closes it
+            // as failed.
+            ledger.reported_error(&a.idempotency_key, &e.to_string(), now)?;
+            q.mark_failed(approval_id, &e.to_string(), now)?;
+            Ok(ExecOutcome::Failed(e.to_string()))
         }
     }
 }
@@ -480,7 +580,7 @@ fn read_failure(result: &Result<String>) -> Option<String> {
 /// newer version and granted consent for it meanwhile. Shared by the
 /// check before an attempt and the one after an executor's last-moment
 /// refusal ([`hatch_core::Error::NotAttempted`]), so both decide alike.
-fn apply_version_gate(db: &Db, a: &hatch_policy::Approval, gate: VersionGate, now: &Timestamp) -> Result<Option<ExecOutcome>> {
+fn apply_version_gate(db: &Db, a: &Approval, gate: VersionGate, now: &Timestamp) -> Result<Option<ExecOutcome>> {
     let q = ApprovalQueue::new(db);
     match gate {
         VersionGate::Proceed => Ok(None),

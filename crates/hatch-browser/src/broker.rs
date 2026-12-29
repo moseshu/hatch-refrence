@@ -257,6 +257,7 @@ impl Broker {
             blocked,
             dialogs: lt.tab.take_dialogs(),
             navigated: settled.navigated,
+            doubt: settled.doubt,
         };
         store.set_page(&rec.id, &snap.url, &snap.title, &now())?;
         let cur = store.get(&rec.id)?.state;
@@ -412,6 +413,21 @@ impl Broker {
     /// Click `reference`. With `expect`, the page, element and form must
     /// still be exactly what was approved.
     pub fn click(&self, db: &Db, id: &str, reference: u32, expect: Option<&ClickExpect>, cancel: Option<&CancelToken>) -> BResult<PageView> {
+        self.click_telling(db, id, reference, expect, cancel, None)
+    }
+
+    /// [`Self::click`]. For a click that submits something, `submission` is
+    /// set once the page may have received it: an error after that does not
+    /// say it had no effect. Then [`PageView::doubt`] tells of the answer.
+    pub fn click_telling(
+        &self,
+        db: &Db,
+        id: &str,
+        reference: u32,
+        expect: Option<&ClickExpect>,
+        cancel: Option<&CancelToken>,
+        submission: Option<&mut bool>,
+    ) -> BResult<PageView> {
         let rec = self.session(db, id, true)?;
         let lt = self.attach(db, &rec, cancel)?;
         let mut g = lock(&lt);
@@ -425,7 +441,7 @@ impl Broker {
             }
         }
         self.begin(db, &rec)?;
-        let r = g.tab.click(reference, cancel).and_then(|s| self.finish(db, &rec, &mut g, s, cancel));
+        let r = g.tab.click(reference, cancel, submission).and_then(|s| self.finish(db, &rec, &mut g, s, cancel));
         if let Err(e) = &r {
             self.recover(db, id, e);
         }

@@ -10,6 +10,7 @@
 
 use crate::executors::{ActionExecutor, ExecContext};
 use crate::verification::EffectContract;
+use crate::write_gate::WriteTarget;
 use hatch_core::Result;
 use hatch_policy::ApprovalQueue;
 use serde_json::Value;
@@ -17,6 +18,10 @@ use serde_json::Value;
 pub struct AskUserExecutor;
 
 impl ActionExecutor for AskUserExecutor {
+    fn write_target(&self, _payload: &Value) -> WriteTarget {
+        WriteTarget::Nothing
+    }
+
     fn kind(&self) -> &'static str {
         crate::builtin::ask_user::ASK_KIND
     }

@@ -24,6 +24,9 @@ pub enum ApprovalsCmd {
         /// 只在模拟环境里执行；没有模拟方式的动作不会执行，审批保持待决
         #[arg(long)]
         dry_run: bool,
+        /// 知晓重复风险，独立新增一笔：它可能重复一笔结果未知或已生效的写入，仍要另做一笔。只对这个审批有效，原来那笔仍需对账
+        #[arg(long)]
+        independent: bool,
     },
     /// 拒绝
     Reject {
@@ -137,13 +140,20 @@ pub fn run(home: Option<&Path>, cmd: ApprovalsCmd) -> Result<()> {
                 println!("⚠ 内容校验失败：payload 在提交后被修改，批准也不会执行。");
             }
         }
-        ApprovalsCmd::Approve { id, note, dry_run } => {
+        ApprovalsCmd::Approve { id, note, dry_run, independent } => {
             // P0 (approval unification): the CLI, the HTTP API and
             // the worker recovery path share one service — the plan
             // version check, the cancellation guard and the executor
             // selection live there now, not in each caller.
             use super::approval_service::{ApprovalService, ServiceOutcome};
-            match ApprovalService::new(&app).approve_and_execute(&id, &note, dry_run, &now)? {
+            let service = ApprovalService::new(&app);
+            let outcome = if independent {
+                let by = format!("cli:{}", app.user_email());
+                service.approve_independent(&id, &note, dry_run, &by, &now)?
+            } else {
+                service.approve_and_execute(&id, &note, dry_run, &now)?
+            };
+            match outcome {
                 ServiceOutcome::Executed(r) => println!("已执行：{r}"),
                 ServiceOutcome::AlreadyDone(r) => println!("此前已执行过，未重复：{r}"),
                 ServiceOutcome::Ambiguous(r) => println!("结果未知，可能已经生效，请先核对，不要直接重做：{r}"),

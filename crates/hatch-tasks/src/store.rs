@@ -300,6 +300,10 @@ impl<'a> TaskStore<'a> {
                 params![id, plan_id, to_rfc3339(now)],
             )
             .db()?;
+        if !plan_id.is_empty() {
+            // Also once the task has moved on to another plan.
+            hatch_store::lineage::record(&self.db.conn(), &format!("plan:{plan_id}"), &format!("task:{id}"), now)?;
+        }
         self.load(id)
     }
 

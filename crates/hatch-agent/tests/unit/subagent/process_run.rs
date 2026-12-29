@@ -1,5 +1,6 @@
 use super::*;
 use chrono::Duration;
+use hatch_core::time::parse_rfc3339;
 use hatch_memory::NewClaim;
 
 #[test]

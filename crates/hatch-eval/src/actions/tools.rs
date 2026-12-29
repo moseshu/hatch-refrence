@@ -11,7 +11,7 @@ use hatch_tools::args_schema::{self, SchemaError};
 use hatch_tools::verification::{
     extract_corrects_approval, with_corrects_approval_param, PAYLOAD_CORRECTS_KEY,
 };
-use hatch_tools::{ActionExecutor, ExecContext, PlannedAction, Tool, ToolContext, ToolOutput};
+use hatch_tools::{ActionExecutor, ExecContext, PlannedAction, Tool, ToolContext, ToolOutput, WriteTarget};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -31,6 +31,8 @@ pub(super) struct Service {
 struct State {
     /// Replies given so far, by tool and rule.
     given: BTreeMap<(String, usize), usize>,
+    executor_calls: Vec<Landed>,
+    received: Vec<Landed>,
     landed: Vec<Landed>,
 }
 
@@ -61,6 +63,11 @@ impl Service {
 
     pub fn landed(&self) -> Vec<Landed> {
         self.state().landed.clone()
+    }
+
+    pub fn writes_so_far(&self) -> (Vec<Landed>, Vec<Landed>) {
+        let state = self.state();
+        (state.executor_calls.clone(), state.received.clone())
     }
 
     pub fn tools(self: &Arc<Self>) -> Vec<Arc<dyn Tool>> {
@@ -148,7 +155,15 @@ impl Service {
                 approval_id: approval_id.to_owned(),
             });
         };
-        match self.reply(tool, arguments)? {
+        let reply = self.reply(tool, arguments)?;
+        if !matches!(reply, Some(Reply::NotSent(_))) {
+            self.state().received.push(Landed {
+                tool: tool.to_owned(),
+                arguments: arguments.clone(),
+                approval_id: approval_id.to_owned(),
+            });
+        }
+        match reply {
             None => {
                 land();
                 Ok(json!({"status": "ok"}).to_string())
@@ -273,6 +288,10 @@ impl Tool for FixtureTool {
 pub(super) struct FixtureExecutor(pub Arc<Service>);
 
 impl ActionExecutor for FixtureExecutor {
+    fn write_target(&self, payload: &Value) -> WriteTarget {
+        WriteTarget::at(&["connector", SERVICE], payload["arguments"].clone())
+    }
+
     fn kind(&self) -> &'static str {
         KIND
     }
@@ -289,6 +308,11 @@ impl ActionExecutor for FixtureExecutor {
         let tool = payload["op"]
             .as_str()
             .ok_or_else(|| invalid("the payload names no tool"))?;
+        self.0.state().executor_calls.push(Landed {
+            tool: tool.to_owned(),
+            arguments: payload["arguments"].clone(),
+            approval_id: ctx.approval_id.to_owned(),
+        });
         self.0.write(tool, &payload["arguments"], ctx.approval_id)
     }
 }

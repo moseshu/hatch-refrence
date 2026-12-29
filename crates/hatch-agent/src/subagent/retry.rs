@@ -161,6 +161,7 @@ pub(crate) fn spawn_child_once(
         stderr,
         // Steering is attached by `start_process` (async path only).
         steer_rx: None,
+        upstream: None,
     })
 }
 

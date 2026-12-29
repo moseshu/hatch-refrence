@@ -62,11 +62,15 @@ pub fn request_line(manifest: &ConnectorManifest, op: &str, args: &Value) -> Res
 /// connector error). Stderr is only used when stdout is empty: a child
 /// that died before answering reports its last stderr line, truncated, so
 /// a crash is diagnosable without leaking unbounded output.
+///
+/// The child was given the request. An error it states is its answer; no
+/// answer, or one that cannot be read or is a timeout of its own, leaves
+/// unknown what it did.
 pub fn parse_stdout(stdout: &str, stderr: &str) -> Result<Value> {
     let first = stdout.lines().next().unwrap_or("").trim();
     if first.is_empty() {
         let tail = stderr.lines().last().unwrap_or("").chars().take(200).collect::<String>();
-        return Err(Error::Connector(format!(
+        return Err(Error::UnknownOutcome(format!(
             "connector produced no output{tail}",
             tail = if tail.is_empty() { String::new() } else { format!(" (stderr: {tail})") }
         )));
@@ -77,9 +81,14 @@ pub fn parse_stdout(stdout: &str, stderr: &str) -> Result<Value> {
             let e = resp.error.unwrap_or_else(|| {
                 ConnectorError::new(ERR_BAD_RESPONSE, "connector failed without an error")
             });
-            Err(Error::Connector(format!("connector error {}: {}", e.code, e.message)))
+            let said = format!("connector error {}: {}", e.code, e.message);
+            Err(if matches!(e.code.as_str(), ERR_TIMEOUT | ERR_BAD_RESPONSE) {
+                Error::UnknownOutcome(said)
+            } else {
+                Error::Connector(said)
+            })
         }
-        Err(e) => Err(Error::Connector(format!("connector error {}: {}", e.code, e.message))),
+        Err(e) => Err(Error::UnknownOutcome(format!("connector error {}: {}", e.code, e.message))),
     }
 }
 
@@ -105,8 +114,8 @@ pub fn check_env(manifest: &ConnectorManifest, env: &HashMap<String, String>) ->
 }
 
 /// Run one child process with `stdin_text` on stdin, capturing stdout and
-/// stderr. On timeout the whole process group is killed (unix) and an
-/// `ERR_TIMEOUT` error is returned.
+/// stderr. On timeout the whole process group is killed (unix); what the
+/// child had done by then is unknown.
 pub fn run_child(
     command: &str,
     args: &[String],
@@ -172,7 +181,7 @@ pub fn run_child(
         Err(mpsc::RecvTimeoutError::Timeout) => {
             kill_group(pid);
             let _ = child.wait();
-            return Err(Error::Connector(format!(
+            return Err(Error::UnknownOutcome(format!(
                 "connector `{command}` timed out after {}s ({ERR_TIMEOUT})",
                 timeout.as_secs()
             )));

@@ -84,6 +84,10 @@ impl Tool for Board {
 struct Counting(&'static str, Arc<AtomicUsize>);
 
 impl ActionExecutor for Counting {
+    fn write_target(&self, payload: &Value) -> hatch_tools::WriteTarget {
+        hatch_tools::WriteTarget::at(&[self.0], payload.clone())
+    }
+
     fn kind(&self) -> &'static str {
         self.0
     }

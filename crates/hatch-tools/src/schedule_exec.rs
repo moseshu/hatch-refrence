@@ -6,6 +6,7 @@
 use crate::builtin::schedule::{CreateJobPayload, DeleteJobPayload, PROMPT_KIND};
 use crate::executors::{ActionExecutor, ExecContext};
 use crate::verification::{EffectContract, EvidenceCheck, Layer, Verdict};
+use crate::write_gate::WriteTarget;
 use chrono_tz::Tz;
 use hatch_core::time::to_rfc3339;
 use hatch_core::{Error, Result};
@@ -139,6 +140,10 @@ impl CreateJobExecutor {
 }
 
 impl ActionExecutor for CreateJobExecutor {
+    fn write_target(&self, payload: &Value) -> WriteTarget {
+        WriteTarget::at(&["jobs"], payload.clone())
+    }
+
     fn kind(&self) -> &'static str {
         "create_job"
     }
@@ -170,7 +175,12 @@ impl ActionExecutor for CreateJobExecutor {
         if !p.done_condition.is_empty() {
             job.done_condition = p.done_condition.clone();
         }
-        let created = JobStore::new(ctx.db).add(&job, &ctx.now, &tz)?;
+        // Its runs act for the conversation that asked for the job.
+        let created = ctx.db.transaction(|c| {
+            let created = JobStore::new(ctx.db).add(&job, &ctx.now, &tz)?;
+            hatch_store::lineage::record(c, &format!("job:{}", created.id), ctx.origin, &ctx.now)?;
+            Ok(created)
+        })?;
         Ok(format!(
             "定时任务已创建：{}（{}，{}）下次运行 {}",
             created.name,
@@ -264,6 +274,10 @@ impl ActionExecutor for CreateJobExecutor {
 pub struct DeleteJobExecutor;
 
 impl ActionExecutor for DeleteJobExecutor {
+    fn write_target(&self, payload: &Value) -> WriteTarget {
+        WriteTarget::at(&["jobs"], serde_json::json!({"delete": payload["job_id"]}))
+    }
+
     fn kind(&self) -> &'static str {
         "delete_job"
     }

@@ -2213,6 +2213,7 @@ impl<'a> Agent<'a> {
                     hook(StepEvent::Result {
                         step,
                         call_id: call.id.clone(),
+                        facts,
                         tool: reported_name.clone(),
                         content: content.clone(),
                         trust,

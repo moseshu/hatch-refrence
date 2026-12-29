@@ -27,7 +27,16 @@
 //! directory (`scratch_dir`, owned by the parent) with its own database
 //! file. Approvals it queued and grants it consumed come back inside the
 //! result event, and the parent replays them into the shared database.
+//! A write it is allowed to make without asking the user is first admitted
+//! there, so what is open in the conversation is known to both sides:
+//!
+//! ```text
+//! child  {"type":"admit","approval":{…}}
+//! parent {"type":"admission","key":"…","refused":null}
+//! child  {"type":"ended","approval":{…}}
+//! ```
 
+use hatch_policy::WritePlace;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -55,6 +64,15 @@ pub struct ApprovalWire {
     /// ledger so completion verification can read the effect back.
     #[serde(default)]
     pub result: String,
+    /// The child's ledger on it: `in_progress` | `done` | `reported_error` |
+    /// `failed`; empty when it was never attempted (or from older children).
+    #[serde(default)]
+    pub ledger: String,
+    #[serde(default)]
+    pub note: String,
+    /// Where it writes; `None` for a read.
+    #[serde(default)]
+    pub place: Option<WritePlace>,
 }
 
 /// A standing grant, as the parent seeded it, for the child to use.
@@ -153,6 +171,10 @@ pub struct ProcessTask {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ChildEvent {
     Progress { kind: String, detail: String },
+    /// It is about to make this write and waits for [`ParentMsg::Admission`].
+    Admit { approval: ApprovalWire },
+    /// How a write it asked to make ended.
+    Ended { approval: ApprovalWire },
     Result(ChildResult),
 }
 
@@ -166,6 +188,9 @@ pub enum ChildEvent {
 pub enum ParentMsg {
     /// A supplementary instruction from the delegating agent.
     Steer { text: String },
+    /// The answer to [`ChildEvent::Admit`] of this idempotency key: why the
+    /// write may not be made, or nothing when it may.
+    Admission { key: String, refused: Option<String> },
 }
 
 /// The final report of a child run.

@@ -4,6 +4,7 @@
 //! submission, so a test can prove that a submission happened exactly once —
 //! or never.
 
+use crate::carried::decode_form;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -115,28 +116,12 @@ pub struct MockSite {
     stop: Arc<AtomicBool>,
 }
 
-fn decode_form(body: &str) -> String {
-    let mut out = String::new();
-    let bytes = body.replace('+', " ").into_bytes();
-    let mut i = 0;
-    let mut buf = Vec::new();
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(b) = u8::from_str_radix(&String::from_utf8_lossy(&bytes[i + 1..i + 3]), 16) {
-                buf.push(b);
-                i += 3;
-                continue;
-            }
-        }
-        buf.push(bytes[i]);
-        i += 1;
-    }
-    out.push_str(&String::from_utf8_lossy(&buf));
-    out
-}
-
 type FormFields = [(String, String)];
 type CustomRoute = dyn Fn(&str, &str, &FormFields) -> Option<(u16, String)> + Send + Sync;
+
+/// Of a custom page, what stands before this is sent at once, and the rest
+/// only after longer than a test waits.
+pub const HALFWAY: &str = "<!--halfway-->";
 
 fn handle(mut s: TcpStream, log: Arc<Mutex<Log>>, custom: Option<&CustomRoute>) {
     let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(5)));
@@ -213,7 +198,13 @@ fn handle(mut s: TcpStream, log: Arc<Mutex<Log>>, custom: Option<&CustomRoute>) 
     }
     resp.push_str("\r\n");
     let _ = s.write_all(resp.as_bytes());
-    let _ = s.write_all(html.as_bytes());
+    let (first, rest) = html.split_at(html.find(HALFWAY).unwrap_or(html.len()));
+    let _ = s.write_all(first.as_bytes());
+    if !rest.is_empty() {
+        let _ = s.flush();
+        std::thread::sleep(std::time::Duration::from_secs(9));
+    }
+    let _ = s.write_all(rest.as_bytes());
 }
 
 fn lock(m: &Mutex<Log>) -> std::sync::MutexGuard<'_, Log> {

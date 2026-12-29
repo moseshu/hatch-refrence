@@ -260,6 +260,10 @@ fn gate_can_be_disabled_by_config() {
 struct StubEmailExecutor;
 
 impl hatch_tools::ActionExecutor for StubEmailExecutor {
+    fn write_target(&self, payload: &serde_json::Value) -> hatch_tools::WriteTarget {
+        hatch_tools::WriteTarget::at(&["mail", "me"], payload.clone())
+    }
+
     fn kind(&self) -> &'static str {
         "send_email"
     }
@@ -634,6 +638,10 @@ impl hatch_tools::Tool for Unconfirmed {
 struct NoAnswer(Arc<std::sync::atomic::AtomicUsize>);
 
 impl hatch_tools::ActionExecutor for NoAnswer {
+    fn write_target(&self, payload: &serde_json::Value) -> hatch_tools::WriteTarget {
+        hatch_tools::WriteTarget::at(&["board"], payload.clone())
+    }
+
     fn kind(&self) -> &'static str {
         "board_set"
     }

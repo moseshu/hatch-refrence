@@ -19,7 +19,10 @@
 //!    its own made-up world, whatever is configured (T02). An action
 //!    nothing here can carry out is refused before it is decided, and
 //!    so is a `--dry-run` of one that has no stand-in;
-//! 5. the execution itself runs through [`execute_approved`], so the
+//! 5. a write that may repeat an earlier one nobody knows the end of is
+//!    not approved like any other: the user has to settle that one, or say
+//!    that they want another one done (T09a);
+//! 6. the execution itself runs through [`execute_approved`], so the
 //!    idempotency ledger, the 72h TTL and the approval snapshot keep
 //!    their semantics: a second attempt reports `AlreadyDone`, a
 //!    crashed mid-flight attempt reports `Ambiguous` and is never
@@ -39,7 +42,7 @@ use hatch_core::time::Timestamp;
 use hatch_core::{Error, Result};
 use hatch_policy::{ApprovalQueue, ApprovalStatus};
 use hatch_tasks::{Task, TaskApprovals, TaskStatus, TaskStore};
-use hatch_tools::{execute_approved, ExecContext, ExecOutcome};
+use hatch_tools::{execute_approved, write_gate, ExecContext, ExecOutcome};
 
 /// What the service did. `Refused` means nothing was decided and
 /// nothing executed (the approval may have been invalidated as part
@@ -115,6 +118,31 @@ impl<'a> ApprovalService<'a> {
         dry_run: bool,
         now: &Timestamp,
     ) -> Result<ServiceOutcome> {
+        self.approve_as(id, note, dry_run, None, now)
+    }
+
+    /// [`Self::approve_and_execute`], where the user `by` also knows that the
+    /// approval may repeat the writes it is shown with (see
+    /// [`hatch_tools::write_gate`]) and wants it done as another one.
+    pub fn approve_independent(
+        &self,
+        id: &str,
+        note: &str,
+        dry_run: bool,
+        by: &str,
+        now: &Timestamp,
+    ) -> Result<ServiceOutcome> {
+        self.approve_as(id, note, dry_run, Some(by), now)
+    }
+
+    fn approve_as(
+        &self,
+        id: &str,
+        note: &str,
+        dry_run: bool,
+        independent: Option<&str>,
+        now: &Timestamp,
+    ) -> Result<ServiceOutcome> {
         let q = ApprovalQueue::new(&self.app.db);
         let current = q.get(id)?.status;
         if current != ApprovalStatus::Pending {
@@ -130,9 +158,26 @@ impl<'a> ApprovalService<'a> {
             return Ok(ServiceOutcome::Refused(reason));
         }
         // Decided, revised or cancelled by someone else since it was read:
-        // a refusal like the one above, not a malformed request.
-        let status = match q.decide(id, true, note, now) {
-            Ok(status) => status,
+        // a refusal like the one above, not a malformed request, and nothing
+        // that decision was made on is touched.
+        // What the user may not know stands against it is checked in the same
+        // transaction, so nothing comes in between.
+        let exec = self.executors_for(task.as_deref())?;
+        let decided = self.app.db.transaction(|_| {
+            if q.get(id)?.status != ApprovalStatus::Pending {
+                return Ok(Err(self.closed(id, "不会再次执行", now)?));
+            }
+            if let Some(why) = write_gate::objection(&self.app.db, &exec, id, independent.is_some(), now)? {
+                return Ok(Err(why));
+            }
+            if let Some(by) = independent {
+                q.accept_risks(id, by, now)?;
+            }
+            q.decide(id, true, note, now).map(Ok)
+        });
+        let status = match decided {
+            Ok(Ok(status)) => status,
+            Ok(Err(why)) => return Ok(ServiceOutcome::Refused(why)),
             Err(e) => {
                 if q.get(id)?.status == ApprovalStatus::Pending {
                     return Err(e);
@@ -341,6 +386,9 @@ impl<'a> ApprovalService<'a> {
             ExecOutcome::Ambiguous(r) => Ok(ServiceOutcome::Ambiguous(r)),
             ExecOutcome::Failed(r) => Ok(ServiceOutcome::Failed(r)),
             ExecOutcome::Invalidated(r) => Ok(ServiceOutcome::Invalidated(r)),
+            ExecOutcome::Reconfirm(why) => {
+                Ok(ServiceOutcome::Refused(format!("审批 {id} 没有执行，已退回待决：{why}")))
+            }
         }
     }
 }

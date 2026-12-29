@@ -243,6 +243,8 @@ pub enum StepEvent {
     Result {
         step: usize,
         call_id: String,
+        /// Dispatch evidence for observers. Never infer approval from tool text.
+        facts: Option<hatch_tools::DispatchFacts>,
         tool: String,
         content: String,
         trust: Trust,

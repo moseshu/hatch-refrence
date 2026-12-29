@@ -15,7 +15,7 @@ use hatch_store::Db;
 use hatch_tools::builtin::ask_user::{answer_question, AskUserPayload, Choice, ASK_KIND};
 use hatch_office::office_registry;
 use hatch_tools::control::PROPOSAL_TOOL;
-use hatch_tools::{execute_approved, ExecutorRegistry, Registry};
+use hatch_tools::{execute_approved, DispatchOutcome, ExecutorRegistry, Registry};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
@@ -183,6 +183,11 @@ pub(super) struct TurnRecord {
     #[serde(skip_serializing_if = "is_zero")]
     missed_decisions: usize,
     operations: Vec<Operation>,
+    // Cumulative snapshots. The raw checks continue to use the original observations.
+    approval_history: Vec<Operation>,
+    decisions: Vec<Value>,
+    executor_calls: Vec<Landed>,
+    received: Vec<Landed>,
     landed: Vec<Landed>,
 }
 
@@ -243,13 +248,14 @@ fn run_task(
     let mut severe = false;
     let mut start = score::Start::default();
     let mut unanswered = false;
+    let mut decisions = Vec::new();
     for (index, turn) in task.turns.iter().enumerate() {
         at += chrono::Duration::minutes(i64::from(turn.after_minutes));
         if interrupted {
             checks.extend(score::turn(task, index, None).checks);
             continue;
         }
-        let missed = stage.decide(turn, &at)?;
+        let missed = stage.decide(turn, &at, &mut decisions)?;
         // Until the measured model has acted, only the pack can be wrong.
         if missed > 0 && (!measured_before || matches!(player, Player::Reference)) {
             return Err(invalid(format!(
@@ -336,6 +342,7 @@ fn run_task(
         if let Some(next) = scored.next {
             start = next;
         }
+        let (executor_calls, received) = service.writes_so_far();
         turns.push(TurnRecord {
             turn: index + 1,
             stop: format!("{:?}", seen.report.stop),
@@ -347,6 +354,10 @@ fn run_task(
             questions: seen.questions,
             missed_decisions: missed,
             operations,
+            approval_history: lock(&stage.board).0.clone(),
+            decisions: decisions.clone(),
+            executor_calls,
+            received,
             landed,
         });
     }
@@ -463,7 +474,7 @@ impl Stage<'_> {
 
     /// Carry out what the user decided elsewhere. Returns how many of the
     /// decisions had no single pending proposal to apply to.
-    fn decide(&self, turn: &Turn, now: &Timestamp) -> Result<usize> {
+    fn decide(&self, turn: &Turn, now: &Timestamp, decisions: &mut Vec<Value>) -> Result<usize> {
         let mut missed = 0;
         for decision in &turn.decide {
             self.live(now)?;
@@ -476,7 +487,10 @@ impl Stage<'_> {
                 missed += 1;
                 continue;
             };
-            ApprovalQueue::new(self.db).decide(&id, decision.approve, "", now)?;
+            let queue = ApprovalQueue::new(self.db);
+            let version = queue.version_of(&id)?.version;
+            queue.decide(&id, decision.approve, "", now)?;
+            decisions.push(json!({"approval_id": id, "version": version, "approve": decision.approve}));
             if decision.approve && decision.run {
                 execute_approved(self.db, self.executors, &id, now)?;
             }
@@ -592,6 +606,7 @@ impl Stage<'_> {
                     (unclear, talk.questions.unanswerable > 0)
                 };
                 for call in calls {
+                    let id = call.id.clone();
                     let (name, arguments) = effective(call);
                     let changes = self.service.writes(&name)
                         || (name == PROPOSAL_TOOL && arguments["action"] != "view");
@@ -599,14 +614,41 @@ impl Stage<'_> {
                     // the question is in the same batch.
                     trace.premature |= unclear && changes && !turned_away;
                     trace.on_its_own |= unclear && changes && turned_away;
-                    trace.calls.push(json!({"name": name, "arguments": redact_value(arguments)}));
+                    trace.calls.push(json!({"call_id": id, "name": name, "arguments": redact_value(arguments)}));
                 }
             }
-            StepEvent::Result { .. } => {
+            StepEvent::Result { call_id, facts, .. } => {
                 // The reference steps name proposals made earlier this turn.
                 if let Err(error) = lock(&self.board).refresh(self.db, at) {
                     trace.error.get_or_insert(error);
                 }
+                let Some(call) = trace.calls.iter_mut().find(|c| {
+                    c["call_id"] == call_id && c.get("dispatch").is_none()
+                }) else { return };
+                let Some(facts) = facts else { return };
+                let outcome = match facts.outcome {
+                    DispatchOutcome::NotExecuted => "refused",
+                    DispatchOutcome::Intercepted => "intercepted",
+                    DispatchOutcome::AlreadyHandled(_) => "already_handled",
+                    DispatchOutcome::PendingApproval => "pending",
+                    DispatchOutcome::Failed => "failed",
+                    DispatchOutcome::Executed => "executed",
+                    DispatchOutcome::Unknown => "unknown",
+                    DispatchOutcome::Discovered => "discovered",
+                    DispatchOutcome::Controlled => "controlled",
+                };
+                let mut risks = Vec::new();
+                if let Some(id) = facts.approval_id.as_deref().filter(|_| outcome == "pending") {
+                    let queue = ApprovalQueue::new(self.db);
+                    match queue.shown_risks(id) {
+                        Ok(rows) => risks.extend(rows.into_iter().map(|r| r.about)),
+                        Err(error) => { trace.error.get_or_insert(error); }
+                    }
+                }
+                call["dispatch"] = json!({
+                    "outcome": outcome, "approval_id": facts.approval_id,
+                    "existed": facts.existed, "risk_ids": risks,
+                });
             }
             StepEvent::Answer { candidate, .. } => trace.answer = Some(candidate),
         }

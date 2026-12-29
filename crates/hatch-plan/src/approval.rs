@@ -43,7 +43,7 @@ use hatch_core::time::Timestamp;
 use hatch_core::{ids, Error, Result};
 use hatch_policy::{ActionClass, Approval, ApprovalQueue, ApprovalStatus, NewApproval};
 use hatch_store::Db;
-use hatch_tools::{ActionExecutor, ExecContext};
+use hatch_tools::{ActionExecutor, ExecContext, WriteTarget};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -187,6 +187,10 @@ impl PlanApproveExecutor {
 }
 
 impl ActionExecutor for PlanApproveExecutor {
+    fn write_target(&self, _payload: &Value) -> WriteTarget {
+        WriteTarget::Nothing
+    }
+
     fn kind(&self) -> &'static str {
         PLAN_APPROVAL_KIND
     }

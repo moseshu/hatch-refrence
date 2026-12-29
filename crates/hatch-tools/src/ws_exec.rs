@@ -10,10 +10,11 @@ use crate::checkpoint::{content_hash, CheckpointStore};
 use crate::executors::{ActionExecutor, ExecContext};
 use crate::web::{fetch_with, FetchLimits, SearchBackend};
 use crate::workspace::Workspace;
+use crate::write_gate::WriteTarget;
 use hatch_core::{Error, Result};
 use hatch_sandbox::{RunOutput, Sandbox};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -100,6 +101,17 @@ pub struct WritePayload {
 pub struct WriteFileExecutor;
 
 impl ActionExecutor for WriteFileExecutor {
+    fn write_target(&self, payload: &Value) -> WriteTarget {
+        let Ok(p) = serde_json::from_value::<WritePayload>(payload.clone()) else {
+            return WriteTarget::Unclear;
+        };
+        let file = Workspace::new(&p.root).and_then(|ws| Ok((ws.root().display().to_string(), ws.rel(&ws.resolve(&p.path)?))));
+        match file {
+            Ok((root, path)) => WriteTarget::at(&["file", &root, &path], json!({"content": p.content})),
+            Err(_) => WriteTarget::Unclear,
+        }
+    }
+
     fn state_replacement(&self, payload: &Value) -> Option<crate::verification::StateReplacement> {
         let p: WritePayload = serde_json::from_value(payload.clone()).ok()?;
         let ws = Workspace::new(&p.root).ok()?;
@@ -135,7 +147,7 @@ impl ActionExecutor for WriteFileExecutor {
         let current = ws.read_bytes(&p.path, crate::checkpoint::MAX_SNAPSHOT_BYTES)?;
         let now_hash = current.as_deref().map(content_hash);
         if now_hash != p.base_hash {
-            return Err(Error::Invalid(format!("{} 在审批之后被修改过，未写入；请重新生成修改", p.path)));
+            return Err(Error::not_attempted(format!("{} 在审批之后被修改过，未写入；请重新生成修改", p.path)));
         }
         let cp = CheckpointStore::new(ctx.db).snapshot(&ws, &p.path, ctx.origin, ctx.approval_id, &ctx.now)?;
         ws.write_atomic(&p.path, p.content.as_bytes())?;
@@ -191,6 +203,16 @@ impl ExecCommandExecutor {
     }
 }
 
+/// The result of a command that ran as `out` with this `receipt`. One cut off
+/// halfway (stopped, out of time, killed) may have done any part of its work
+/// by then.
+pub fn settled(receipt: String, out: &RunOutput) -> Result<String> {
+    if out.timed_out || out.cancelled || out.exit_code.is_none() {
+        return Err(Error::UnknownOutcome(receipt));
+    }
+    Ok(receipt)
+}
+
 /// Next-step guidance for a command that did not succeed cleanly.
 /// `None` when it exited 0 or was cancelled by the caller.
 fn exec_guidance(out: &hatch_sandbox::RunOutput) -> Option<String> {
@@ -198,7 +220,7 @@ fn exec_guidance(out: &hatch_sandbox::RunOutput) -> Option<String> {
         return None;
     }
     if out.timed_out {
-        return Some("建议：命令超时被终止。可拆小任务、减少输出量，或调大 timeout_secs 后重试；不要原样重跑同一条长命令。".into());
+        return Some("建议：命令超时被终止。可拆小任务、减少输出量，或调大 timeout_secs；被终止前可能已经做了一部分，重试前先核对，不要原样重跑同一条长命令。".into());
     }
     match out.exit_code {
         Some(0) => None,
@@ -210,6 +232,16 @@ fn exec_guidance(out: &hatch_sandbox::RunOutput) -> Option<String> {
 }
 
 impl ActionExecutor for ExecCommandExecutor {
+    fn write_target(&self, payload: &Value) -> WriteTarget {
+        match serde_json::from_value::<ExecPayload>(payload.clone()) {
+            Ok(p) => {
+                let root = p.root.canonicalize().unwrap_or(p.root).display().to_string();
+                WriteTarget::at(&["workspace", &root], json!({"command": p.command, "cwd": p.cwd}))
+            }
+            Err(_) => WriteTarget::Unclear,
+        }
+    }
+
     fn verify(&self, _payload: &Value, _receipt: &str, _ctx: &ExecContext) -> Result<crate::verification::EvidenceCheck> {
         // A sandbox command's effects have no generic independent
         // read-back: the captured output is the only record, and
@@ -227,7 +259,8 @@ impl ActionExecutor for ExecCommandExecutor {
     }
 
     fn execute(&self, payload: &Value, ctx: &ExecContext) -> Result<String> {
-        self.execute_with_output(payload, ctx).map(|(receipt, _)| receipt)
+        let (receipt, out) = self.execute_with_output(payload, ctx)?;
+        settled(receipt, &out)
     }
 }
 
@@ -243,6 +276,10 @@ pub struct FetchUrlExecutor {
 }
 
 impl ActionExecutor for FetchUrlExecutor {
+    fn write_target(&self, _payload: &Value) -> WriteTarget {
+        WriteTarget::Nothing
+    }
+
     fn contract(&self) -> crate::verification::EffectContract {
         crate::verification::EffectContract::ReadOnly
     }
@@ -276,6 +313,10 @@ pub struct WebSearchExecutor {
 }
 
 impl ActionExecutor for WebSearchExecutor {
+    fn write_target(&self, _payload: &Value) -> WriteTarget {
+        WriteTarget::Nothing
+    }
+
     fn contract(&self) -> crate::verification::EffectContract {
         crate::verification::EffectContract::ReadOnly
     }

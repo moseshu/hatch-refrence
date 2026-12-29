@@ -101,7 +101,7 @@ pub(crate) fn outbox_files(app: &App) -> usize {
 }
 
 /// The kind [`stub`] carries out. What it does is no part of the drills.
-const DRILL_KIND: &str = "drill_action";
+pub(super) const DRILL_KIND: &str = "drill_action";
 
 /// An action that reaches outside, for [`stub`] to carry out.
 pub(crate) fn outside_action(db: &Db, key: &str, now: &Timestamp) -> String {
@@ -114,6 +114,10 @@ struct Stub<F> {
 }
 
 impl<F: Fn() -> Result<String> + Send + Sync> ActionExecutor for Stub<F> {
+    fn write_target(&self, payload: &Value) -> hatch_tools::WriteTarget {
+        hatch_tools::WriteTarget::at(&["drill"], payload.clone())
+    }
+
     fn kind(&self) -> &'static str {
         DRILL_KIND
     }

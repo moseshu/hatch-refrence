@@ -312,6 +312,7 @@ pub fn reconcile_runs(db: &Db, registry: Option<&ChildRegistry>, parent_ref: &st
             continue;
         }
         let _ = store.interrupt(&r.id, "父进程重启，子代理中断，未给出结论。", now);
+        let _ = super::admission::settle_left(db, &r.id, now);
         let text = format!(
             "[子代理 {} · 类型 {} · 状态 interrupted]\n没有完成：父进程重启，子代理中断，未给出结论。",
             r.id, r.agent_type
@@ -349,6 +350,7 @@ pub fn reconcile_runs(db: &Db, registry: Option<&ChildRegistry>, parent_ref: &st
         }
         let _ = std::fs::remove_dir_all(super::spawn::scratch_dir(&r.id));
         let _ = store.interrupt(&r.id, "the sub-agent was paused when the parent process exited and cannot be resumed; interrupted.", now);
+        let _ = super::admission::settle_left(db, &r.id, now);
         let text = format!(
             "[sub-agent {} · type {} · status interrupted]\nNot completed: the sub-agent was paused when the parent process exited and cannot be resumed; interrupted.",
             r.id, r.agent_type

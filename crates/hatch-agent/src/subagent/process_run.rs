@@ -2,22 +2,22 @@
 //! spawn and monitor the child, then replay its approvals and grants
 //! into the shared database and build the handoff.
 
-use super::process::{ApprovalWire, ConsumedGrant, GrantWire, ProcessOutcome, ProcessTask};
+use super::admission;
+use super::process::{ConsumedGrant, GrantWire, ProcessOutcome, ProcessTask};
 use super::registry::{ChildRegistry, RegistryEntry};
 use super::retry::{spawn_child, SpawnFailure};
 use super::run::{handoff, StartedRun};
-use super::spawn;
 use super::store::{RunResult, RunStatus, RunStore};
 use super::types::AgentType;
 use super::{ChildOutcome, Delegation, ParentCtx, TaskSpec};
 use crate::agent::Agent;
 use crate::progress::{clip, Observer, Progress, ProgressKind};
 use crate::report::{StopReason, TurnReport};
-use hatch_core::time::{parse_rfc3339, to_rfc3339, Timestamp};
+use hatch_core::time::{to_rfc3339, Timestamp};
 use hatch_core::CancelToken;
 use hatch_llm::Usage;
 use hatch_memory::MemoryStore;
-use hatch_policy::{ActionClass, ApprovalQueue, GrantStore, NewApproval};
+use hatch_policy::GrantStore;
 use hatch_store::Db;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -87,63 +87,6 @@ fn return_lent(db: &Db, lent: &[GrantWire]) {
             let _ = store.refund(&w.id, n);
         }
     }
-}
-
-/// Replay the approvals a child process queued (or auto-executed) into the
-/// shared queue, under the same idempotency keys — so the parent-side ids
-/// match the child's — and return the parent-side ids.
-fn replay_approvals(db: &Db, wires: &[ApprovalWire], now: &Timestamp) -> Vec<String> {
-    let q = ApprovalQueue::new(db);
-    let mut ids = Vec::new();
-    for w in wires {
-        let Ok(class) = ActionClass::parse(&w.class) else {
-            let _ = db.audit("subagent", "approval_replay_failed", &format!("{}: 未知动作类别 {}", w.idempotency_key, w.class));
-            continue;
-        };
-        let ttl = match (parse_rfc3339(&w.created_at), parse_rfc3339(&w.expires_at)) {
-            (Ok(created), Ok(exp)) => exp - created,
-            _ => chrono::Duration::hours(24),
-        };
-        let na = NewApproval {
-            turn_id: String::new(),
-            idempotency_key: w.idempotency_key.clone(),
-            kind: w.kind.clone(),
-            class,
-            title: w.title.clone(),
-            preview: w.preview.clone(),
-            payload: w.payload.clone(),
-            reasons: w.reasons.clone(),
-            origin: w.origin.clone(),
-            ttl,
-        };
-        match q.submit(&na, now) {
-            Ok(out) => {
-                let id = out.id().to_string();
-                if w.status == "executed" {
-                    // The effect already happened in the child; record it
-                    // so the same approval cannot execute a second time.
-                    // Replay the child's ledger result too: completion
-                    // verification reads the receipt from the ledger to
-                    // locate the effect for its independent read-back.
-                    let ledger = hatch_policy::ActionLedger::new(db);
-                    let _ = ledger.begin(&w.idempotency_key, &w.kind, now);
-                    let _ = ledger.complete(&w.idempotency_key, &w.result, now);
-                    let _ = q.decide(&id, true, "子代理按授权自动执行", now);
-                    let note = if w.result.is_empty() {
-                        "子代理已执行（结果见子代理过程摘录）"
-                    } else {
-                        &w.result
-                    };
-                    let _ = q.mark_executed(&id, note, now);
-                }
-                ids.push(id);
-            }
-            Err(e) => {
-                let _ = db.audit("subagent", "approval_replay_failed", &format!("{}: {e}", w.idempotency_key));
-            }
-        }
-    }
-    ids
 }
 
 /// Settle, in the shared database, the grants lent to a child process:
@@ -273,8 +216,11 @@ pub(crate) fn run_process(
     // The child's transcript lives in its own (deleted) database; record
     // the run under the `subagent:<id>` label.
     let _ = store.start(run_id, &format!("subagent:{run_id}"));
-    let outcome = match spawn::run_child(&task, &binary, store, pc.cancel, pc.observer) {
-        Ok(outcome) => outcome,
+    let outcome = match spawn_child(&task, &binary) {
+        Ok(mut live) => {
+            live.upstream = parent.executors.upstream();
+            live.wait(store, pc.cancel, pc.observer, &|| false)
+        }
         Err(e) => {
             return_lent(parent.db, &task.grants);
             return Err(e);
@@ -330,6 +276,7 @@ pub(crate) fn start_process(
     // session, which forwards each text to the child socket.
     let (entry, steer_rx) = RegistryEntry::new(cancel.clone(), top.to_string(), parent_ref.to_string());
     live.steer_rx = Some(steer_rx);
+    live.upstream = parent.executors.upstream();
     // Register before the monitor thread starts, so cancel and
     // reconcile see the run from the very beginning.
     if !registry.register(run_id, entry) {
@@ -382,7 +329,7 @@ fn finish_process(
     now: &Timestamp,
     observer: Option<&Observer>,
 ) -> ChildOutcome {
-    let approvals = replay_approvals(db, &outcome.approvals, now);
+    let approvals = admission::replay(db, run_id, &outcome.approvals, now);
     replay_grants(db, lent, &outcome);
     let _ = store.finish(run_id, outcome.status, &RunResult {
         steps: outcome.steps,

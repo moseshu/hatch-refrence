@@ -11,7 +11,7 @@ use crate::store::{ArtifactKind, ArtifactStore};
 use crate::tools::{CreateArtifactPayload, DeliverArtifactPayload, ShareArtifactPayload};
 use hatch_core::{Error, Result};
 use hatch_tools::verification::{EffectState, EvidenceCheck, Verdict};
-use hatch_tools::{ActionExecutor, ExecContext};
+use hatch_tools::{ActionExecutor, ExecContext, WriteTarget};
 use std::path::PathBuf;
 
 /// Build the artifact version described by the approved payload.
@@ -39,6 +39,11 @@ impl CreateArtifactExecutor {
 }
 
 impl ActionExecutor for CreateArtifactExecutor {
+    fn write_target(&self, payload: &serde_json::Value) -> WriteTarget {
+        let id = payload["id"].as_str().unwrap_or("");
+        WriteTarget::at(&["artifact", id], payload.clone())
+    }
+
     fn verify(
         &self,
         payload: &serde_json::Value,
@@ -174,6 +179,10 @@ pub struct ShareArtifactExecutor {
 }
 
 impl ActionExecutor for ShareArtifactExecutor {
+    fn write_target(&self, payload: &serde_json::Value) -> WriteTarget {
+        WriteTarget::at(&["artifact", payload["id"].as_str().unwrap_or("")], serde_json::json!({"do": "share"}))
+    }
+
     fn verify(
         &self,
         payload: &serde_json::Value,
@@ -236,6 +245,10 @@ pub struct DeliverArtifactExecutor {
 }
 
 impl ActionExecutor for DeliverArtifactExecutor {
+    fn write_target(&self, payload: &serde_json::Value) -> WriteTarget {
+        WriteTarget::at(&["artifact", payload["id"].as_str().unwrap_or("")], serde_json::json!({"do": "deliver"}))
+    }
+
     fn verify(
         &self,
         payload: &serde_json::Value,

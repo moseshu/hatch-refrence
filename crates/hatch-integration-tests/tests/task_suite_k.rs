@@ -56,6 +56,10 @@ struct FlakyWriteFile {
 }
 
 impl ActionExecutor for FlakyWriteFile {
+    fn write_target(&self, payload: &Value) -> hatch_tools::WriteTarget {
+        self.inner.write_target(payload)
+    }
+
     fn kind(&self) -> &'static str {
         "write_file"
     }

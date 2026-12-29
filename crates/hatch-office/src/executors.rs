@@ -6,7 +6,7 @@ use chrono::{DateTime, Utc};
 use hatch_connectors::{CalendarRepo, Event, MailSender, OutgoingMail};
 use hatch_core::time::fmt_local;
 use hatch_core::{Error, Result};
-use hatch_tools::{ActionExecutor, ExecContext};
+use hatch_tools::{ActionExecutor, ExecContext, WriteTarget};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::Arc;
@@ -51,6 +51,10 @@ impl SendEmailExecutor {
 }
 
 impl ActionExecutor for SendEmailExecutor {
+    fn write_target(&self, payload: &Value) -> WriteTarget {
+        WriteTarget::at(&["mail", &self.from], payload.clone())
+    }
+
     fn verify(
         &self,
         payload: &Value,
@@ -163,9 +167,24 @@ impl EventPayload {
     }
 }
 
+/// Where an event goes: a calendar, `default` unless the payload names one.
+/// The id it was given when it was proposed says nothing about it.
+pub(crate) fn event_target(payload: &Value, default: &str) -> WriteTarget {
+    let calendar = payload["calendar"].as_str().filter(|c| !c.is_empty()).unwrap_or(default);
+    let mut event = payload.clone();
+    if let Some(fields) = event.as_object_mut() {
+        fields.remove("uid");
+    }
+    WriteTarget::at(&["calendar", calendar], event)
+}
+
 pub struct CreateEventExecutor;
 
 impl ActionExecutor for CreateEventExecutor {
+    fn write_target(&self, payload: &Value) -> WriteTarget {
+        event_target(payload, "local")
+    }
+
     fn verify(
         &self,
         payload: &Value,

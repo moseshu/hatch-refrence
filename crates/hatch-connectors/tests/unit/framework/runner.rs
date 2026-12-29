@@ -73,3 +73,25 @@ fn spawn_missing_command_is_clean_error() {
     };
     assert!(super::call(&m, "status", &Value::Null, &HashMap::new()).is_err());
 }
+
+/// An error the child states is its answer. Without one, or with one that
+/// cannot be read or is a timeout of its own, what it did is unknown.
+#[test]
+fn only_a_stated_error_is_an_answer() {
+    let failed = |code: &str| format!("{{\"ok\":false,\"error\":{{\"code\":\"{code}\",\"message\":\"m\"}}}}\n");
+    for (said, stated) in [
+        (failed("not_found"), true),
+        (failed("invalid_args"), true),
+        (failed("timeout"), false),
+        (failed("bad_response"), false),
+        (String::new(), false),
+        ("Traceback (most recent call last)\n".to_string(), false),
+        ("{\"ok\":fal".to_string(), false),
+    ] {
+        match parse_stdout(&said, "").unwrap_err() {
+            Error::Connector(_) => assert!(stated, "{said:?}"),
+            Error::UnknownOutcome(_) => assert!(!stated, "{said:?}"),
+            other => panic!("{said:?}: {other:?}"),
+        }
+    }
+}

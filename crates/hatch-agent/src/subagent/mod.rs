@@ -11,6 +11,7 @@
 //! sub-agents depth 1, theirs depth 2; a delegation that would exceed
 //! `max_depth` is refused and recorded.
 
+mod admission;
 pub mod cancel;
 pub mod child;
 pub mod pause;

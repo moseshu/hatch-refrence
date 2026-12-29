@@ -3,7 +3,7 @@
 use hatch_core::Result;
 use hatch_store::Db;
 use hatch_tools::verification::{EffectContract, EvidenceCheck, StateReplacement};
-use hatch_tools::{ActionExecutor, CurrentVersion, ExecContext};
+use hatch_tools::{ActionExecutor, CurrentVersion, ExecContext, WriteTarget};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -26,6 +26,14 @@ impl SimulatedExecutor {
 }
 
 impl ActionExecutor for SimulatedExecutor {
+    fn write_target(&self, payload: &Value) -> WriteTarget {
+        self.inner.write_target(payload)
+    }
+
+    fn runs_with(&self, payload: &Value) -> Option<String> {
+        self.inner.runs_with(payload)
+    }
+
     fn kind(&self) -> &'static str {
         self.inner.kind()
     }

@@ -20,6 +20,8 @@ pub struct PageView {
     pub dialogs: Vec<String>,
     /// The action loaded a new document.
     pub navigated: bool,
+    /// Of a submission: why it cannot be said whether the site took it.
+    pub doubt: Option<String>,
 }
 
 /// Instructions shown when the user has to take over a session.

@@ -7,7 +7,7 @@ use hatch_core::{Error, Result};
 use hatch_llm::ToolSpec;
 use hatch_policy::{ActionClass, NewApproval};
 use hatch_tools::verification::{EffectContract, EvidenceCheck};
-use hatch_tools::{ActionExecutor, ExecContext, PlannedAction, Tool, ToolContext, ToolOutput};
+use hatch_tools::{ActionExecutor, ExecContext, PlannedAction, Tool, ToolContext, ToolOutput, WriteTarget};
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -184,6 +184,10 @@ pub struct LostResponseExecutor {
 }
 
 impl ActionExecutor for LostResponseExecutor {
+    fn write_target(&self, payload: &Value) -> WriteTarget {
+        self.inner.write_target(payload)
+    }
+
     fn kind(&self) -> &'static str {
         self.inner.kind()
     }

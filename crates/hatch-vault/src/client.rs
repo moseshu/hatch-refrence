@@ -160,6 +160,12 @@ impl VaultClient {
     /// One request → the `result` value. `timeout` overrides the default
     /// reply wait (used for long `inject` runs).
     fn call(&self, req: Value, timeout: Option<Duration>) -> Result<Value> {
+        self.call_or(req, timeout, Error::Connector)
+    }
+
+    /// [`Self::call`], where `unanswered` is the error of a request that went
+    /// out and got no answer that tells what became of it.
+    fn call_or(&self, req: Value, timeout: Option<Duration>, unanswered: fn(String) -> Error) -> Result<Value> {
         let mut inner = self
             .inner
             .lock()
@@ -175,14 +181,14 @@ impl VaultClient {
         let wait = timeout.unwrap_or(self.timeout);
         let resp_line = inner.rx.recv_timeout(wait).map_err(|e| match e {
             mpsc::RecvTimeoutError::Timeout => {
-                Error::Connector("vault helper timed out".into())
+                unanswered("vault helper timed out".into())
             }
             mpsc::RecvTimeoutError::Disconnected => {
-                Error::Connector("vault helper stdout closed".into())
+                unanswered("vault helper stdout closed".into())
             }
         })?;
         let resp: Value = serde_json::from_str(&resp_line).map_err(|_| {
-            Error::Invalid("vault helper returned malformed JSON".into())
+            unanswered("vault helper returned malformed JSON".into())
         })?;
         if resp.get("ok").and_then(Value::as_bool) == Some(true) {
             Ok(resp.get("result").cloned().unwrap_or(Value::Null))
@@ -190,7 +196,8 @@ impl VaultClient {
             let err = resp.get("error").cloned().unwrap_or(Value::Null);
             let code = err.get("code").and_then(Value::as_str).unwrap_or("error");
             let msg = err.get("message").and_then(Value::as_str).unwrap_or("?");
-            Err(Error::Connector(format!("vault helper error {code}: {msg}")))
+            let error = format!("vault helper error {code}: {msg}");
+            Err(if code == crate::spawn::TIMEOUT { unanswered(error) } else { Error::Connector(error) })
         }
     }
 
@@ -271,7 +278,8 @@ impl VaultClient {
         stdin_text: &str,
         timeout_secs: u64,
     ) -> Result<InjectOutcome> {
-        let v = self.call(
+        // The child may have acted before it was cut off.
+        let v = self.call_or(
             json!({
                 "op": "inject",
                 "name": name,
@@ -282,6 +290,7 @@ impl VaultClient {
                 "timeout_secs": timeout_secs,
             }),
             Some(Duration::from_secs(timeout_secs + 10)),
+            Error::UnknownOutcome,
         )?;
         Ok(InjectOutcome {
             exit_code: v.get("exit_code").and_then(Value::as_i64).map(|c| c as i32),

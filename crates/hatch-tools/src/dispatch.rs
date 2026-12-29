@@ -14,6 +14,7 @@ use crate::intent::{
     IntentGateMode, IntentJudgeInput, IntentVerdictStore, PreparedActionView, VerdictRecord,
 };
 use crate::tool::{ImageAttachment, PlannedAction, Registry, ToolContext};
+use crate::write_gate;
 use hatch_core::ids::{conversation_origins, same_conversation};
 use hatch_core::time::Timestamp;
 use hatch_core::{CancelToken, Error, Result, Trust};
@@ -22,6 +23,7 @@ use hatch_memory::People;
 use hatch_policy::{
     floor_reading, recheck_class, ActionClass, ActionLedger, ActionRequest, ApprovalQueue,
     ApprovalStatus, Decision, FloorReading, Gatekeeper, GrantStore, NewApproval, SubmitOutcome,
+    AUTO_REASON,
 };
 use hatch_store::Db;
 
@@ -916,6 +918,12 @@ fn route_operation(
     separate_from: Option<&str>,
 ) -> std::result::Result<RouteOutcome, RoutingError> {
     let q = ApprovalQueue::new(db);
+    // The class the policy judged is the one it is kept under, so a tool
+    // that calls itself a read but was judged to write counts as a write.
+    let class = req.class.unwrap_or(approval.class);
+    if crate::dispatch_facts::writes(class) && !crate::dispatch_facts::writes(approval.class) {
+        approval.class = class;
+    }
     let (mut corrects, mut confirm) = match link_correction(db, executors, &q, &mut approval)? {
         Correction::None => (None, None),
         Correction::Unverifiable => return Err(RoutingError::UnverifiableCorrection),
@@ -1047,15 +1055,21 @@ fn route_operation(
             }
         }
     }
-    // Queue it, and with it which operation it is another attempt at.
+    // It may also repeat a write to the same place without saying so, which
+    // only the user can tell (see `write_gate`).
+    let outlook = write_gate::Outlook::of(db, executors, &approval)?;
+    // Queue it, and with it which operation it is another attempt at and
+    // what the user has to know about it.
     let enqueue = |a: &NewApproval| -> Result<SubmitOutcome> {
         let out = q.submit(a, now)?;
+        if let SubmitOutcome::Created(id) = &out {
+            outlook.record(&q, id, now)?;
+        }
         if let (SubmitOutcome::Created(id), Some(of)) = (&out, &corrects) {
             q.record_correction(id, of, now)?;
         }
         Ok(out)
     };
-    let class = req.class.unwrap_or(approval.class);
     // Grants bound to another version of the policy or tool are void.
     let versions = gate.versions_for(req);
     let check = SubmissionCheck::new(req, &approval)?;
@@ -1085,6 +1099,10 @@ fn route_operation(
         (Decision::Allow { .. }, Some(why)) => Decision::RequireApproval { reasons: vec![why] },
         (decision, _) => decision,
     };
+    let decision = match decision {
+        Decision::Allow { .. } if !outlook.risks.is_empty() => Decision::RequireApproval { reasons: vec![] },
+        decision => decision,
+    };
     match decision {
         Decision::Deny { reason } => {
             db.audit(
@@ -1095,11 +1113,11 @@ fn route_operation(
             Ok(RouteOutcome::Denied { reason })
         }
         Decision::RequireApproval { reasons } => {
-            approval.reasons = reasons.clone();
+            approval.reasons = reasons;
             match submit(&mut approval)? {
                 Ok(out) => Ok(RouteOutcome::Queued {
+                    reasons: q.get(out.id())?.reasons,
                     id: out.id().to_string(),
-                    reasons,
                     existed: matches!(out, SubmitOutcome::Existing(..)),
                 }),
                 Err(held) => held.route(),
@@ -1129,8 +1147,8 @@ fn route_operation(
                 }
             }
             let why = match &grant {
-                Some(g) => format!("自动执行：符合常设授权 {g}"),
-                None => "自动执行：该类动作的自主度允许".to_string(),
+                Some(g) => format!("{AUTO_REASON}符合常设授权 {g}"),
+                None => format!("{AUTO_REASON}该类动作的自主度允许"),
             };
             approval.reasons = vec![why.clone()];
             let id = match check.write(db, || {
@@ -1155,6 +1173,12 @@ fn route_operation(
                     ExecOutcome::Ambiguous(e)
                     | ExecOutcome::Failed(e)
                     | ExecOutcome::Invalidated(e) => RouteOutcome::Failed { id, error: e },
+                    // Something it may repeat began since it was judged.
+                    ExecOutcome::Reconfirm(_) => RouteOutcome::Queued {
+                        reasons: q.get(&id)?.reasons,
+                        id,
+                        existed: false,
+                    },
                 },
             )
         }

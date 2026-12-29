@@ -11,6 +11,7 @@ fn banners() {
         blocked: vec!["http://10.0.0.1/ — 不允许".into()],
         dialogs: vec![],
         navigated: true,
+        doubt: None,
     };
     let r = v.render();
     assert!(r.contains("[captcha]") && r.contains("hatch browser takeover bs_1") && r.contains("[policy_denied]"));

@@ -138,6 +138,10 @@ struct BoardExec {
 }
 
 impl ActionExecutor for BoardExec {
+    fn write_target(&self, payload: &Value) -> hatch_tools::WriteTarget {
+        hatch_tools::WriteTarget::at(&["board"], payload.clone())
+    }
+
     fn kind(&self) -> &'static str {
         "board_set"
     }
@@ -938,6 +942,10 @@ struct QuotaExec {
 }
 
 impl ActionExecutor for QuotaExec {
+    fn write_target(&self, payload: &Value) -> hatch_tools::WriteTarget {
+        hatch_tools::WriteTarget::at(&["quota"], payload.clone())
+    }
+
     fn kind(&self) -> &'static str {
         "quota_raise"
     }
@@ -1515,6 +1523,10 @@ struct DriftingQuotaExec {
 }
 
 impl ActionExecutor for DriftingQuotaExec {
+    fn write_target(&self, payload: &Value) -> hatch_tools::WriteTarget {
+        hatch_tools::WriteTarget::at(&["quota"], payload.clone())
+    }
+
     fn kind(&self) -> &'static str {
         "quota_raise"
     }

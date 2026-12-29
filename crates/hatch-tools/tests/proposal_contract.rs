@@ -84,6 +84,11 @@ impl Tool for ThirdParty {
 struct Never(&'static str, &'static [&'static str]);
 
 impl ActionExecutor for Never {
+    fn write_target(&self, payload: &Value) -> hatch_tools::WriteTarget {
+        let _ = payload;
+        hatch_tools::WriteTarget::Unclear
+    }
+
     fn kind(&self) -> &'static str {
         self.0
     }

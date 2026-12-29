@@ -136,6 +136,10 @@ struct StubFetch {
 }
 
 impl ActionExecutor for StubFetch {
+    fn write_target(&self, _payload: &Value) -> hatch_tools::WriteTarget {
+        hatch_tools::WriteTarget::Nothing
+    }
+
     fn kind(&self) -> &'static str {
         "fetch_url"
     }
@@ -461,6 +465,10 @@ fn mcp_request(db: &hatch_store::Db, payload: &mut Value) -> hatch_policy::Actio
 struct StubMcpExec;
 
 impl ActionExecutor for StubMcpExec {
+    fn write_target(&self, payload: &Value) -> hatch_tools::WriteTarget {
+        hatch_tools::WriteTarget::at(&["mcp", payload["server"].as_str().unwrap_or("")], payload["arguments"].clone())
+    }
+
     fn kind(&self) -> &'static str {
         "mcp_call"
     }

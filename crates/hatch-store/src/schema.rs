@@ -20,6 +20,11 @@ pub const TABLES: &[&str] = &[
     "approval_revisions",
     "approval_corrections",
     "approval_cancellations",
+    "origin_sources",
+    "write_targets",
+    "write_sources",
+    "approval_risks",
+    "approval_basis",
     "action_ledger",
     "grants",
     "notifications",
@@ -389,6 +394,54 @@ CREATE TABLE IF NOT EXISTS approval_cancellations (
     origin        TEXT NOT NULL,
     turn_id       TEXT NOT NULL,
     created_at    TEXT NOT NULL
+);
+
+-- T09a: the origin some work acts for, recorded by the runtime when it
+-- starts the work (see lineage). A disputed one was named two sources.
+CREATE TABLE IF NOT EXISTS origin_sources (
+    origin        TEXT PRIMARY KEY,
+    source        TEXT NOT NULL,
+    disputed      INTEGER NOT NULL DEFAULT 0,
+    created_at    TEXT NOT NULL
+);
+
+-- T09a: where an attempted write went, as its executor declared it when the
+-- attempt was admitted: a JSON array, or empty when it could not tell. The
+-- hash is of the arguments of the action, whatever tool carried it out.
+CREATE TABLE IF NOT EXISTS write_targets (
+    approval_id    TEXT PRIMARY KEY,
+    place          TEXT NOT NULL,
+    arguments_hash TEXT NOT NULL,
+    created_at     TEXT NOT NULL
+);
+
+-- T09a: the conversation an attempted write was made for, as it could be
+-- told when the attempt was admitted. What is recorded about its origin
+-- later does not take it away from that conversation.
+CREATE TABLE IF NOT EXISTS write_sources (
+    approval_id TEXT PRIMARY KEY,
+    source      TEXT NOT NULL
+);
+
+-- T09a: the earlier writes a proposal was shown to possibly repeat, each in
+-- the state it was shown in (mark changes with it), and who accepted that
+-- risk for this one proposal, if anyone did.
+CREATE TABLE IF NOT EXISTS approval_risks (
+    approval_id   TEXT NOT NULL,
+    about_id      TEXT NOT NULL,
+    mark          TEXT NOT NULL,
+    shown_at      TEXT NOT NULL,
+    accepted_by   TEXT NOT NULL DEFAULT '',
+    accepted_at   TEXT,
+    PRIMARY KEY(approval_id, about_id)
+);
+
+-- T09a: a digest of where a proposed write goes and what it runs with, as
+-- things stood when the user was last shown it. The decision is bound to it.
+CREATE TABLE IF NOT EXISTS approval_basis (
+    approval_id TEXT PRIMARY KEY,
+    basis       TEXT NOT NULL,
+    bound_at    TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS action_ledger (

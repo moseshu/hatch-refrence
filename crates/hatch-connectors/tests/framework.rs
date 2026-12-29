@@ -98,6 +98,7 @@ fn timeout_kills_a_hung_connector() {
     let start = std::time::Instant::now();
     let e = runner::call(&m, "status", &json!({}), &HashMap::new()).unwrap_err();
     assert!(e.to_string().contains("timed out"), "{e}");
+    assert_eq!(e.kind(), "unknown_outcome", "it had the request when it was stopped");
     assert!(start.elapsed() < Duration::from_secs(10), "must fail fast, not hang");
 }
 

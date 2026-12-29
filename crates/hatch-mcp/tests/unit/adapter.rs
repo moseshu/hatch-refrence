@@ -59,6 +59,26 @@ fn correction_target_names_the_server_tool() {
     assert_eq!(exec.correction_target(&json!({"tool": "publish"})), None);
 }
 
+/// Which of a server's tools repeats another is not known, so they all write
+/// to one place. Only the user's declaration makes a call a read.
+#[test]
+fn a_server_is_one_place_for_all_its_tools() {
+    let exec = McpCallExecutor::new();
+    let target = |payload: Value| exec.write_target(&payload);
+    let call = |server: &str, tool: &str, n: u32| {
+        target(json!({"server": server, "tool": tool, "arguments": {"n": n}}))
+    };
+    assert_eq!(call("registry", "publish", 1), WriteTarget::at(&["mcp", "registry"], json!({"n": 1})));
+    assert_eq!(call("registry", "publish", 1), call("registry", "publish_all", 1));
+    assert_ne!(call("registry", "publish", 1), call("registry", "publish", 2));
+    assert_ne!(call("registry", "publish", 1), call("mirror", "publish", 1));
+    let mut read = json!({"server": "registry", "tool": "inspect", "arguments": {}});
+    assert_ne!(target(read.clone()), WriteTarget::Nothing);
+    read[PAYLOAD_READ_ONLY_KEY] = json!(true);
+    assert_eq!(target(read), WriteTarget::Nothing);
+    assert_eq!(target(json!({"tool": "publish", "arguments": {}})), WriteTarget::Unclear);
+}
+
 /// Only a reported unknown outcome is one, also when the reply is not marked
 /// as an error, unless it is what a read found. An ordinary error stays an
 /// error, and a claim that nothing happened is not taken over.

@@ -8,6 +8,9 @@ mod approval_service_drill;
 #[cfg(test)]
 #[path = "../../tests/unit/commands/approval_service_drill_helpers.rs"]
 mod approval_service_drill_helpers;
+#[cfg(test)]
+#[path = "../../tests/unit/commands/approval_independent_tests.rs"]
+mod approval_independent_tests;
 pub mod approvals;
 pub mod artifact;
 pub mod brief;

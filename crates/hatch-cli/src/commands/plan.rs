@@ -215,6 +215,7 @@ pub fn run(home: Option<&Path>, cmd: PlanCmd) -> Result<()> {
                 ExecOutcome::Ambiguous(r) => println!("结果未知，请先核对：{r}"),
                 ExecOutcome::Failed(r) => println!("批准执行失败：{r}"),
                 ExecOutcome::Invalidated(r) => println!("未执行，审批已失效：{r}"),
+                ExecOutcome::Reconfirm(r) => println!("未执行，已退回待决：{r}"),
             }
         }
         PlanCmd::Reject { id, note } => {

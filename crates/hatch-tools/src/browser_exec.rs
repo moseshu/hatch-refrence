@@ -6,11 +6,13 @@
 
 use crate::builtin::browser::{check_owner, check_session_mutable};
 use crate::executors::{ActionExecutor, ExecContext};
-use hatch_browser::{Broker, ClickExpect, ClickKind};
+use crate::write_gate::WriteTarget;
+use hatch_browser::{Broker, ClickExpect, ClickKind, PageView};
+use hatch_core::netguard::parse_http_url;
 use hatch_core::{Error, Result};
 use hatch_policy::ApprovalQueue;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::sync::Arc;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -36,6 +38,10 @@ pub struct BrowserOpenExecutor {
 }
 
 impl ActionExecutor for BrowserOpenExecutor {
+    fn write_target(&self, _payload: &Value) -> WriteTarget {
+        WriteTarget::Nothing
+    }
+
     fn verify(&self, _payload: &Value, _receipt: &str, _ctx: &ExecContext) -> Result<crate::verification::EvidenceCheck> {
         Ok(crate::verification::EvidenceCheck::not_applicable(
             "browser-open-v1",
@@ -78,6 +84,21 @@ pub struct BrowserClickExecutor {
 }
 
 impl ActionExecutor for BrowserClickExecutor {
+    fn write_target(&self, payload: &Value) -> WriteTarget {
+        let Ok(p) = serde_json::from_value::<ClickPayload>(payload.clone()) else {
+            return WriteTarget::Unclear;
+        };
+        if !matches!(p.kind, ClickKind::Submit | ClickKind::Payment) {
+            return WriteTarget::Nothing;
+        }
+        let site = parse_http_url(&p.expect.page_url).map(|u| format!("{}:{}", u.host, u.port)).unwrap_or_default();
+        // What was filled in, not the number the button had on that page.
+        WriteTarget::at(
+            &["web", &site],
+            json!({"page_url": p.expect.page_url, "button": p.expect.element.text, "form": p.expect.form}),
+        )
+    }
+
     fn verify(&self, _payload: &Value, _receipt: &str, _ctx: &ExecContext) -> Result<crate::verification::EvidenceCheck> {
         // Navigate/Local clicks are read-only. A Submit click is
         // re-verified against the approved page, element and form
@@ -105,8 +126,21 @@ impl ActionExecutor for BrowserClickExecutor {
         }
         // Submissions are checked against exactly what was approved; links only against the page and element.
         let expect = if p.kind == ClickKind::Submit { p.expect.clone() } else { ClickExpect { form: vec![], ..p.expect.clone() } };
-        let view = self.broker.click(ctx.db, &p.session, p.reference, Some(&expect), ctx.cancel).map_err(Error::from)?;
-        let head = if p.kind == ClickKind::Submit { "已提交。提交后的页面：\n" } else { "" };
-        Ok(format!("{head}{}", view.render()))
+        let mut sent = false;
+        let submission = (p.kind == ClickKind::Submit).then_some(&mut sent);
+        let clicked = self.broker.click_telling(ctx.db, &p.session, p.reference, Some(&expect), ctx.cancel, submission);
+        match clicked {
+            // The site did not answer, or it, or what stands before it, failed
+            // on the submission; how far it had come by then it does not say.
+            Ok(PageView { doubt: Some(why), .. }) if p.kind == ClickKind::Submit => {
+                Err(Error::UnknownOutcome(format!("提交已点击，{why}，不能确认是否已经受理")))
+            }
+            Ok(view) if p.kind == ClickKind::Submit => Ok(format!("已提交。提交后的页面：\n{}", view.render())),
+            Ok(view) => Ok(view.render()),
+            Err(e) if p.kind != ClickKind::Submit => Err(e.into()),
+            // The site may have taken the submission although no page came back.
+            Err(e) if sent => Err(Error::UnknownOutcome(format!("提交已点击，之后出错，不能确认网站是否收到：{e}"))),
+            Err(e) => Err(Error::not_attempted(e.to_string())),
+        }
     }
 }
