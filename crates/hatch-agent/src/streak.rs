@@ -98,7 +98,7 @@ impl StreakTracker {
                 let key = (call.name.to_string(), target.clone(), kind.clone());
                 let n = self.error_streaks.entry(key).or_insert(0);
                 *n += 1;
-                let transient = kind == TRANSIENT_KIND;
+                let transient = kind == TRANSIENT_KIND && call.read_only;
                 let wrapup_at = if transient { TRANSIENT_WRAPUP_AT } else { ERROR_STREAK_WRAPUP_AT };
                 if *n >= wrapup_at {
                     self.wrapup = true;
@@ -107,6 +107,10 @@ impl StreakTracker {
                         "## Transient failure reminder\nTool {} on {} has failed {} times in a row with a temporary error. Temporary failures usually clear: retry the same call now rather than giving up or asking the user. If it is still failing after {} attempts in total, tools will be disabled and you should report the outage without inventing the missing data.",
                         call.name, target, n, TRANSIENT_WRAPUP_AT
                     ));
+                } else if *n == ERROR_STREAK_NOTE_AT && !call.read_only {
+                    self.error_note_pending = Some(
+                        "Report the failed write. Do not repeat it or queue another attempt unless explicitly requested.".into(),
+                    );
                 } else if *n == ERROR_STREAK_NOTE_AT {
                     self.error_note_pending = Some(format!(
                         "## Blocked reminder\nTool {} on {} has failed {} times in a row with the same kind of error ({}). Retrying with different arguments is unlikely to help. Switch to a different target or source, or report the blocking cause and what you need to the user.",

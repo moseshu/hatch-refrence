@@ -162,3 +162,13 @@ fn target_extraction() {
     assert_eq!(target_of("exec_command", &json!({"command": "curl -s https://x"})), "curl");
     assert_eq!(target_of("web_search", &json!({"query": "q"})), "web_search");
 }
+
+#[test]
+fn transient_write_error_does_not_prompt_a_retry() {
+    let mut t = StreakTracker::new();
+    let args = json!({});
+    for _ in 0..ERROR_STREAK_NOTE_AT {
+        t.observe_step(&[call("publish", &args, "ERROR: [transient] unavailable", false)]);
+    }
+    assert!(t.take_note().unwrap().contains("Do not repeat"));
+}

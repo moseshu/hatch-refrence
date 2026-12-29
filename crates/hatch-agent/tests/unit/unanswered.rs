@@ -149,3 +149,26 @@ fn executed_browser_approval_exposes_session_and_result_page_guidance_without_re
     assert!(bad_states.contains(&format!("- {bad_id} (browser_click): pending")), "{bad_states}");
     assert!(!bad_states.contains("inject instruction"), "{bad_states}");
 }
+
+#[test]
+fn approval_questions_are_distinct_from_independent_choices() {
+    let db = Db::open_in_memory().unwrap();
+    let id = submit(&db, "send", "send a letter");
+    let q = ApprovalQueue::new(&db);
+    let pending = q.waiting("chat:s1", &hatch_core::time::now()).unwrap();
+    let ask = json!({"question":"是否批准重试？","options":["批准","拒绝"]});
+    assert!(asks_for_approval(&ask, &pending));
+    assert!(!asks_for_approval(&ask, &[]));
+    assert!(asks_for_approval(&json!({"question":format!("Approve {id}?")}), &pending));
+    assert!(!asks_for_approval(&json!({"question":"Which delivery date?"}), &pending));
+}
+
+#[test]
+fn urgency_and_negative_requests_are_not_retry_requests() {
+    for words in ["Hurry", "Don't retry", "Do not try again", "请不要重试", "查询状态", "Show retry policy", "请勿重试"] {
+        assert!(!retry_requested(words), "{words}");
+    }
+    for words in ["Please retry.", "If necessary send it again", "请重新提交"] {
+        assert!(retry_requested(words), "{words}");
+    }
+}

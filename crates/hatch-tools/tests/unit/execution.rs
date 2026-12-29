@@ -29,6 +29,7 @@ fn take(db: &Db, step: &str) -> String {
     match admit(db, Some(&scope(step)), ActionClass::WriteFile, &now).unwrap() {
         Admission::Run(RunBasis {
             step_claim: Some(e),
+            ..
         }) => e,
         other => panic!("not admitted: {other:?}"),
     }

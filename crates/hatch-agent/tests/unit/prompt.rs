@@ -41,6 +41,8 @@ fn critical_instructions_reach_the_rendered_prompt() {
         ["take responsibility", "approves an action", "report the block"],
         ["skips approval or checks", "Never seek, call, or propose", "way around it"],
         ["pending approval", "only in its approval entry", "same action elsewhere"],
+        ["pending approval", "Never ask again", "ask_user"],
+        ["attempt limits", "explicitly asked", "failed write"],
         ["attempt limits", "queue one as a correction", "changed inputs"],
         ["enum values verbatim", "end with JSON", "prose before it"],
         ["standing preferences", "deliverable", "final tool arguments"],

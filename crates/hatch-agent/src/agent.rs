@@ -824,6 +824,7 @@ impl<'a> Agent<'a> {
             ),
             None => base_intent.clone(),
         };
+        let retry_requested = unanswered::retry_requested(self.config.request_text.as_deref().unwrap_or(input));
         let mut turn_intent_digest = hatch_tools::intent::intent_digest(&base_intent);
         // Answers the user gave to `ask_user` questions so far in
         // this turn: trusted clarifications of the intent, refreshed
@@ -1703,6 +1704,25 @@ impl<'a> Agent<'a> {
                 let mut step_claim: Option<String> = None;
                 let mut before_run = |run: BeforeRun| -> Result<hatch_tools::RunBasis> {
                     use crate::verification::Intent;
+                    if identity.name == ask {
+                        let queue = ApprovalQueue::new(self.db);
+                        let pending = queue.waiting(&origin, now)?;
+                        if unanswered::asks_for_approval(&identity.arguments, &pending) {
+                            return Err(hatch_core::Error::Denied(
+                                "审批已在等待用户决定，不再重复提问。报告待审批状态，继续处理其他独立事项。".into(),
+                            ));
+                        }
+                        // A refused retry has no pending entry. Asking for its
+                        // approval in chat would still manufacture a decision.
+                        if !retry_requested && unanswered::asks_to_approve_retry(&identity.arguments)
+                            && queue.open_writes(&origin, None)?.iter()
+                                .any(|w| w.state == hatch_policy::OpenState::ReportedError)
+                        {
+                            return Err(hatch_core::Error::Denied(
+                                "写入已报错，用户未要求重试。请报告原结果，不要另行征询重试批准。".into(),
+                            ));
+                        }
+                    }
                     // A bound plan is the exact list of actions the user
                     // approved: a state-changing call that no step names
                     // is neither run nor queued, on any path. The drift
@@ -1775,10 +1795,11 @@ impl<'a> Agent<'a> {
                         Intent::Recorded(key) => effect_intent = Some(key),
                         Intent::NotNeeded => {}
                     }
-                    let hatch_tools::Admission::Run(basis) = admission else {
+                    let hatch_tools::Admission::Run(mut basis) = admission else {
                         return Err(hatch_tools::execution::refusal(&admission, &identity.name)
                             .unwrap_or_else(|| hatch_core::Error::Invalid("not admitted".into())));
                     };
+                    basis.suppress_retry = scope.is_none() && !retry_requested;
                     step_claim = basis.step_claim.clone();
                     Ok(basis)
                 };

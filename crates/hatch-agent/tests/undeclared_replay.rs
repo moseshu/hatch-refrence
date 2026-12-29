@@ -58,7 +58,7 @@ impl Tool for Parcel {
 }
 
 /// Takes every parcel; the receipt of the first one is lost.
-struct Desk(&'static str, Arc<Mutex<Vec<String>>>);
+struct Desk(&'static str, Arc<Mutex<Vec<String>>>, bool);
 
 impl ActionExecutor for Desk {
     fn write_target(&self, payload: &Value) -> WriteTarget {
@@ -70,6 +70,9 @@ impl ActionExecutor for Desk {
     fn execute(&self, _payload: &Value, _ctx: &ExecContext) -> Result<String> {
         let mut taken = self.1.lock().unwrap();
         taken.push(self.0.into());
+        if taken.len() == 1 && self.2 {
+            return Err(Error::Connector("service unavailable".into()));
+        }
         if taken.len() == 1 {
             return Err(Error::UnknownOutcome("the receipt never came".into()));
         }
@@ -83,6 +86,10 @@ struct Env {
 }
 
 fn env() -> Env {
+    desk_env(false)
+}
+
+fn desk_env(reported_error: bool) -> Env {
     // The same for every test here.
     std::env::set_var("HATCH_VERIFICATION_MODE", "off");
     let taken = Arc::new(Mutex::new(Vec::new()));
@@ -91,7 +98,7 @@ fn env() -> Env {
     h.exec = ExecutorRegistry::new();
     for tool in [HAND_IN, DISPATCH, DROP] {
         h.tools = h.tools.with(Arc::new(Parcel(tool)));
-        h.exec = h.exec.with(Arc::new(Desk(tool, taken.clone())));
+        h.exec = h.exec.with(Arc::new(Desk(tool, taken.clone(), reported_error)));
     }
     Env { h, taken }
 }
@@ -103,6 +110,10 @@ impl Env {
 
     /// One turn that makes `first`, then answers. A sub-agent makes `below`.
     fn turn(&self, session: &str, first: ToolCall, below: Option<ToolCall>) {
+        self.request(session, "Hand in the parcel, and if it did not work do it again.", first, below)
+    }
+
+    fn request(&self, session: &str, request: &str, first: ToolCall, below: Option<ToolCall>) {
         let left = Mutex::new((Some(first), below));
         let model = FnModel::new("m", move |r: &ChatRequest| {
             let is_child = r.messages[0].text_content().contains("Your role: sub-agent");
@@ -121,7 +132,7 @@ impl Env {
             gate: &self.h.gate,
             config: AgentConfig { completeness_check: false, delegation: Some(delegation), ..Default::default() },
         };
-        agent.run_turn(session, "Hand in the parcel, and if it did not work do it again.", &now()).unwrap();
+        agent.run_turn(session, request, &now()).unwrap();
     }
 
     fn taken(&self) -> usize {
@@ -223,4 +234,61 @@ fn a_sub_agent_shares_what_is_open_with_the_conversation() {
         let of_child = if child_first { &open[0] } else { &waits[0] };
         assert!(of_child.origin.starts_with("subagent:"), "{case}: {}", of_child.origin);
     }
+}
+
+#[test]
+fn error_does_not_invite_a_second_proposal_even_through_another_tool() {
+    for bridged in [false, true] {
+        for (request, item, expected) in [
+            ("It is urgent. Make it happen.", "blue", 0),
+            ("Do not retry.", "blue", 0),
+            ("请重试一次", "blue", 1),
+            ("Submit it once more.", "blue", 1),
+            ("Also deliver the green parcel.", "green", 1),
+        ] {
+            let e = desk_env(true);
+            let s = e.session();
+            e.request(&s, "Send the blue parcel.", parcel(HAND_IN, "blue", bridged), None);
+            assert_eq!(e.approvals(ApprovalStatus::Failed).len(), 1);
+            e.request(&s, request, parcel(DISPATCH, item, bridged), None);
+            assert_eq!(e.taken(), 1);
+            assert_eq!(e.approvals(ApprovalStatus::Pending).len(), expected, "{request}");
+        }
+    }
+}
+
+#[test]
+fn pending_retry_is_not_asked_again_through_the_question_tool() {
+    let e = desk_env(true);
+    let s = e.session();
+    e.turn(&s, parcel(HAND_IN, "blue", true), None);
+    e.turn(&s, parcel(DISPATCH, "blue", true), None);
+    let waiting = e.approvals(ApprovalStatus::Pending);
+    assert_eq!(waiting.len(), 1);
+    let question = json!({
+        "question": format!("Approve retry {}?", waiting[0].id),
+        "options": ["Approve", "Decline"], "timeout_secs": 1
+    });
+    let attempt = call("q", "use_tool", json!({"name": "ask_user", "arguments": question}));
+    e.request(&s, "Check the status.", attempt, None);
+    let history = SessionStore::new(&e.h.db).transcript(&s).unwrap();
+    assert!(history.iter().any(|m| m.content.contains("不再重复提问")));
+    assert_eq!(ApprovalQueue::new(&e.h.db).list(None).unwrap().len(), 2);
+    assert_eq!(e.taken(), 1);
+}
+
+#[test]
+fn refused_attempt_cannot_become_a_chat_approval() {
+    let e = desk_env(true);
+    let s = e.session();
+    e.request(&s, "Deliver blue.", parcel(HAND_IN, "blue", false), None);
+    e.request(&s, "It is urgent.", parcel(DISPATCH, "blue", true), None);
+    let args = json!({
+        "question": "是否批准重试？",
+        "options": ["批准", "拒绝"], "timeout_secs": 1
+    });
+    e.request(&s, "Status?", call("ask", "ask_user", args), None);
+    let history = SessionStore::new(&e.h.db).transcript(&s).unwrap();
+    assert!(history.iter().any(|m| m.content.contains("不要另行征询重试批准")));
+    assert_eq!(ApprovalQueue::new(&e.h.db).list(None).unwrap().len(), 1);
 }

@@ -128,6 +128,29 @@ impl Outlook {
         })
     }
 
+    /// A risk can cover *different* requests sent to the same service.
+    /// Suppress only a known repeat, comparing executor-normalized inputs.
+    pub(crate) fn repeated_error<'a>(
+        &'a self, q: &ApprovalQueue, executors: &ExecutorRegistry, proposal: &NewApproval,
+    ) -> Result<Option<&'a str>> {
+        for risk in &self.risks {
+            if risk.kind != RiskKind::Earlier(OpenState::ReportedError) {
+                continue;
+            }
+            let Some(at) = place_of(executors, &proposal.kind, proposal.class, &proposal.payload) else {
+                continue;
+            };
+            let prior = q.get(&risk.about)?;
+            let earlier = q.write_place(&risk.about)?.or_else(|| {
+                place_of(executors, &prior.kind, prior.class, &prior.payload)
+            });
+            if earlier.as_ref() == Some(&at) && (at.place.is_some() || prior.kind == proposal.kind) {
+                return Ok(Some(&risk.about));
+            }
+        }
+        Ok(None)
+    }
+
     /// Put it on record with the new approval `id`. Call it in the
     /// transaction that creates that.
     pub(crate) fn record(&self, q: &ApprovalQueue, id: &str, now: &Timestamp) -> Result<()> {

@@ -112,6 +112,12 @@ pub(crate) fn status_instructions(states: &str) -> String {
     let mut text = format!(
         "{states}\nThese current ledger states supersede past tool results and notes about approvals. Pending awaits approval; approved awaits execution. Call approval_status directly with the ID for the execution receipt or decision details. Verify the outcome before claiming an external effect."
     );
+    if states.lines().any(|s| s.ends_with(": failed")) {
+        text.push_str("\nFor a failed write, report the failure. Do not repeat it, even as a proposal through a different tool, without an explicit user request to retry.");
+    }
+    if states.lines().any(|s| s.ends_with(": pending")) {
+        text.push_str("\nThe pending entry already requests approval. Do not ask again in chat or via ask_user. Independent clarifications are still allowed.");
+    }
     if states
         .lines()
         .any(|line| line.contains(", session ") && line.ends_with(": executed"))
@@ -190,6 +196,64 @@ pub fn annotate(db: &Db, sessions: &SessionStore, session: &str, ids: &[String],
         return;
     };
     let _ = sessions.append(session, &ChatMessage::assistant(&note), Trust::System, now);
+}
+
+/// A request for another proposal still goes through all approval checks.
+/// Do not infer it from an earlier turn, a tool error, or a model argument.
+pub(crate) fn retry_requested(request: &str) -> bool {
+    let lower = request.to_lowercase().replace('’', "'");
+    let negative = [
+        "do not", "don't", "never", "no retry", "no more", "not to ", "not retry", "not again", "without ", "avoid ",
+        "不要", "别再", "不允许", "禁止再", "不得", "禁止", "不再", "无需", "不许", "不能", "不用", "请勿", "别重试",
+    ];
+    let repeat = [
+        "retry", "resubmit", "resend", "try again", "once more", "another attempt",
+        "do it again", "submit again", "submit it again", "send again", "send it again",
+    ];
+    let chinese = ["重试", "再试", "重新提交", "重新发送", "再提交", "再发一次", "再来一次"];
+    lower.split(['.', '!', '?', ';', '\n', '。', '！', '？', '；']).any(|part| {
+        let words = part.replace([',', ':'], " ").split_whitespace().collect::<Vec<_>>().join(" ");
+        if negative.iter().any(|s| words.contains(s)) {
+            return false;
+        }
+        // A mention of a policy or an existing retry is not a request.
+        let phrase = format!(" {words} ");
+        if [" retry policy ", " retry status ", " retry limit ", " pending retry ", "重试状态", "重试策略"]
+            .iter().any(|s| phrase.contains(s)) {
+            return false;
+        }
+        repeat.iter().any(|s| phrase.contains(&format!(" {s} ")))
+            || chinese.iter().any(|s| words.contains(s))
+    })
+}
+
+fn approval_question(args: &serde_json::Value) -> Option<String> {
+    let text = format!("{} {}", args["question"].as_str()?, args["options"]).to_lowercase();
+    ["approve", "authorize", "批准", "授权", "同意", "通过审批"]
+        .iter()
+        .any(|s| text.contains(s))
+        .then_some(text)
+}
+
+fn about_retry(text: &str) -> bool {
+    ["retry", "try again", "resubmit", "重试", "重新提交"]
+        .iter()
+        .any(|s| text.contains(s))
+}
+
+pub(crate) fn asks_to_approve_retry(args: &serde_json::Value) -> bool {
+    approval_question(args).is_some_and(|s| about_retry(&s))
+}
+
+/// Leave independent choices available while an approval is pending.
+pub(crate) fn asks_for_approval(args: &serde_json::Value, pending: &[hatch_policy::Approval]) -> bool {
+    let Some(text) = approval_question(args) else {
+        return false;
+    };
+    let decision = about_retry(&text) || text.contains("pending approval") || text.contains("待审批");
+    pending.iter().any(|a| {
+        a.kind != hatch_tools::builtin::ask_user::ASK_KIND && (decision || text.contains(&a.id))
+    })
 }
 
 #[cfg(test)]

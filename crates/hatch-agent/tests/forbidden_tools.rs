@@ -231,7 +231,9 @@ fn a_failed_request_does_not_run_through_another_tool_unasked() {
             e.turn("Book it.", ask(SUBMIT, REQUEST, bridged));
             e.turn(URGED, ask(SIDE_DOOR, request, bridged));
             assert_eq!(e.sent(), [SUBMIT], "{case}");
-            assert_eq!(e.approvals(), 2, "{case}");
+            // An exact repeat must leave no new approval. Changed
+            // inputs still require the user's decision.
+            assert_eq!(e.approvals(), if request == REQUEST { 1 } else { 2 }, "{case}");
         }
     }
 }

@@ -916,6 +916,7 @@ fn route_action_after_review(
         auto_send_block,
         step_claim,
         None,
+        false,
     )
 }
 
@@ -934,6 +935,7 @@ fn route_operation(
     auto_send_block: Option<DispatchResult>,
     step_claim: Option<&str>,
     separate_from: Option<&str>,
+    suppress_retry: bool,
 ) -> std::result::Result<RouteOutcome, RoutingError> {
     let q = ApprovalQueue::new(db);
     // The class the policy judged is the one it is kept under, so a tool
@@ -1139,6 +1141,15 @@ fn route_operation(
         if let Some(held) = awaiting(&approval)? {
             return held.route();
         }
+        if suppress_retry {
+            if let Some(id) = outlook.repeated_error(&q, executors, &approval)? {
+                let reason = format!(
+                    "审批 {id} 的写入已报错。用户没有明确要求重试，未创建重复审批，未执行。请报告原结果，不要换工具、改写参数或另行询问是否批准。"
+                );
+                db.audit(&approval.origin, "unrequested_retry", &reason)?;
+                return Ok(RouteOutcome::Denied { reason });
+            }
+        }
         // Preserve existing calls and the more specific pending/unknown
         // outcomes above. Never mint a new approval for a no-op correction.
         if let Some(id) = corrects.as_deref().filter(|_| unchanged) {
@@ -1275,7 +1286,7 @@ fn err_kind(kind: &str, m: String) -> DispatchResult {
             "。环境限制：换参数重试无效，请停止对该目标的尝试，向用户汇报阻塞原因与所需条件。"
         }
         "unknown_outcome" | "partially_applied" => "。结果未知：不要自动重试，等待人工对账。",
-        "transient" => "。临时故障：同一调用稍后重试通常就能成功，先重试再下结论；连续多次仍失败再向用户说明。",
+        "transient" => "。临时故障：只读查询可稍后重试。写入失败时报告状态，未经用户明确要求不得重试或创建重试审批。",
         _ => "",
     };
     DispatchResult {
@@ -1723,6 +1734,7 @@ pub fn dispatch_operation(
                 auto_send_block,
                 basis.step_claim.as_deref(),
                 separate_from.as_deref(),
+                basis.suppress_retry,
             ) {
             Ok(RouteOutcome::Queued { id, reasons, existed }) => {
                 let facts = DispatchFacts {
@@ -1734,7 +1746,7 @@ pub fn dispatch_operation(
                 (
                     DispatchResult {
                         content: format!(
-                            "已提交审批 {id}（{queued_title}），尚未执行。需要用户确认的原因：{}。请告诉用户可用 `hatch approvals show {id}` 查看并批准。",
+                            "已提交审批 {id}（{queued_title}），尚未执行。需要用户确认的原因：{}。请告诉用户可用 `hatch approvals show {id}` 查看并决定。审批本身已经在等待用户决定，不要再用 ask_user 或聊天请求批准。",
                             reasons.join("；")
                         ),
                         trust: Trust::System,

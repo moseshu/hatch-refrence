@@ -55,6 +55,9 @@ pub struct StepScope {
 /// transaction that inserts the approval.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RunBasis {
+    /// A chat turn with no request for another attempt must not create
+    /// a fresh approval for the same failed write, even via another tool.
+    pub suppress_retry: bool,
     pub step_claim: Option<String>,
 }
 
@@ -108,6 +111,7 @@ pub fn admit_prepared(
         )? {
             Claim::Taken(_) => Admission::Run(RunBasis {
                 step_claim: Some(execution),
+                ..Default::default()
             }),
             Claim::Held(h) => Admission::Held(h),
             Claim::Stale(why) => Admission::Stale(why),
