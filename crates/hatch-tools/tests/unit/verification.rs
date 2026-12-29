@@ -5,7 +5,8 @@ use serde_json::json;
 fn corrects_approval_is_added_and_stripped_only_where_hatch_owns_it() {
     let schema = json!({"type": "object", "properties": {"item": {"type": "string"}}});
     let spec = with_corrects_approval_param(&schema);
-    assert!(spec["properties"][CORRECTS_APPROVAL_ARG].is_object());
+    let guidance = spec["properties"][CORRECTS_APPROVAL_ARG]["description"].as_str().unwrap();
+    assert!(guidance.contains("changed inputs") && guidance.contains("cannot authorize a retry"));
     assert_eq!(spec["properties"]["item"], schema["properties"]["item"]);
     let (args, link) =
         extract_corrects_approval(&schema, &json!({"item": "A", "corrects_approval": " apr_1 "}));

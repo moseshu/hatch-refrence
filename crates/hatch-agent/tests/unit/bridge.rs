@@ -180,3 +180,14 @@ fn render_find_result_round_trips() {
         "{out}"
     );
 }
+
+#[test]
+fn discovery_never_directs_the_model_to_execute_a_match() {
+    let tool = spec("dispatch", "Send a parcel");
+    for more in [vec![], vec!["deliver"]] {
+        let result = render_find_result_with_more(&[&tool], &more, &[]);
+        let parsed: Value = serde_json::from_str(&result).unwrap();
+        assert_eq!(parsed["matches"][0]["name"], "dispatch");
+        assert!(parsed["next"].as_str().unwrap().contains("still authorized"));
+    }
+}

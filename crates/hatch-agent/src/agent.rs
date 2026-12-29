@@ -1150,10 +1150,8 @@ impl<'a> Agent<'a> {
             let assembled = if budget_wrapup {
                 reporting_context(&layers, &history)?
             } else {
-                layers.approval_statuses = approval_evidence()?
-                    .states
-                    .as_deref()
-                    .map(unanswered::status_instructions);
+                layers.approval_statuses =
+                    unanswered::status_instructions(&approval_evidence()?, retry_requested);
                 assemble(&layers, &history, budget)
             };
             report.layers = assembled.layers;

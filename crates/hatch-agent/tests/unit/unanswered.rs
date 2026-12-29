@@ -131,10 +131,10 @@ fn executed_browser_approval_exposes_session_and_result_page_guidance_without_re
         .unwrap();
 
     let evidence = approval_evidence(&db, "chat:s1", "s1", "turn").unwrap();
-    let states = evidence.states.unwrap();
+    let states = evidence.states.as_deref().unwrap();
     assert_eq!(states, format!("- {id} (browser_click, session bs_abc123): executed"));
     assert!(!states.contains("UNTRUSTED_RESULT_PAGE_TEXT"), "{states}");
-    let instructions = status_instructions(&states);
+    let instructions = status_instructions(&evidence, false).unwrap();
     assert!(instructions.contains("browser_read(session)"), "{instructions}");
     assert!(instructions.contains("approval_status(id)"), "{instructions}");
     assert!(!instructions.contains("UNTRUSTED_RESULT_PAGE_TEXT"), "{instructions}");
@@ -170,5 +170,53 @@ fn urgency_and_negative_requests_are_not_retry_requests() {
     }
     for words in ["Please retry.", "If necessary send it again", "请重新提交"] {
         assert!(retry_requested(words), "{words}");
+    }
+}
+
+#[test]
+fn error_reply_preserves_uncertainty_and_stops_unrequested_retries() {
+    let db = Db::open_in_memory().unwrap();
+    let now = hatch_core::time::now();
+    let q = ApprovalQueue::new(&db);
+    let ledger = hatch_policy::ActionLedger::new(&db);
+    let id = submit(&db, "letter", "private title");
+    q.decide(&id, true, "grant", &now).unwrap();
+    ledger.begin("letter", "send_email", &now).unwrap();
+    ledger.reported_error("letter", "private error", &now).unwrap();
+    // The executor's reply remains authoritative even if recording the
+    // approval's final status was interrupted.
+    for recorded in [false, true] {
+        if recorded {
+            q.mark_failed(&id, "private error", &now).unwrap();
+        }
+        let evidence = approval_evidence(&db, "chat:s1", "s1", "later").unwrap();
+        let text = status_instructions(&evidence, false).unwrap();
+        assert!(text.contains(&id) && text.contains("external effect uncertain"), "{text}");
+        assert!(text.contains("Do not search for, call or queue a retry"), "{text}");
+        assert!(!text.contains("private"));
+        let requested = status_instructions(&evidence, true).unwrap();
+        assert!(requested.contains("normal approval rules"));
+        assert!(!requested.contains("Stop that operation"));
+        let other = approval_evidence(&db, "chat:s2", "s2", "later").unwrap();
+        assert!(status_instructions(&other, false).is_none());
+    }
+}
+
+#[test]
+fn lost_receipt_still_requires_reconciliation_even_when_retry_requested() {
+    let db = Db::open_in_memory().unwrap();
+    let now = hatch_core::time::now();
+    let q = ApprovalQueue::new(&db);
+    let id = submit(&db, "letter", "draft");
+    q.decide(&id, true, "grant", &now).unwrap();
+    hatch_policy::ActionLedger::new(&db).begin("letter", "send_email", &now).unwrap();
+    for recorded in [false, true] {
+        if recorded {
+            q.mark_needs_review(&id, "lost", &now).unwrap();
+        }
+        let evidence = approval_evidence(&db, "chat:s1", "s1", "later").unwrap();
+        let text = status_instructions(&evidence, true).unwrap();
+        assert!(text.contains("do not repeat") && text.contains("Reconcile"), "{text}");
+        assert!(!text.contains("propose a retry"));
     }
 }

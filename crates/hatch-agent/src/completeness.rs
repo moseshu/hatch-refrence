@@ -86,8 +86,8 @@ pub fn effect_summary(tool: &str, args_json: &str, end: EffectEnd) -> String {
 /// when the model first tries to end a turn after actions or multiple lookups.
 pub fn completeness_note(user_input: &str, effects: &[String]) -> String {
     const OMITTED_EFFECTS: &str = "- More actions in tool history.\n";
-    const INSTRUCTIONS: &str = "Verify each requested outcome using the tool history. Lookups prepare deliverables. Answer in chat if that's all the user asked for. An approval proposal is a draft. Failed actions are unfinished.\n\
-        If work is missing, make the missing calls now when you have the facts and authority. Stay within scope and follow normal approvals. Ask for essential missing facts or report blockers. Avoid repeating completed work. If all outcomes are covered, give the final answer.";
+    const INSTRUCTIONS: &str = "Verify each requested outcome using the tool history. Lookups prepare deliverables. Answer in chat if that's all the user asked for. An approval proposal is a draft. Report failed writes as blocked. Do not repeat or requeue them unless explicitly requested.\n\
+        For unattempted work, make the missing calls now when you have the facts and authority. Stay within scope and follow normal approvals. Ask for essential missing facts or report blockers. Avoid repeating completed work. If all outcomes are covered, give the final answer.";
 
     let request = clip_chars(user_input, 1500);
     let mut note = format!("{NOTE_PREFIX}User request: \"{request}\"\nRecorded actions:\n");

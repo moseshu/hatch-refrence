@@ -35,6 +35,7 @@ fn note_carries_request_and_effects_and_marks_failures() {
     assert!(note.contains("cp({\"source\":\"a.txt\"})"));
     assert!(note.contains("cp({\"source\":\"b.txt\"}) (execution failed)"));
     assert!(note.contains("make the missing calls now"));
+    assert!(note.contains("Do not repeat or requeue") && note.contains("unattempted work"));
 }
 
 #[test]

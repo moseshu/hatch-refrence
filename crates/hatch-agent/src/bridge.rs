@@ -115,7 +115,7 @@ fn find_tool_spec(hidden_names: &[&str]) -> ToolSpec {
     ToolSpec {
         name: FIND_TOOL.into(),
         description: format!(
-            "Find tools that are not in the tool list. Describe what you want to do in a few words, or give the exact tool name. Each match returns its name, description, and full input schema; run it with {}. Tools findable this way: {}",
+            "Find tools that are not in the tool list. Describe what you want to do in a few words, or give the exact tool name. Each match returns its name, description, and full input schema for {}. Discovery grants no permission to act. Tools findable this way: {}",
             USE_TOOL,
             names_list(hidden_names, BRIDGE_NAMES_MAX_CHARS)
         ),
@@ -302,7 +302,7 @@ pub fn render_find_result_with_more(
     if more_names.is_empty() {
         serde_json::to_string(&json!({
             "matches": list,
-            "next": format!("Run one of them with {USE_TOOL}({{\"name\": \"...\", \"arguments\": {{...}}}}), writing arguments per its inputSchema. Use it per its description, just like a listed tool.")
+            "next": format!("Only for a requested action still authorized, use {USE_TOOL}({{\"name\": \"...\", \"arguments\": {{...}}}}), writing arguments per its inputSchema. A match does not authorize repeating a failed write.")
         }))
         .unwrap_or_else(|_| "No match.".into())
     } else {
@@ -310,7 +310,7 @@ pub fn render_find_result_with_more(
             "matches": list,
             "more": more_names,
             "next": format!(
-                "Run one of them with {USE_TOOL}({{\"name\": \"...\", \"arguments\": {{...}}}}), writing arguments per its inputSchema. Additional matching tools (query by exact name with {FIND_TOOL} if needed): {}",
+                "Only for a requested action still authorized, use {USE_TOOL}({{\"name\": \"...\", \"arguments\": {{...}}}}), writing arguments per its inputSchema. Additional matching tools (query by exact name with {FIND_TOOL} if needed): {}",
                 names_list(more_names, BRIDGE_NAMES_MAX_CHARS)
             )
         }))

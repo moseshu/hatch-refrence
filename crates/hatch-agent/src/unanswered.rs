@@ -14,7 +14,7 @@ use crate::session::SessionStore;
 use hatch_core::time::Timestamp;
 use hatch_core::Trust;
 use hatch_llm::ChatMessage;
-use hatch_policy::{ApprovalQueue, ApprovalStatus};
+use hatch_policy::{ActionEffect, ApprovalQueue, ApprovalStatus, ExecutionRecord, LedgerAttempt};
 use hatch_store::{params, Db, DbResultExt};
 
 /// Most actions named in one note; further ones are counted, not listed.
@@ -25,6 +25,9 @@ const MAX_ENTRY_CHARS: usize = 120;
 pub(crate) struct ApprovalEvidence {
     pub states: Option<String>,
     pub targets: Option<String>,
+    failed: bool,
+    unknown: bool,
+    pending: bool,
 }
 
 /// Read statuses and titles together, limited to turns owned by this session.
@@ -41,7 +44,8 @@ pub(crate) fn approval_evidence(
             "SELECT id, kind, status, title, \
              CASE WHEN kind IN ('browser_click', 'browser_open') \
                   THEN json_extract(CASE WHEN json_valid(payload) THEN payload END, '$.session') \
-                  ELSE NULL END \
+                  ELSE NULL END, \
+             (SELECT l.status FROM action_ledger l WHERE l.idempotency_key = approvals.idempotency_key) \
              FROM approvals
          WHERE (origin IN (?1, ?5) OR substr(origin, 1, length(?5) + 5) = ?5 || '#run:') \
              AND kind != 'ask_user' AND (
@@ -71,20 +75,41 @@ pub(crate) fn approval_evidence(
                     row.get::<_, String>(2)?,
                     row.get::<_, String>(3)?,
                     row.get::<_, Option<String>>(4)?,
+                    row.get::<_, Option<String>>(5)?,
                 ))
             },
         )
         .db()?;
     let mut states = Vec::new();
     let mut targets = Vec::new();
+    let (mut failed, mut unknown, mut pending) = (false, false, false);
     for row in rows {
-        let (id, kind, status, title, browser_session) = row.db()?;
-        let status = if matches!(status.as_str(), "executed" | "failed")
-            && ApprovalQueue::new(db).effect(&id)? == hatch_policy::ActionEffect::Uncertain
-        {
-            "outcome unknown; reconcile before retrying".to_string()
-        } else {
-            status
+        let (id, kind, status, title, browser_session, ledger) = row.db()?;
+        // An error reply and an uncertain side effect can coexist. Keep
+        // both facts, and derive guidance before formatting the ledger.
+        let state = ApprovalStatus::parse(&status)?;
+        let ledger = ledger.as_deref();
+        let status = match hatch_policy::execution_record_of(state, ledger) {
+            ExecutionRecord::Unrecorded(LedgerAttempt::ReportedError)
+            | ExecutionRecord::Settled(ActionEffect::Uncertain)
+                if ledger == Some(hatch_policy::ledger::REPORTED_ERROR)
+                    && state != ApprovalStatus::NeedsReview =>
+            {
+                failed = true;
+                "executor reported failure, external effect uncertain"
+            }
+            ExecutionRecord::Settled(ActionEffect::Uncertain)
+            | ExecutionRecord::Unrecorded(LedgerAttempt::Started) => {
+                unknown = true;
+                "outcome unknown, reconcile this operation first"
+            }
+            ExecutionRecord::Unrecorded(LedgerAttempt::Succeeded) => {
+                "execution recorded, approval update missing"
+            }
+            _ => {
+                pending |= state == ApprovalStatus::Pending;
+                state.as_str()
+            }
         };
         let safe_session = browser_session.filter(|s| {
             !s.is_empty()
@@ -103,19 +128,31 @@ pub(crate) fn approval_evidence(
         }
     }
     Ok(ApprovalEvidence {
+        failed,
+        unknown,
+        pending,
         states: (!states.is_empty()).then(|| states.join("\n")),
         targets: (!targets.is_empty()).then(|| targets.join("\n")),
     })
 }
 
-pub(crate) fn status_instructions(states: &str) -> String {
+pub(crate) fn status_instructions(evidence: &ApprovalEvidence, retry_requested: bool) -> Option<String> {
+    let states = evidence.states.as_deref()?;
     let mut text = format!(
-        "{states}\nThese current ledger states supersede past tool results and notes about approvals. Pending awaits approval; approved awaits execution. Call approval_status directly with the ID for the execution receipt or decision details. Verify the outcome before claiming an external effect."
+        "{states}\nThese current ledger states supersede past tool results and notes about approvals. Pending awaits approval; approved awaits execution. Use approval_status(id) for missing receipt or decision details. Verify the outcome before claiming an external effect."
     );
-    if states.lines().any(|s| s.ends_with(": failed")) {
-        text.push_str("\nFor a failed write, report the failure. Do not repeat it, even as a proposal through a different tool, without an explicit user request to retry.");
+    if evidence.failed {
+        text.push_str("\nA write that reported failure has already been attempted. Report the blocker and continue independent work. A status lookup, urgency, switching tools or adding corrects_approval does not authorize another attempt.");
+        if retry_requested {
+            text.push_str(" Only propose a retry of the specific action the user explicitly asked to repeat, within their attempt limit and normal approval rules.");
+        } else {
+            text.push_str(" Stop that operation. Do not search for, call or queue a retry. Correct only genuinely changed inputs.");
+        }
     }
-    if states.lines().any(|s| s.ends_with(": pending")) {
+    if evidence.unknown {
+        text.push_str("\nFor an unknown outcome, do not repeat the write. Reconcile its effect first.");
+    }
+    if evidence.pending {
         text.push_str("\nThe pending entry already requests approval. Do not ask again in chat or via ask_user. Independent clarifications are still allowed.");
     }
     if states
@@ -126,7 +163,7 @@ pub(crate) fn status_instructions(states: &str) -> String {
             "\nFor an executed browser approval, inspect the post-action result page first with approval_status(id) or browser_read(session) before navigating that session with browser_open, so you do not overwrite the result page's receipt or follow-up links.",
         );
     }
-    text
+    Some(text)
 }
 
 /// One approval raised this turn and still unanswered at turn end.
