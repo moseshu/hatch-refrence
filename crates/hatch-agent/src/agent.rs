@@ -1143,7 +1143,7 @@ impl<'a> Agent<'a> {
                     history,
                     budget,
                     self.config.system_note.as_deref(),
-                    approvals.states.as_deref(),
+                    approvals.report_states().as_deref(),
                     approvals.targets.as_deref(),
                 ))
             };
@@ -1375,6 +1375,15 @@ impl<'a> Agent<'a> {
                                         .unwrap_or_else(|_| format!("\"{clipped}\""));
                                     format!("{} 标题={quoted}", a.kind)
                                 };
+                                if a.status != ApprovalStatus::NeedsReview
+                                    && hatch_tools::dispatch_facts::uncertain_write(self.db, &a)?
+                                {
+                                    self_check_effects.push(format!(
+                                        "{label}（审批 {}：状态 {}，是否生效未知，需核对）",
+                                        a.id, a.status.as_str()
+                                    ));
+                                    continue;
+                                }
                                 let summary = match a.status {
                                     ApprovalStatus::Executed => format!(
                                         "{label}（审批 {}：已批准并执行）",

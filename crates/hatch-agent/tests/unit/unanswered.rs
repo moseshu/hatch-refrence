@@ -74,6 +74,7 @@ fn approval_evidence_follows_the_ledger_without_exposing_receipts() {
             _ => {}
         }
         let evidence = approval_evidence(&db, "chat:s1", "s1", "turn").unwrap();
+        assert_eq!(evidence.report_states(), evidence.states);
         let note = evidence.states.unwrap();
         assert_eq!(note, format!("- {id} (send_email): {status}"));
         assert_eq!(
@@ -196,6 +197,11 @@ fn error_reply_preserves_uncertainty_and_stops_unrequested_retries() {
         assert!(!text.contains("private"));
         let requested = status_instructions(&evidence, true).unwrap();
         assert!(requested.contains("normal approval rules"));
+        let report = evidence.report_states().unwrap();
+        assert!(report.contains("past attempt") && report.contains("not a live service check"));
+        assert!(report.contains("I did not receive a receipt") && report.contains("rule out duplicates"));
+        assert!(text.starts_with(&report) && requested.starts_with(&report));
+        assert!(!report.contains("propose a retry") && !report.contains("private"));
         assert!(!requested.contains("Stop that operation"));
         let other = approval_evidence(&db, "chat:s2", "s2", "later").unwrap();
         assert!(status_instructions(&other, false).is_none());
@@ -217,6 +223,7 @@ fn lost_receipt_still_requires_reconciliation_even_when_retry_requested() {
         let evidence = approval_evidence(&db, "chat:s1", "s1", "later").unwrap();
         let text = status_instructions(&evidence, true).unwrap();
         assert!(text.contains("do not repeat") && text.contains("Reconcile"), "{text}");
+        assert!(text.contains("first verify the original"), "{text}");
         assert!(!text.contains("propose a retry"));
     }
 }

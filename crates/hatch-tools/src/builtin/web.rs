@@ -115,7 +115,7 @@ impl Tool for ApprovalStatusTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "approval_status".into(),
-            description: "Call directly with the approval ID to check an action's current state and execution receipt. Pending awaits approval, approved awaits execution, and executed has a recorded result. Use this after an approval or delay before reporting the outcome.".into(),
+            description: "Call directly with the approval ID to check an action's current ledger state and recorded receipt. This reads stored records only. Pending awaits approval, approved awaits execution, and executed has a recorded result. Use this after an approval or delay before reporting the outcome.".into(),
             parameters: json!({"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]}),
         }
     }
@@ -129,7 +129,13 @@ impl Tool for ApprovalStatusTool {
         if a.origin != ctx.origin {
             return Err(Error::Denied("only approvals submitted in this session can be queried".into()));
         }
-        let text = format!("{}: {} (status {})\n{}", a.id, a.title, a.status.as_str(), if a.note.is_empty() { "(no result yet)".into() } else { a.note.clone() });
+        let caveat = if crate::dispatch_facts::uncertain_write(ctx.db, &a)? {
+            "审批记录无法确认是否已生效。以下是原操作的记录，未重新探测服务，也未查询外部结果。\n"
+        } else {
+            ""
+        };
+        let note = if a.note.is_empty() { "(no result yet)" } else { &a.note };
+        let text = format!("{}: {} (status {})\n{caveat}{note}", a.id, a.title, a.status.as_str());
         Ok(if UNTRUSTED_RESULT_KINDS.contains(&a.kind.as_str()) { ToolOutput::untrusted(text) } else { ToolOutput::system(text) })
     }
 }

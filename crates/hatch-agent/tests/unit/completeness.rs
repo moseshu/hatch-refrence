@@ -47,7 +47,12 @@ fn an_unknown_outcome_or_a_refusal_is_not_listed_as_a_failure() {
     for (facts, end) in [
         (failed("unknown_outcome"), EffectEnd::Unknown),
         (failed("partially_applied"), EffectEnd::Unknown),
-        (failed("connector"), EffectEnd::Failed),
+        (failed("connector"), EffectEnd::ReportedError),
+        (failed("not_attempted"), EffectEnd::Failed),
+        (
+            DispatchFacts::failed(Some(ActionClass::ReadPersonal), Some("connector".into()), FailureStage::InRun),
+            EffectEnd::Failed,
+        ),
         (refused("unclear_operation"), EffectEnd::Held),
         (refused("invalid"), EffectEnd::Failed),
     ] {

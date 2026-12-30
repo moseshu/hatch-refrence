@@ -90,6 +90,18 @@ const DECLINED_KINDS: [&str; 7] = [
     "not_attempted",
 ];
 
+/// Report the same uncertainty on lookup and when resuming an approval.
+/// A failed preflight has no attempt, while a lost approval update can hide one.
+pub fn uncertain_write(db: &hatch_store::Db, a: &hatch_policy::Approval) -> hatch_core::Result<bool> {
+    use hatch_policy::{ExecutionRecord, LedgerAttempt};
+    Ok(writes(a.class)
+        && matches!(
+            hatch_policy::execution_record(db, a)?,
+            ExecutionRecord::Settled(ActionEffect::Uncertain)
+                | ExecutionRecord::Unrecorded(LedgerAttempt::ReportedError | LedgerAttempt::Started)
+        ))
+}
+
 impl EffectStatus {
     /// The effect of a call that failed with `kind` at `stage`.
     pub fn of_failure(class: Option<ActionClass>, kind: Option<&str>, stage: FailureStage) -> Self {

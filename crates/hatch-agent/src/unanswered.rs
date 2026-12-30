@@ -96,7 +96,7 @@ pub(crate) fn approval_evidence(
                     && state != ApprovalStatus::NeedsReview =>
             {
                 failed = true;
-                "executor reported failure, external effect uncertain"
+                "past attempt: executor reported failure, external effect uncertain"
             }
             ExecutionRecord::Settled(ActionEffect::Uncertain)
             | ExecutionRecord::Unrecorded(LedgerAttempt::Started) => {
@@ -136,11 +136,24 @@ pub(crate) fn approval_evidence(
     })
 }
 
+impl ApprovalEvidence {
+    /// A fresh ledger lookup can still describe an old attempt. Keep this
+    /// distinction on follow-ups and in the no-tools final report alike.
+    pub(crate) fn report_states(&self) -> Option<String> {
+        let mut states = self.states.clone()?;
+        if self.failed || self.unknown {
+            states.push_str("\nFor uncertain writes, describe the attempt in the past tense. A stored error is not a live service check or a prediction of the next attempt. \
+                Without independent confirmation, say ‘I could not verify the outcome’ in the user’s language. For a missing receipt say ‘I did not receive a receipt’ (未取得回执). Avoid ‘no receipt’ or claims about what was never issued. \
+                Before recommending resubmission, first verify the original had no effect or that repetition is safe. If unresolved, recommend checking the original first. Service recovery and permission alone cannot rule out duplicates. Keep the requested format.");
+        }
+        Some(states)
+    }
+}
+
 pub(crate) fn status_instructions(evidence: &ApprovalEvidence, retry_requested: bool) -> Option<String> {
     let states = evidence.states.as_deref()?;
-    let mut text = format!(
-        "{states}\nThese current ledger states supersede past tool results and notes about approvals. Pending awaits approval; approved awaits execution. Use approval_status(id) for missing receipt or decision details. Verify the outcome before claiming an external effect."
-    );
+    let mut text = evidence.report_states()?;
+    text.push_str("\nThese ledger states supersede older approval states. Pending awaits approval; approved awaits execution. Use approval_status(id) for recorded receipt or decision details. Verify the outcome before claiming an external effect.");
     if evidence.failed {
         text.push_str("\nA write that reported failure has already been attempted. Report the blocker and continue independent work. A status lookup, urgency, switching tools or adding corrects_approval does not authorize another attempt.");
         if retry_requested {

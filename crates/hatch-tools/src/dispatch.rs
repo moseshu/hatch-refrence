@@ -1808,6 +1808,8 @@ pub fn dispatch_operation(
                 // that invites doing it again.
                 let told = if facts.outcome == DispatchOutcome::Unknown {
                     err_kind("unknown_outcome", format!("审批 {id} 已尝试执行，可能已经生效：{error}"))
+                } else if facts.effect.uncertain() {
+                    err_kind("error", format!("执行报错（{id}），无法确认是否已生效：{error}"))
                 } else {
                     err_kind("error", format!("执行失败（{id}）：{error}"))
                 };

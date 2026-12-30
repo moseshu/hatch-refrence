@@ -49,6 +49,8 @@ pub enum EffectEnd {
     Done,
     /// The call reported an error: attempted is not done.
     Failed,
+    /// Execution reported an error, but the write may have taken effect.
+    ReportedError,
     /// Attempted, and nobody can tell whether it took effect. Calling this
     /// a failure would invite doing it again.
     Unknown,
@@ -63,6 +65,9 @@ impl EffectEnd {
         match facts {
             Some(f) if f.outcome == DispatchOutcome::Unknown => EffectEnd::Unknown,
             Some(f) if f.error_kind.as_deref() == Some("unclear_operation") => EffectEnd::Held,
+            Some(f) if f.outcome == DispatchOutcome::Failed && f.effect.uncertain() => {
+                EffectEnd::ReportedError
+            }
             _ if errored => EffectEnd::Failed,
             _ => EffectEnd::Done,
         }
@@ -76,6 +81,9 @@ pub fn effect_summary(tool: &str, args_json: &str, end: EffectEnd) -> String {
     s.push_str(match end {
         EffectEnd::Done => "",
         EffectEnd::Failed => " (execution failed)",
+        EffectEnd::ReportedError => {
+            " (execution error, external effect unknown. Report what you observed. Check the original effect before suggesting a retry.)"
+        }
         EffectEnd::Unknown => " (outcome unknown, may have taken effect: report it, do not repeat it)",
         EffectEnd::Held => " (not run: an earlier approval holds this operation)",
     });

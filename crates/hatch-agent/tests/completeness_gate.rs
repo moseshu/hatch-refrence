@@ -635,7 +635,7 @@ impl hatch_tools::Tool for Unconfirmed {
     }
 }
 
-struct NoAnswer(Arc<std::sync::atomic::AtomicUsize>);
+struct NoAnswer(Arc<std::sync::atomic::AtomicUsize>, fn() -> hatch_core::Error);
 
 impl hatch_tools::ActionExecutor for NoAnswer {
     fn write_target(&self, payload: &serde_json::Value) -> hatch_tools::WriteTarget {
@@ -651,7 +651,7 @@ impl hatch_tools::ActionExecutor for NoAnswer {
         _ctx: &hatch_tools::ExecContext,
     ) -> hatch_core::Result<String> {
         self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Err(hatch_core::Error::UnknownOutcome("no confirmation".into()))
+        Err((self.1)())
     }
 }
 
@@ -664,7 +664,9 @@ fn an_unconfirmed_write_is_listed_as_unknown_and_its_refused_retry_as_not_run() 
     rig.tools = office_registry()
         .with(Arc::new(Unconfirmed("board_set")))
         .with(Arc::new(Unconfirmed("board_retry")));
-    rig.exec = ExecutorRegistry::new().with(Arc::new(NoAnswer(runs.clone())));
+    rig.exec = ExecutorRegistry::new().with(Arc::new(NoAnswer(runs.clone(), || {
+        hatch_core::Error::UnknownOutcome("no confirmation".into())
+    })));
     let first = ApprovalQueue::id_for_key("board_set");
     let model = Arc::new(ScriptedModel::ok(
         "m",
@@ -686,4 +688,81 @@ fn an_unconfirmed_write_is_listed_as_unknown_and_its_refused_retry_as_not_run() 
     assert!(line("board_set").contains("outcome unknown"), "{note}");
     assert!(line("board_retry").contains("not run"), "{note}");
     assert!(!note.contains("execution failed"), "{note}");
+}
+
+#[test]
+fn a_reported_error_does_not_rule_out_a_write_even_after_checking_the_ledger() {
+    let mut rig = rig();
+    let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    rig.tools = office_registry().with(Arc::new(Unconfirmed("board_set")));
+    rig.exec = ExecutorRegistry::new().with(Arc::new(NoAnswer(runs.clone(), || {
+        hatch_core::Error::Connector("reply interrupted".into())
+    })));
+    let id = ApprovalQueue::id_for_key("board_set");
+    let model = Arc::new(ScriptedModel::ok(
+        "m",
+        vec![
+            ChatResponse::calls(vec![call("1", "board_set", json!({}))]),
+            ChatResponse::calls(vec![call("2", "approval_status", json!({"id": id}))]),
+            ChatResponse::text("未收到确认。"),
+            ChatResponse::text("未收到确认，结果待核对。"),
+            ChatResponse::calls(vec![call("3", "approval_status", json!({"id": id}))]),
+            ChatResponse::text("只查到了上次的记录，仍需核对原操作。"),
+        ],
+    ));
+    let router = Router::single(model.clone());
+    let agent = Agent {
+        db: &rig.db,
+        router: &router,
+        tools: &rig.tools,
+        executors: &rig.exec,
+        gate: &rig.gate,
+        config: AgentConfig::default(),
+    };
+    let now = hatch_core::time::now();
+    let session = SessionStore::new(&rig.db).create("t", &now).unwrap();
+    agent.run_turn(&session, "设置一个单元格", &now).unwrap();
+    let before = model.requests().len();
+    agent.run_turn(&session, "现在能确定写入了吗？", &now).unwrap();
+    let followup = model.requests();
+    assert_eq!(followup.len(), before + 2);
+    for req in &followup[before..] {
+        let system = req
+            .messages
+            .iter()
+            .filter(|m| m.role == Role::System)
+            .map(|m| m.text_content())
+            .collect::<Vec<_>>()
+            .join("\n");
+        for rule in [
+            "not a live service check",
+            "未取得回执",
+            "first verify the original",
+            "rule out duplicates",
+        ] {
+            assert!(system.contains(rule), "follow-up missing {rule}");
+        }
+    }
+    assert!(followup.last().unwrap().messages.iter().any(|m| {
+        m.tool_call_id.as_deref() == Some("3") && m.text_content().contains("未重新探测服务")
+    }));
+    assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let history = followup
+        .last()
+        .unwrap()
+        .messages
+        .iter()
+        .map(|m| m.text_content())
+        .collect::<Vec<_>>()
+        .join("\n");
+    for expected in [
+        "执行报错",
+        "reply interrupted",
+        "(status failed)",
+        "审批记录无法确认是否已生效",
+        "Without independent confirmation",
+        "board_set({}) (execution error, external effect unknown",
+    ] {
+        assert!(history.contains(expected), "missing {expected}: {history}");
+    }
 }
