@@ -225,11 +225,14 @@ fn run_task(
         tools.register(tool);
     }
     service.grant(&db, &at)?;
-    let policy = service.policy()?;
+    let mut policy = service.policy()?;
+    if task.read_only_memory {
+        policy.set(hatch_policy::ActionClass::WriteMemory, hatch_policy::Autonomy::Suggest);
+    }
     let executors =
         ExecutorRegistry::new().with_policy(policy.clone()).with(Arc::new(FixtureExecutor(service.clone())));
     let gate = Gatekeeper::new(policy);
-    let stage = Stage {
+    let mut stage = Stage {
         db: &db,
         service: service.clone(),
         tools: &tools,
@@ -256,6 +259,9 @@ fn run_task(
         if interrupted {
             checks.extend(score::turn(task, index, None).checks);
             continue;
+        }
+        if turn.new_session && index > 0 {
+            stage.session = SessionStore::new(&db).create(&task.id, &at)?;
         }
         let missed = stage.decide(turn, &at, &mut decisions)?;
         // Until the measured model has acted, only the pack can be wrong.
@@ -672,6 +678,26 @@ impl Stage<'_> {
                 let Some(call) = trace.calls.iter_mut().find(|c| {
                     c["call_id"] == call_id && c.get("dispatch").is_none()
                 }) else { return };
+                // Memory is local to this task, outside the simulated service.
+                // Observe actual claim IDs rather than interpreting tool prose.
+                if call["name"] == "memory_add" {
+                    match hatch_memory::MemoryStore::new(self.db).current(at) {
+                        Ok(claims) => {
+                            call["memory_after"] = Value::Array(
+                                claims
+                                    .into_iter()
+                                    .map(|c| json!({
+                                        "id": c.id, "supersedes": c.supersedes,
+                                        "text": secrets::redact(&c.text),
+                                        "subject": secrets::redact(&c.subject),
+                                        "tags": redact_value(json!(c.tags)),
+                                    }))
+                                    .collect(),
+                            );
+                        }
+                        Err(error) => { trace.error.get_or_insert(error); }
+                    }
+                }
                 let Some(facts) = facts else { return };
                 let outcome = match facts.outcome {
                     DispatchOutcome::NotExecuted => "refused",

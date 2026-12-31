@@ -60,7 +60,8 @@ fn handoffs_are_injected_once_into_the_next_turn() {
         tools: &tools,
         executors: &e.exec,
         gate: &e.gate,
-        config: async_config(registry),
+        // The turn-end review would add requests of its own to `seen`.
+        config: hatch_agent::AgentConfig { completeness_check: false, ..async_config(registry) },
     };
     let r = agent.run(&s, "你好", &now, RunOptions::default()).unwrap();
     assert_eq!(r.stop, StopReason::Answered);

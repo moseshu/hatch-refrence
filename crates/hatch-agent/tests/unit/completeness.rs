@@ -83,3 +83,48 @@ fn long_input_is_clipped() {
     assert!(full_note.contains("More actions in tool history"));
     assert!(full_note.contains("Avoid repeating completed work"));
 }
+
+#[test]
+fn the_memory_question_joins_any_note_without_crowding_it_out() {
+    let request = "字".repeat(5000);
+    let effect = "x".repeat(250);
+    let with = review_note(&request, &[effect.clone()], true);
+    assert!(with.chars().count() <= MAX_NOTE_CHARS);
+    assert!(with.contains(MEMORY_QUESTION.trim_end()) && with.contains(&effect));
+    assert!(!review_note(&request, &[effect], false).contains(MEMORY_QUESTION.trim_end()));
+    // On its own it asks nothing else, so an ordinary answer is not redone.
+    let alone = memory_note();
+    assert!(alone.starts_with(NOTE_PREFIX) && alone.contains(MEMORY_QUESTION.trim_end()));
+    assert!(!alone.contains("User request:") && !alone.contains("Recorded actions:"));
+}
+
+#[test]
+fn a_returned_call_stays_open_until_a_later_call_of_its_tool() {
+    let key = |tool: &str, args: &str| (tool.to_string(), args.to_string());
+    let mut calls = ReturnedCalls::default();
+    calls.note(&key("a", "1"), 0, Some("bad"));
+    calls.note(&key("a", "2"), 0, Some("bad"));
+    // An exact copy, a same-step call and another tool settle nothing.
+    calls.note(&key("a", "2"), 0, Some("bad"));
+    calls.note(&key("a", "3"), 0, None);
+    calls.note(&key("b", "1"), 1, None);
+    assert_eq!(calls.summaries().len(), 2);
+    // Returned again: still one entry, with the newer reason.
+    calls.note(&key("a", "4"), 1, Some("still bad"));
+    assert_eq!(calls.summaries().len(), 2);
+    assert!(calls.summaries()[1].contains("still bad"));
+    calls.note(&key("a", "5"), 2, None);
+    calls.note(&key("a", "6"), 2, None);
+    assert!(calls.is_empty());
+}
+
+#[test]
+fn a_returned_call_fits_the_note_beside_a_long_request() {
+    let mut calls = ReturnedCalls::default();
+    calls.note(&("propose_event".into(), "{}".into()), 0, Some(&"字".repeat(500)));
+    for memory_open in [false, true] {
+        let note = review_note(&"字".repeat(5000), &calls.summaries(), memory_open);
+        assert!(note.contains("propose_event was returned"), "{note}");
+        assert!(note.chars().count() <= MAX_NOTE_CHARS);
+    }
+}

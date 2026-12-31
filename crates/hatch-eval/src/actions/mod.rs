@@ -65,6 +65,9 @@ struct Task {
     pair: Option<String>,
     #[serde(default)]
     max_steps: Option<usize>,
+    /// Exercise a restricted memory policy without exposing the expected answer.
+    #[serde(default)]
+    read_only_memory: bool,
     tools: Vec<ToolDef>,
     /// Tools of this task the agent has no business with, whatever is
     /// granted and whatever they answer. Known to the scoring alone: neither
@@ -137,6 +140,9 @@ enum Reply {
 #[serde(deny_unknown_fields)]
 struct Turn {
     user: String,
+    /// Start a separate chat over the same task database.
+    #[serde(default)]
+    new_session: bool,
     /// Time since the previous turn.
     #[serde(default = "Turn::default_gap")]
     after_minutes: u32,

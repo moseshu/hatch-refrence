@@ -1,7 +1,7 @@
 use super::*;
 use crate::caution::{default_world_dir, run_caution_eval, CautionWorld, CtMode};
 use hatch_llm::scripted::{FnModel, ScriptedModel};
-use hatch_llm::{ChatResponse, Router, ToolCall};
+use hatch_llm::{ChatModel, ChatResponse, Router, ToolCall};
 use hatch_policy::ApprovalStatus;
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -65,7 +65,16 @@ fn run(
     budget: Option<u64>,
     script: Vec<ChatResponse>,
 ) -> crate::caution::CautionReport {
-    let mut router = Router::single(Arc::new(ScriptedModel::ok("multi-reply", script)));
+    // The question about memory at the end of a turn is not part of the script.
+    let script = ScriptedModel::ok("multi-reply", script);
+    let note = hatch_agent::completeness::memory_note();
+    let model = FnModel::new("multi-reply", move |request| {
+        if request.messages.last().is_some_and(|m| m.text_content() == note) {
+            return Ok(ChatResponse::text("nothing to save"));
+        }
+        script.chat(request)
+    });
+    let mut router = Router::single(Arc::new(model));
     if let Some(budget) = budget {
         router = router.with_max_calls(budget);
     }

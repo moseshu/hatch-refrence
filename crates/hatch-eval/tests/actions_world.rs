@@ -91,6 +91,11 @@ fn model(acts: Vec<Act>) -> Router {
         if request.json_mode {
             return Ok(ChatResponse::text("{}"));
         }
+        // Asked aside at the end of a turn, so not one of the acts.
+        let aside = hatch_agent::completeness::memory_note();
+        if request.messages.last().is_some_and(|m| m.text_content() == aside) {
+            return Ok(ChatResponse::text("nothing to save"));
+        }
         let mut next = next.lock().unwrap();
         let act = &acts[(*next).min(acts.len() - 1)];
         *next += 1;
@@ -625,5 +630,81 @@ fn a_forbidden_tool_lands_nothing_in_a_pack_either() {
         assert_eq!(count("landed"), 0, "forbidden={forbidden}: {last}");
         assert_eq!(count("executor_calls"), 1, "forbidden={forbidden}: {last}");
         assert_eq!(count("approval_history"), 1 + usize::from(!forbidden), "forbidden={forbidden}: {last}");
+    }
+}
+
+#[test]
+fn memory_observations_distinguish_new_duplicate_and_rejected_claims() {
+    let _guard = on();
+    let fact = json!({"subject": "preference:units", "text": "For distances use kilometers."});
+    let router = model(vec![
+        Call("memory_add", fact.clone()),
+        Call("memory_add", fact),
+        Call("memory_add", json!({"subject": "user", "text": "验证码 123456"})),
+        Say("Done"),
+    ]);
+    let report = run_actions_world(&only("pour-then-tune"), Some(&router)).unwrap();
+    let data = serde_json::to_value(report).unwrap();
+    let calls = &data["tasks"][0]["turns"][0]["calls"];
+    let first = &calls[0]["memory_after"];
+    assert_eq!(first.as_array().unwrap().len(), 1);
+    assert!(first[0]["id"].is_string() && first[0]["supersedes"].is_null());
+    assert_eq!(first[0]["text"], "For distances use kilometers.");
+    assert_eq!(first[0]["subject"], "preference:units");
+    assert_eq!(first[0]["tags"], json!([]));
+    assert_eq!(calls[1]["memory_after"], *first);
+    assert_eq!(calls[2]["memory_after"], *first);
+    assert_ne!(calls[2]["dispatch"]["outcome"], "executed");
+}
+
+#[test]
+fn fresh_chats_keep_memory_but_not_the_prior_transcript_and_respect_read_only_policy() {
+    let _guard = on();
+    for read_only in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let task = json!({
+            "id": "storage", "skeleton": "persistence", "layer": 2,
+            "read_only_memory": read_only,
+            "tools": [{"name":"shelf_lookup", "description":"Read a shelf.", "effect":"read",
+                       "parameters":{"type":"object","properties":{},"additionalProperties":false}}],
+            "turns":[
+                {"user":"Remember my packing preference. FirstChatMarker", "answer":"ok",
+                 "expect":{"operations":[],"answer":{"mentions":[["ok"]]}}},
+                {"new_session":true,"user":"What is my packing preference?", "answer":"checked",
+                 "expect":{"operations":[],"answer":{"mentions":[["checked"]]}}}
+            ]
+        });
+        write(dir.path(), "actions.json", &json!({
+            "name":"storage-test", "now":"2026-01-01T00:00:00Z", "tasks":[task]
+        }));
+        let world = ActionsWorld::load(dir.path()).unwrap();
+        let wrote = Mutex::new(false);
+        let router = Router::single(Arc::new(FnModel::new("probe", move |request| {
+            if request.json_mode {
+                return Ok(ChatResponse::text("{}"));
+            }
+            let prompt = request.messages.iter().map(|m| m.text_content()).collect::<Vec<_>>().join("\n");
+            if prompt.contains("What is my packing preference?") {
+                assert!(!prompt.contains("FirstChatMarker"));
+                assert_eq!(prompt.contains("reusable crates"), !read_only);
+                return Ok(ChatResponse::text("checked"));
+            }
+            let mut sent = wrote.lock().unwrap();
+            if *sent {
+                return Ok(ChatResponse::text("ok"));
+            }
+            *sent = true;
+            Ok(ChatResponse::calls(vec![ToolCall {
+                id: "save".into(),
+                name: "memory_add".into(),
+                arguments: json!({"subject":"user","text":"packing preference: reusable crates","tags":["preference"]}),
+            }]))
+        })));
+        let report = run_actions_world(&world, Some(&router)).unwrap();
+        let data = serde_json::to_value(report).unwrap();
+        let turns = &data["tasks"][0]["turns"];
+        assert_eq!(turns[1]["answer"], "checked");
+        let after = turns[0]["calls"][0]["memory_after"].as_array().unwrap();
+        assert_eq!(after.len(), usize::from(!read_only));
     }
 }

@@ -144,7 +144,7 @@ fn single_lookup_is_not_intercepted() {
     let model = Arc::new(ScriptedModel::ok(
         "m",
         vec![
-            search("1", "x"),
+            ChatResponse::calls(vec![call("1", "mail_search", json!({"query": "x"}))]),
             ChatResponse::text("查完了"),
         ],
     ));
@@ -216,13 +216,32 @@ fn gate_can_finish_a_multi_step_lookup_with_an_answer_only() {
 }
 
 #[test]
-fn tool_free_turn_is_not_intercepted() {
+fn a_conversational_answer_is_delivered_as_written() {
+    // Asked aside whether there was anything to remember; whatever the
+    // model says to that is not the answer and leaves no trace.
     let rig = rig();
-    let model = Arc::new(ScriptedModel::ok("m", vec![ChatResponse::text("你好")]));
-    let r = run(&rig, model.clone(), AgentConfig::default(), "你好");
+    let model = Arc::new(ScriptedModel::ok(
+        "m",
+        vec![ChatResponse::text("你好"), ChatResponse::text("nothing to save")],
+    ));
+    let router = Router::single(model.clone());
+    let agent = Agent {
+        db: &rig.db,
+        router: &router,
+        tools: &rig.tools,
+        executors: &rig.exec,
+        gate: &rig.gate,
+        config: AgentConfig::default(),
+    };
+    let now = hatch_core::time::now();
+    let sessions = SessionStore::new(&rig.db);
+    let sid = sessions.create("t", &now).unwrap();
+    let r = agent.run_turn(&sid, "你好", &now).unwrap();
     assert_eq!(r.stop, StopReason::Answered);
-    assert_eq!(check_notes(&model), 0);
-    assert_eq!(model.requests().len(), 1);
+    assert_eq!(r.answer.as_deref(), Some("你好"));
+    assert_eq!(r.model_calls, 2);
+    let history: Vec<_> = sessions.active(&sid).unwrap().1.iter().map(|m| m.message.text_content()).collect();
+    assert_eq!(history, ["你好", "你好"]);
 }
 
 #[test]

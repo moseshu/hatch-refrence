@@ -164,7 +164,7 @@ fn secrets_and_unknown_tools_are_refused() {
         },
         &ctx(&e.db, false),
     );
-    assert_eq!(r.content, "No relevant memory found. Before asking the user, also check the other sources your tools can read, such as workspace files (e.g. fs_grep for the name or role).");
+    assert_eq!(r.content, "No relevant memory found. If the request depends on this, check the other sources your tools can read, such as workspace files (e.g. fs_grep for the name or role), before asking the user.");
 }
 
 #[test]

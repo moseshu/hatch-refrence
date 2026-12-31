@@ -77,8 +77,9 @@ pub struct AgentConfig {
     /// Turn-end completeness self-check: after a dispatched action or
     /// multiple lookup steps, when the model first tries to finish,
     /// intercept once and make it verify coverage against the user's
-    /// request (see [`crate::completeness`]). Default on; the check
-    /// runs at most once per turn.
+    /// request (see [`crate::completeness`]). In a direct chat it also
+    /// asks, once and only if nothing was saved, whether something
+    /// belongs in memory. Default on; each runs at most once per turn.
     pub completeness_check: bool,
     /// Direct writes with post-write observations are independently graded
     /// before this option is consulted. It controls only the extra attempt.

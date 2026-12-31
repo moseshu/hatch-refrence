@@ -301,7 +301,9 @@ pub struct AgentSection {
     pub plan_mode: bool,
     /// Turn-end completeness self-check: after a side-effecting turn,
     /// intercept the model's first finish once and make it verify
-    /// coverage against the user's request. Default on.
+    /// coverage against the user's request. In a direct chat it also
+    /// asks once whether anything unsaved belongs in memory, which costs
+    /// one more model call on turns that used no tools. Default on.
     pub completeness_check: bool,
     /// Offer the `todo_write` progress tool to the main agent: a
     /// full-overwrite checklist the user watches live. Default on.

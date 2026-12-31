@@ -126,6 +126,8 @@ pub fn proc_config(e: &Env, timeout_secs: u64) -> AgentConfig {
 #[allow(dead_code)]
 pub fn async_proc_config(e: &Env, registry: &Arc<ChildRegistry>, timeout_secs: u64) -> AgentConfig {
     let mut cfg = proc_config(e, timeout_secs);
+    // These tests count model requests; the turn-end review adds its own.
+    cfg.completeness_check = false;
     let d = cfg.delegation.as_mut().unwrap();
     d.async_mode = true;
     d.registry = Some(registry.clone());

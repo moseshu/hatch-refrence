@@ -45,6 +45,8 @@ fn critical_instructions_reach_the_rendered_prompt() {
         ["attempt limits", "explicitly asked", "failed write"],
         ["attempt limits", "queue one as a correction", "changed inputs"],
         ["enum values verbatim", "end with JSON", "prose before it"],
+        ["without a save request", "reply-only instructions", "verifying an existing match"],
+        ["durable user facts", "one-off tasks", "user asks to remember"],
         ["standing preferences", "deliverable", "final tool arguments"],
         ["what you tried", "blocking cause", "Alex would need to provide"],
     ] {

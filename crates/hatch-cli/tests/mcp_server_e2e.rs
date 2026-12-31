@@ -70,7 +70,7 @@ fn mcp_server_stdio_end_to_end() {
         .call_tool("memory_search", json!({"query": "zzz-no-such-memory"}))
         .unwrap();
     assert_eq!(r["structuredContent"]["status"], "ok");
-    assert_eq!(r["content"][0]["text"], "No relevant memory found. Before asking the user, also check the other sources your tools can read, such as workspace files (e.g. fs_grep for the name or role).");
+    assert_eq!(r["content"][0]["text"], "No relevant memory found. If the request depends on this, check the other sources your tools can read, such as workspace files (e.g. fs_grep for the name or role), before asking the user.");
 
     // Nothing that reaches the user's accounts is built in.
     assert!(!names.iter().any(|n| n.contains("mail") || n.contains("calendar")), "{names:?}");

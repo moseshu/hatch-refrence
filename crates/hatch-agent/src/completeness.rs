@@ -15,6 +15,10 @@
 //!   easier task than remembering while generating, so even the same
 //!   (weak) model catches omissions it made minutes earlier.
 //!
+//! A second question goes with it: whether the user said something worth
+//! remembering that was not saved. Turns with no other reason for a check
+//! are asked that alone, see [`memory_note`].
+//!
 //! MCP tools carry class `FetchWeb`, so their results remain in the
 //! transcript and aren't included in the action list below.
 
@@ -90,15 +94,101 @@ pub fn effect_summary(tool: &str, args_json: &str, end: EffectEnd) -> String {
     s
 }
 
+/// Actions sent back before running because their arguments needed
+/// changing, until a later call of the same tool takes them up. Which tool
+/// it was and why it was returned are the tool's business, not this list's.
+#[derive(Default)]
+pub(crate) struct ReturnedCalls {
+    open: Vec<ReturnedCall>,
+}
+
+struct ReturnedCall {
+    /// The exact call: tool name and canonical arguments.
+    key: (String, String),
+    step: usize,
+    reason: String,
+}
+
+impl ReturnedCalls {
+    /// Account for one call; `reason` is the message it was sent back with,
+    /// `None` when it was not sent back. A call takes up one entry of its
+    /// tool from an earlier step, preferring an identical call. Calls in the
+    /// same step were written before the model read the reason, so they
+    /// settle nothing. However the later call ends, that outcome replaces
+    /// the entry: a denial or a failure must not read as open work.
+    pub fn note(&mut self, key: &(String, String), step: usize, reason: Option<&str>) {
+        let earlier = |r: &ReturnedCall| r.step < step && r.key.0 == key.0;
+        let taken_up = self
+            .open
+            .iter()
+            .position(|r| earlier(r) && r.key == *key)
+            .or_else(|| self.open.iter().position(earlier));
+        if let Some(index) = taken_up {
+            self.open.remove(index);
+        }
+        if let Some(reason) = reason {
+            if !self.open.iter().any(|r| r.key == *key) {
+                self.open.push(ReturnedCall { key: key.clone(), step, reason: reason.to_string() });
+            }
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.open.is_empty()
+    }
+
+    /// One line per open call for the check list. The full reason is in the
+    /// tool history; the line stays short enough to survive a long request.
+    pub fn summaries(&self) -> Vec<String> {
+        self.open
+            .iter()
+            .take(MAX_RECORDED_EFFECTS)
+            .map(|r| {
+                let reason = r.reason.split_whitespace().collect::<Vec<_>>().join(" ");
+                format!(
+                    "{} was returned, nothing ran. Correct it if still needed, or report it undone: {}",
+                    r.key.0,
+                    clip_chars(&reason, 80)
+                )
+            })
+            .collect()
+    }
+}
+
+/// Model calls a memory review can lead to: the question, the step after the
+/// save, its completeness check and the answer.
+pub(crate) const MEMORY_REVIEW_CALLS: u64 = 4;
+
+/// What the model is asked when a turn is ending and nothing was saved. It
+/// goes with every such review, whatever the user's wording: recognizing a
+/// lasting statement is the model's judgement, not a word list's.
+const MEMORY_QUESTION: &str = "Nothing was saved to memory this turn. If the user told you something that still holds after this reply (a fact, preference, commitment, or a standing rule for how you work or answer) and memory does not have it, save it with memory_add. One-off requests, directions for this reply, words they quote or pass on, and anything they asked you not to keep do not count. Never say something was saved or will be remembered when it was not.\n";
+
+/// Asked once more when the reply called some other tool instead. Every tool
+/// stays on offer: given `memory_add` alone, a model tends to use it.
+pub(crate) const MEMORY_RETRY: &str = "No tool ran. Only memory_add can be used for this self-check. Answer it again: call memory_add if there is something to save. If not, reply with just: nothing to save.";
+
+/// The question asked aside when a turn ends on conversation alone.
+pub fn memory_note() -> String {
+    format!(
+        "{NOTE_PREFIX}{MEMORY_QUESTION}The answer above is your draft and has not been delivered. If there is something to save, call memory_add now and nothing else; you answer after that. If not, reply with just: nothing to save."
+    )
+}
+
 /// The self-check message injected (as a system-trust user message)
 /// when the model first tries to end a turn after actions or multiple lookups.
 pub fn completeness_note(user_input: &str, effects: &[String]) -> String {
+    review_note(user_input, effects, false)
+}
+
+pub(crate) fn review_note(user_input: &str, effects: &[String], memory_open: bool) -> String {
     const OMITTED_EFFECTS: &str = "- More actions in tool history.\n";
     const INSTRUCTIONS: &str = "Verify each requested outcome using the tool history. Lookups prepare deliverables. Answer in chat if that's all the user asked for. An approval proposal is a draft. Report failed writes as blocked. Do not repeat or requeue them unless explicitly requested.\n\
         For unattempted work, make the missing calls now when you have the facts and authority. Stay within scope and follow normal approvals. Ask for essential missing facts or report blockers. Avoid repeating completed work. If all outcomes are covered, give the final answer.";
 
-    let request = clip_chars(user_input, 1500);
-    let mut note = format!("{NOTE_PREFIX}User request: \"{request}\"\nRecorded actions:\n");
+    let reminder = if memory_open { MEMORY_QUESTION } else { "" };
+    let request = clip_chars(user_input, 1500 - reminder.chars().count());
+    let mut note = format!("{NOTE_PREFIX}{reminder}User request: \"{request}\"\nRecorded actions:\n");
     if effects.is_empty() {
         note.push_str("- No action recorded. Refer to lookup results.\n");
     }

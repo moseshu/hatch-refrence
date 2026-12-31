@@ -67,6 +67,7 @@ fn intent_correction_wins_over_first_value() {
         vec![
             // Turn 1: the model asks instead of guessing.
             ChatResponse::text("评审会定在下午三点还是五点？"),
+            ChatResponse::text("nothing to save"),
             // Turn 2 (after the correction): creates at 17:00.
             ChatResponse::calls(vec![call(
                 "1",

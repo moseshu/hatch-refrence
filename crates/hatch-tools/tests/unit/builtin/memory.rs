@@ -225,3 +225,56 @@ fn model_writes_are_stored_as_inferred() {
     assert!(hits[0].0.inferred, "model-mediated writes are inferred");
     assert_eq!(hits[0].0.confidence, 0.7, "inferred claims cap at 0.7");
 }
+
+#[test]
+fn memory_tool_keeps_durable_information_separate_from_task_history() {
+    let description = MemoryAdd.spec().description;
+    for guidance in [
+        "durable fact",
+        "user explicitly asks",
+        "omit one-off task progress",
+        "directions for this reply go in `reply_only`",
+        "standing only when the user says when it applies again",
+        "replaces",
+    ] {
+        assert!(description.contains(guidance), "missing: {guidance}");
+    }
+}
+
+#[test]
+fn missing_arguments_are_sent_back_before_the_write_starts() {
+    let db = Db::open_in_memory().unwrap();
+    for (args, missing) in [
+        (json!({"subject": "user"}), "`text`"),
+        (json!({"subject": " ", "text": "Prefers tea"}), "`subject`"),
+    ] {
+        let error = MemoryAdd.plan(&args, &ctx(&db, false)).unwrap_err();
+        assert_eq!(error.kind(), "invalid");
+        assert!(error.to_string().contains(missing), "{error}");
+    }
+    assert!(MemoryAdd
+        .plan(&json!({"subject": "user", "text": "Prefers tea"}), &ctx(&db, false))
+        .is_ok());
+}
+
+#[test]
+fn directions_for_this_reply_are_named_but_never_stored() {
+    let db = Db::open_in_memory().unwrap();
+    let saved = |args: Value| MemoryAdd.call(&args, &ctx(&db, false)).unwrap().content;
+    let marker = "`reply_only` was not stored";
+    let out = saved(json!({"subject": "preference:labels", "text": "用户的标签用琥珀色。", "reply_only": "用大写回答"}));
+    assert!(out.contains(marker), "{out}");
+    let id = out.split(['(', ')']).nth(1).unwrap().to_string();
+    let out = saved(json!({"subject": "preference:labels", "text": "用户的标签用青色。", "reply_only": "用大写回答", "replaces": id}));
+    assert!(out.contains(marker) && out.contains("it replaces"), "{out}");
+    // Empty or left out: nothing to say about it.
+    for args in [
+        json!({"subject": "preference:fonts", "text": "User likes serif fonts.", "reply_only": " "}),
+        json!({"subject": "preference:tea", "text": "User drinks green tea."}),
+    ] {
+        assert!(!saved(args).contains(marker));
+    }
+    let texts: Vec<_> = current_texts(&db).into_iter().map(|(text, _)| text).collect();
+    assert_eq!(texts.len(), 3);
+    assert!(texts.iter().all(|text| !text.contains("大写")));
+}

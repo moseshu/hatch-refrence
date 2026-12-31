@@ -259,5 +259,5 @@ fn read_tools_are_unaffected() {
         },
         &ctx(&e.db, "c1"),
     );
-    assert_eq!(r.content, "No relevant memory found. Before asking the user, also check the other sources your tools can read, such as workspace files (e.g. fs_grep for the name or role).");
+    assert_eq!(r.content, "No relevant memory found. If the request depends on this, check the other sources your tools can read, such as workspace files (e.g. fs_grep for the name or role), before asking the user.");
 }

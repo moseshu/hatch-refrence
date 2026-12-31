@@ -1016,6 +1016,20 @@ impl<'a> Agent<'a> {
         let mut executed_effects: Vec<String> = Vec::new();
         let mut lookup_steps = 0;
         let mut completeness_checked = false;
+        // Actions sent back before running whose correction has not been
+        // submitted: the work is still open, not attempted.
+        let mut returned = crate::completeness::ReturnedCalls::default();
+        // Whether anything the user said in this conversation still has to be
+        // weighed for memory. Jobs, wake-ups and sub-agents carry no new
+        // words of the user.
+        let mut memory_open = self.config.completeness_check
+            && depth == 0
+            && !plan_bound
+            && [format!("chat:{session}"), format!("api:{session}")].contains(&origin)
+            && specs.iter().any(|s| s.name == "memory_add");
+        // Whether a tool other than the memory ones was called. Without one,
+        // the user's own message was all this turn had to work with.
+        let mut worked = false;
         let mut handoff = prior.unwrap_or_else(|| ApprovalHandoff {
             task_id: hatch_core::ids::random_id("task"),
             session: session.into(),
@@ -1227,7 +1241,7 @@ impl<'a> Agent<'a> {
             }
             report.model_calls += usage.calls;
             add_usage(&mut report.usage, &usage.usage());
-            let resp = match result {
+            let mut resp = match result {
                 Ok(r) => {
                     if budget_wrapup && !r.tool_calls.is_empty() {
                         handoff.save_unfinished(self.db, task, &report)?;
@@ -1322,6 +1336,69 @@ impl<'a> Agent<'a> {
                     return Ok(report);
                 }
             };
+            // Turn-end completeness self-check, see below.
+            let review_due = resp.tool_calls.is_empty()
+                && !budget_wrapup
+                && self.config.completeness_check
+                && self.config.depth == 0
+                && !completeness_checked
+                && (!returned.is_empty()
+                    || !executed_effects.is_empty()
+                    || !handoff.approvals.is_empty()
+                    || !report.approvals.is_empty()
+                    || lookup_steps >= crate::completeness::MIN_LOOKUP_STEPS)
+                && remaining >= 3
+                && !wrapup;
+            // A turn that is about to end on conversation alone: the model
+            // looks at the message once more for something to remember. The
+            // question is asked aside, so it reaches neither the transcript
+            // nor the answer; all it can do is turn this step into a save.
+            if resp.tool_calls.is_empty()
+                && memory_open
+                && !worked
+                && !review_due
+                && !tools_off
+                && remaining >= 3
+                && self.router.remaining_calls().is_none_or(|left| {
+                    left > self.config.reserved_model_calls + crate::completeness::MEMORY_REVIEW_CALLS
+                })
+            {
+                if let Some(draft) = resp.content.as_deref().filter(|t| !t.trim().is_empty()) {
+                    memory_open = false;
+                    req.messages.push(ChatMessage::assistant(draft));
+                    req.messages.push(ChatMessage::user(crate::completeness::memory_note()));
+                    let mut aside = UsageTotals::default();
+                    let mut asked = self.router.chat_with_usage(w, &req, Some(&cancel), &mut aside);
+                    // Any other call is not run here and decides nothing: ask
+                    // once more. What follows a save still has to fit.
+                    if asked.as_ref().is_ok_and(|r| {
+                        !r.tool_calls.is_empty() && r.tool_calls.iter().all(|c| c.name != "memory_add")
+                    }) && self.router.remaining_calls().is_none_or(|left| {
+                        left > self.config.reserved_model_calls + crate::completeness::MEMORY_REVIEW_CALLS - 1
+                    }) {
+                        req.messages.push(ChatMessage::user(crate::completeness::MEMORY_RETRY));
+                        asked = self.router.chat_with_usage(w, &req, Some(&cancel), &mut aside);
+                    }
+                    report.model_calls += aside.calls;
+                    add_usage(&mut report.usage, &aside.usage());
+                    if let (Some(key), Some(left)) = (&output_checkpoint, self.router.remaining_output_tokens()) {
+                        self.db.set_meta(key, &left.to_string())?;
+                    }
+                    // A failed question must not cost the user the answer.
+                    if let Ok(mut reply) = asked {
+                        reply.tool_calls.retain(|call| call.name == "memory_add");
+                        let _ = self.db.audit(
+                            &format!("chat:{session}"),
+                            "memory_review",
+                            &format!("{} save(s)", reply.tool_calls.len()),
+                        );
+                        if !reply.tool_calls.is_empty() {
+                            reply.content = None;
+                            resp = reply;
+                        }
+                    }
+                }
+            }
             if let Some(sink) = on_delta.as_mut() {
                 for call in &resp.tool_calls {
                     sink(hatch_llm::StreamEvent::ToolCallStarted {
@@ -1342,19 +1419,9 @@ impl<'a> Agent<'a> {
                 // owns; a sub-agent's brief is an intermediate
                 // instruction whose result the parent reviews, and
                 // re-presenting it risks redo loops on tight budgets.
-                if !budget_wrapup
-                    && self.config.completeness_check
-                    && self.config.depth == 0
-                    && !completeness_checked
-                    && (!executed_effects.is_empty()
-                        || !handoff.approvals.is_empty()
-                        || !report.approvals.is_empty()
-                        || lookup_steps >= crate::completeness::MIN_LOOKUP_STEPS)
-                    && remaining >= 3
-                    && !wrapup
-                {
+                if review_due {
                     completeness_checked = true;
-                    let mut self_check_effects = Vec::new();
+                    let mut self_check_effects = returned.summaries();
                     let mut seen_approvals = std::collections::HashSet::new();
                     if !handoff.approvals.is_empty() || !report.approvals.is_empty() {
                         let queue = ApprovalQueue::new(self.db);
@@ -1418,9 +1485,10 @@ impl<'a> Agent<'a> {
                         }
                     }
                     self_check_effects.extend(executed_effects.iter().cloned());
-                    let note = crate::completeness::completeness_note(
+                    let note = crate::completeness::review_note(
                         &handoff.goal,
                         &self_check_effects,
+                        std::mem::take(&mut memory_open),
                     );
                     let _ = self
                         .db
@@ -1676,7 +1744,8 @@ impl<'a> Agent<'a> {
                 };
                 // A returned call ran nothing: it is accounted for like a
                 // blocked one (no intent, no effect, no plan step).
-                let blocked = blocked || date_refusal.is_some();
+                let date_returned = date_refusal.is_some();
+                let blocked = blocked || date_returned;
                 let ctx = ToolContext {
                     db: self.db,
                     now: *now,
@@ -1707,10 +1776,14 @@ impl<'a> Agent<'a> {
                 // intercepted calls never reach it.
                 let mut effect_intent: Option<String> = None;
                 let mut intent_error: Option<hatch_core::Error> = None;
+                // The tool accepted the arguments; a refusal past this point
+                // is about state or authority, not something to correct.
+                let mut accepted = false;
                 // The execution holding a plan step for this call, if any.
                 let mut step_claim: Option<String> = None;
                 let mut before_run = |run: BeforeRun| -> Result<hatch_tools::RunBasis> {
                     use crate::verification::Intent;
+                    accepted = true;
                     if identity.name == ask {
                         let queue = ApprovalQueue::new(self.db);
                         let pending = queue.waiting(&origin, now)?;
@@ -2172,6 +2245,23 @@ impl<'a> Agent<'a> {
                             .push((std::time::Instant::now(), evidence));
                     }
                 }
+                // A call sent back to be corrected ran nothing: it is open
+                // work, never an attempt. Lookups leave nothing undone.
+                // Denials and failures of a running tool are answers instead.
+                let sent_back = date_returned
+                    || (!accepted
+                        && actual_class.is_some_and(crate::completeness::is_side_effecting)
+                        && facts.as_ref().is_some_and(|f| {
+                            f.outcome == DispatchOutcome::NotExecuted
+                                && f.error_kind.as_deref() == Some("invalid")
+                        }));
+                if dup_of.is_none() {
+                    returned.note(&dup_key, step, sent_back.then_some(content.as_str()));
+                }
+                // Any save the model tried, granted or refused, is its answer
+                // to what is worth remembering.
+                memory_open &= reported_name != "memory_add" || sent_back;
+                worked |= !reported_name.starts_with("memory_");
                 did_lookup |= read_only && dup_of.is_none() && !blocked;
                 observed.push(Observed {
                     name: reported_name.clone(),
@@ -2183,11 +2273,12 @@ impl<'a> Agent<'a> {
                 });
                 // Record dispatched side-effecting actions for the
                 // turn-end completeness check. Intercepted duplicates,
-                // blocked calls, and approval proposals never executed
+                // blocked or returned calls, and approval proposals never executed
                 // directly (approvals are summarized from trusted
                 // runtime records without raw call arguments).
                 if dup_of.is_none()
                     && !blocked
+                    && !sent_back
                     && approvals.is_empty()
                     && executed_effects.len() < crate::completeness::MAX_RECORDED_EFFECTS
                     && actual_class.is_some_and(crate::completeness::is_side_effecting)

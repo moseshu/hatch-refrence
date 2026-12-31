@@ -113,6 +113,12 @@ pub trait Tool: Send + Sync {
     }
 
     /// Describe the effect for the gatekeeper.
+    ///
+    /// Also where a tool sends back arguments it cannot accept: nothing has
+    /// run yet, so an [`Error::Invalid`] here tells the turn loop the work is
+    /// still open. Name the argument, what is wrong with it and what would be
+    /// accepted. The same error from [`Tool::call`] comes too late for that:
+    /// a write that already started may have changed something.
     fn plan(&self, _args: &Value, _ctx: &ToolContext) -> Result<PlannedAction> {
         Ok(PlannedAction { summary: self.name(), ..Default::default() })
     }

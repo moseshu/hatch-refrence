@@ -34,7 +34,8 @@ use std::sync::Arc;
         assert_eq!(status, 200);
         assert_eq!(body["answer"], "你好，我是测试助手");
         assert_eq!(body["stop"], "answered");
-        assert_eq!(body["model_calls"], 1);
+        // The answer, and the question whether there is something to remember.
+        assert_eq!(body["model_calls"], 2);
         // The answer is persisted in the session history.
         let (_, history) = SessionStore::new(&ctx.app.db).active(&session).unwrap();
         assert!(history

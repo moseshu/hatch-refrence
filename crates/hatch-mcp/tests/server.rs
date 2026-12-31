@@ -254,7 +254,7 @@ fn read_only_call_succeeds() {
     );
     assert_eq!(r["result"]["structuredContent"]["status"], "ok");
     assert_eq!(r["result"]["structuredContent"]["trust"], "system");
-    assert_eq!(r["result"]["content"][0]["text"], "No relevant memory found. Before asking the user, also check the other sources your tools can read, such as workspace files (e.g. fs_grep for the name or role).");
+    assert_eq!(r["result"]["content"][0]["text"], "No relevant memory found. If the request depends on this, check the other sources your tools can read, such as workspace files (e.g. fs_grep for the name or role), before asking the user.");
     assert_eq!(r["result"]["isError"], false);
 }
 

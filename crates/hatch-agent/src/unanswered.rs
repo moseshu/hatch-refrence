@@ -155,7 +155,7 @@ pub(crate) fn status_instructions(evidence: &ApprovalEvidence, retry_requested: 
     let mut text = evidence.report_states()?;
     text.push_str("\nThese ledger states supersede older approval states. Pending awaits approval; approved awaits execution. Use approval_status(id) for recorded receipt or decision details. Verify the outcome before claiming an external effect.");
     if evidence.failed {
-        text.push_str("\nA write that reported failure has already been attempted. Report the blocker and continue independent work. A status lookup, urgency, switching tools or adding corrects_approval does not authorize another attempt.");
+        text.push_str("\nA write that reported failure has already been attempted. Report the blocker and continue independent work. The ledger already records this attempt. Do not copy it into long-term memory unless the user requested that. A status lookup, urgency, switching tools or adding corrects_approval does not authorize another attempt.");
         if retry_requested {
             text.push_str(" Only propose a retry of the specific action the user explicitly asked to repeat, within their attempt limit and normal approval rules.");
         } else {

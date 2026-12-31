@@ -198,6 +198,7 @@ fn error_reply_preserves_uncertainty_and_stops_unrequested_retries() {
         let requested = status_instructions(&evidence, true).unwrap();
         assert!(requested.contains("normal approval rules"));
         let report = evidence.report_states().unwrap();
+        assert!(text.contains("ledger already records") && text.contains("unless the user requested"));
         assert!(report.contains("past attempt") && report.contains("not a live service check"));
         assert!(report.contains("I did not receive a receipt") && report.contains("rule out duplicates"));
         assert!(text.starts_with(&report) && requested.starts_with(&report));
